@@ -1,3 +1,8 @@
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/bite-lockup-dark.svg">
+  <img src="docs/logo/bite-lockup.svg" alt="BITE" width="360">
+</picture></p>
+
 # BITE – Basis-function Integral Engine
 
 BITE is a C++20 library for molecular integrals over Gaussian basis functions. It is written for
