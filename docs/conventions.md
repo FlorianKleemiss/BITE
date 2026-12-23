@@ -298,6 +298,11 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   `bite_ecp_deriv_atoms`) is the same for the ECP matrix `U`: functions of the atom and ECP centres with
   `EcpCenter::atom` equal to it move, `sum D out[k][x]` = `ecp_gradient` component `3 atoms[k] + x` (screening off),
   shells `l <= 10` (the limits of `ecp_gradient`). `ri_jk_deriv` follows.
+* Derivatives of the X2C-1e integral `W` of `pnucp` (`relativistic.hpp`, BITE #45): `pnucp_deriv_atoms(b, q, qatom,
+  atoms)` (C: `bite_pnucp_deriv_atoms`) and `pnucp_gradient(b, q, D, qatom)` (C: `bite_pnucp_gradient`) follow
+  `nuclear_deriv_atoms` and `nuclear_gradient` in everything (layouts, atom mapping of shells and charges, argument
+  checks, symmetry, bit-identical threads); `sum D out[k][x]` = `pnucp_gradient` component `3 atoms[k] + x`. bite
+  `dW/dA = -` libcint `int1e_ippnucp`. Differentiated shells `l <= 8` (the centre derivative needs `l + 1`).
 
 ## 7. Equality and symmetry guarantees
 

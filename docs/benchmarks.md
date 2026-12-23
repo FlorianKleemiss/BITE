@@ -2456,3 +2456,26 @@ Not done: keeping chunk buffers between calls (I70 found no gain; after (1)-(2) 
 page faults left, a full-density call ~3600 = ~14 MB, a few tenths of a ms spread over the threads); fusing the J
 unpack into the symmetrisation (~0.2 ms of a call); caching the density-independent set-up (ket records, shapes,
 chunk bounds: ~0.13 ms).
+
+## AKL007, 2026-12-23: `pnucp_gradient` and `pnucp_deriv_atoms` against `pnucp` (BITE #45)
+
+`bench/scf_cases_pnucp.hpp`, benzene (nuclei as charges, spherical), `pnucp_gradient` with a fixed non-symmetric
+`D` and `pnucp_deriv_atoms` for all 12 atoms in one call, each against `pnucp` of the same basis in the same binary,
+interleaved; `ab.sh w52-base w52-i45-pnucp-deriv scf --filter pnucp --n 15 --threads 8`, exclusive node AKL006 (Xeon
+Platinum 8160), job 2927029, `bench/20261223-203926-i45-pnucp-deriv`. Ratio = minimum time of the derivative /
+minimum time of `pnucp` per round; median over the 15 rounds, 95 % t-interval of the geometric mean:
+
+| basis (nbf) | threads | `pnucp` (ms) | `pnucp_gradient` (ms) | ratio | `pnucp_deriv_atoms` (ms) | ratio |
+|---|---|---|---|---|---|---|
+| def2-SVP (114) | 1 | 3.93 | 12.55 | 3.21 [3.19, 3.21] | 33.17 | 8.45 [8.43, 8.47] |
+| def2-SVP (114) | 8 | 0.60 | 1.68 | 2.79 [2.76, 2.81] | 5.21 | 8.41 [8.35, 8.56] |
+| def2-TZVP (222) | 1 | 11.36 | 39.07 | 3.45 [3.44, 3.45] | 109.29 | 10.20 [10.17, 10.27] |
+| def2-TZVP (222) | 8 | 1.70 | 5.19 | 3.06 [3.06, 3.08] | 17.60 | 10.47 [10.44, 10.56] |
+
+The gradient evaluates per primitive pair the charge-summed R table one order higher than `pnucp`, two `pnucp`
+contractions (shells la + 1 and la - 1), one transposed contraction of the density and three dot products per
+charge. The per-atom matrices add three contractions per listed atom with charges and per shell pair (the output
+itself is 3 natom times that of `pnucp`): under one `pnucp` call per atom. For comparison, DUSK's finite-difference
+X2C term takes 6 natom rebuilds of the whole decoupling (DUSK `docs/x2c.md`). `pnucp` itself (code unchanged) in the
+same run, new/old: 5 of 8 cases inside the interval, 0.994 [0.991, 0.997] twice (def2-TZVP, 1 thread) and 1.020
+[1.008, 1.033] once (def2-SVP, 8 threads): code-layout noise.
