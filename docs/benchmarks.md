@@ -2456,3 +2456,41 @@ Not done: keeping chunk buffers between calls (I70 found no gain; after (1)-(2) 
 page faults left, a full-density call ~3600 = ~14 MB, a few tenths of a ms spread over the threads); fusing the J
 unpack into the symmetrisation (~0.2 ms of a call); caching the density-independent set-up (ket records, shapes,
 chunk bounds: ~0.13 ms).
+
+## AKL007, 2026-12-23: `contract_point_potential_gradient` (pair, point) screening (issue #42, backlog row 30)
+
+Question (DUSK, issue #42): sucrose / def2-SVP HF, 89898 COSX points, 16 threads: gradient 33.6 s, of which
+`contract_point_potential_gradient` 26.4 s, one K build 5.4 s; the derivative call evaluated every shell pair at every
+point. It now screens by `opt.screening` like `contract_point_potential` (rule and contract in
+`bite/point_potential.hpp`): a (pair, point) is skipped when a rigorous bound of every centre derivative of the pair
+(Gaussian envelopes of the values and of the first derivatives, `drivers/hessian_bounds.hpp` `point_grad_envelope`)
+times max(L_a R_b, L_b R_a) is below the threshold. Threshold 0 / `Screening::off()` give the bits of a442c42
+(memcmp of 76392 doubles: ammonia, benzene cartesian, water dimer; omega 0, 0.4, -0.4; 1 and 8 threads; with and
+without a plan).
+
+Bound tightness (ammonia / def2-SVP, every shell pair moved to a two-shell basis, 40 points 0.2 to 8 bohr from an
+atom, both angular types, 8400 (pair, point)s, true = largest |derivative element| of the pair from one-hot factors):
+true / bound min 2.7e-5, p10 0.0035, p25 0.0090, median 0.037, p75 0.075, p90 0.16, max 0.56; no element above the
+bound (also the unit test over random shells l <= 4: largest 0.056). Kept share of the bench case below (24000 -> 4000
+points of the same distribution, per-point rule at 1e-12): 22.0 % of the (pair, point)s, 21.1 % of the
+cost (nprim pairs x Hermite x rows); with the bound scaled by 0.1 / 0.037 / 0.01 it would be 18.6 / 17.5 / 16.1 %, so
+a tighter bound gains little here. Largest screened error in the tests: water dimer / def2-SVP, factors X D,
+threshold 1e-7 / 1e-10 / 1e-14: max |difference| 1.7e-7 / 1.8e-10 / 6.1e-14 (sums of many dropped terms; at most
+0.012 of the per-element contract).
+
+`ab.sh` (old = a442c42 plus the bench case only, branch `claude/w52-i42-ppgrad-screen-base` a774a07; new = this
+change), `pointpot` cases of the scf suite, n = 12 paired rounds, exclusive node AKL006 (Xeon Platinum 8160),
+`bench/20261223-192159-i42-ppgrad2`, new / old with 95 % interval:
+
+| case | new / old | old -> new (min of 3) |
+|---|---|---|
+| COSX gradient eicosane / def2-SVP, 24000 points in calls of 2048 with a gradient plan, 16 threads, threshold 1e-12 | 0.287 [0.281, 0.294] | 4.82 s -> 1.39 s |
+| same, 4000 points, `Screening::off()` | 0.999 [0.959, 1.041] | 0.81 s -> 0.81 s |
+| small-call gradient benzene / def2-SVP 512 points in 8 / 64 points, 1 and 8 threads (default threshold 1e-14, nothing to skip with O(1) factors) | 1.004 to 1.019, all inside their intervals | |
+| the other 22 `pointpot` cases (value paths, unchanged) | 0.988 to 1.007; 1 faster, 1 slower (decane contract 8 threads 1.007 [1.000, 1.014]), 20 no difference | |
+
+A first version without the block-keep test (every point tested whenever the block was not skipped) measured the
+small-call gradient cases at 1.035 [1.015, 1.056] (shared node, `bench/20261223-180542-i42-ppgrad`; main case 0.280
+[0.279, 0.280]); the block-keep test removed that overhead. In DUSK terms the issue's 26.4 s would become about
+0.29 x 26.4 = 7.6 s, about 1.4 K builds, if the kept share of its grid and factors is like the bench case's (not
+measured on DUSK's data).

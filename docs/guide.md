@@ -713,7 +713,7 @@ describe layouts, signs, screening and limits.
 | `point_potential.hpp` | `point_potential`, `contract_point_potential` | `(mu nu \| 1/\|r - r_g\|)` for grid points `r_g`, as tensor or contracted with `F[g][nu]` (semi-numerical exchange, COSX); `omega` as for every Coulomb class |
 | `point_potential.hpp` | `point_potential_hessian` | Second derivatives with respect to the point coordinates. Output is `[point][xx,xy,xz,yy,yz,zz][mu][nu]`. Contract with the electronic density matrix for the electronic electric-field gradient. For Coulomb the trace is the contact term, -4π times the density at the point, not zero; subtract a third of it from the diagonal for the traceless tensor. The derivative evaluates every shell pair and supports the same `omega` values. |
 | `point_potential.hpp` | `contract_point_potential_hessian` | Electronic electric-field gradient for a single AO density. Output is `[point][xx,xy,xz,yy,yz,zz]`. Projects the density once per shell pair and contracts directly in the Hermite basis. |
-| `point_potential.hpp` | `contract_point_potential_gradient` | Analytic integral contribution to the COSX gradient for two grid-by-AO factors. Returns the basis-centre response by atom and the operator response by point. |
+| `point_potential.hpp` | `contract_point_potential_gradient` | Analytic integral contribution to the COSX gradient for two grid-by-AO factors. Returns the basis-centre response by atom and the operator response by point. Screens by `opt.screening` like `contract_point_potential` (see below). |
 | `point_potential.hpp` | `PointPotentialPlan` | The shell-pair data of `point_potential`, `contract_point_potential` and `contract_point_potential_gradient`, built once per basis for many calls with few points each (see below). Overloads taking the plan instead of the basis give bit-identical results. |
 | `relativistic.hpp` | `pnucp` | `sum_x <d_x mu\| V_nuc \|d_x nu>` for spin-free X2C-1e (libcint's `int1e_pnucp`); `l <= 9` |
 | `ecp.hpp`, `basis_io.hpp` | `ecp`, `ecp_gradient`; `load_gaussian94_ecp`, `make_ecp` | semi-local effective core potentials (Stuttgart-Cologne / def2 type, read from Gaussian94 files) and their nuclear gradient |
@@ -740,6 +740,17 @@ derivative to the atom that owns each point. Complete the response with
 positive sign for motion of the grid point and a negative sign for motion of the AO centre.
 The grid weight response and any overlap-fitting response belong to the caller's quadrature
 and choice of factors. Apply the exchange prefactor once to the complete result.
+
+The gradient call screens with `opt.screening`, like `contract_point_potential` (default threshold 1e-14; pass the
+threshold of the energy's `contract_point_potential` calls). It skips a shell pair at a point when a rigorous bound
+of the pair's centre derivatives there, from Gaussian envelopes of the shell values and of their first derivatives,
+times `max(L_a R_b, L_b R_a)` is below the threshold. Here `L_s` and `R_s` are the largest `|left[g][mu]|` and
+`|right[g][mu]|` over the functions of shell `s` at that point. Every dropped term
+`left[g][mu] right[g][nu] d(mu nu|w_g)` is then below the threshold; the header gives the resulting bounds per
+gradient element. `Screening::off()` or threshold 0 evaluates every pair at every point and gives the bits of the
+unscreened code before issue #42. Results stay bit-identical with and without a plan and for every thread count.
+On a COSX gradient shaped like DUSK's (eicosane / def2-SVP, 16 threads, threshold 1e-12) the call takes
+0.29 of its unscreened time (4.8 s -> 1.39 s) (`docs/benchmarks.md`, issue #42).
 
 ### Many point-potential calls with few points each
 
