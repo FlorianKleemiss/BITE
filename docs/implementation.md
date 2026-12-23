@@ -944,7 +944,7 @@ Source: `src/integrals/one_body_gh.cpp` lines 160–167
 
 `Workspace` is a per-thread pointer-bump arena with stack discipline: take a mark, allocate, release to the mark (`Workspace::Scope` does this RAII-style). Growth adds a block and never moves existing allocations. When the arena is released completely and consists of several blocks, they are merged into one block of the combined size, so after warm-up no heap allocation happens. Every allocation is 64-byte aligned and rounded up to a multiple of 8 doubles. Memory is not initialised; a debug build with `-DBITE_POISON_WORKSPACE` fills every allocation with a NaN (`=2`: the finite value −1.35e250), so that a read of workspace memory no kernel wrote gives a wrong result instead of passing by chance (used for backlog F3).
 
-Source: `src/integrals/workspace.hpp` lines 99–107
+Source: `src/integrals/workspace.hpp` lines 103–111
 ```cpp
   double* alloc(std::size_t n) {
     // sizes beyond any addressable arena (e.g. a negative int cast to size_t) must not wrap around in the
@@ -957,7 +957,7 @@ Source: `src/integrals/workspace.hpp` lines 99–107
     used_ += n;
 ```
 
-`alloc_slow` moves to the next block if it is large enough, else drops the blocks after the current one and adds one of twice the current capacity (at least 128 KiB, at least the request). An arena may track its high-water mark (`set_tracking`, or constructed under a `kernel::TrackPeaks`, as in the probe of the scratch estimate `bite::workspace_bytes`): then a block's fast-path `size` is the highest end reached in it (`real` is its true size), so only an allocation that raises the mark takes `alloc_slow`, which records it; `filled` keeps what was allocated from a block when the arena moved on, so unused tails do not count. An untracked arena runs exactly the code above and the unchanged `release()`: a compare per `alloc()` or per `release()` made the three-centre kernel benchmarks 1–2 % slower. Under `set_limit(n)` (a call with `ExecOptions::workspace_bytes_max`) the arena grows only by about the request and never beyond `n` doubles, else it throws `workspace_limit_error` (guide section 11.2).
+`alloc_slow` moves to the next block if it is large enough, else drops the blocks after the current one and adds one of twice the current capacity (at least 128 KiB, at least the request). An arena may track its high-water mark (`set_tracking`, or constructed under a `kernel::TrackPeaks`, as in the probe of the scratch estimate `bite::workspace_bytes`): then a block's fast-path `size` is the highest end reached in it (`real` is its true size), so only an allocation that raises the mark takes `alloc_slow`, which records it; `filled` keeps what was allocated from a block when the arena moved on, so unused tails do not count. An untracked arena runs exactly the code above and the unchanged `release()`: a compare per `alloc()` or per `release()` made the three-centre kernel benchmarks 1–2 % slower; `alloc_slow` is kept out of line (inlined, the water (ab|P) benchmark was 3–5 % slower). Under `set_limit(n)` (a call with `ExecOptions::workspace_bytes_max`) the arena grows only by about the request and never beyond `n` doubles, else it throws `workspace_limit_error` (guide section 11.2).
 
 Kernels usually make one allocation and carve it into all buffers, each part rounded up to 8 doubles (`r8`) so that 64-byte alignment is kept (e.g. `coulomb_2c3c.cpp` lines 223–227).
 

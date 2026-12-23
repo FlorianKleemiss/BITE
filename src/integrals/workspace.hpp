@@ -31,20 +31,24 @@
 #include <utility>
 #include <vector>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BITE_WS_NOINLINE __declspec(noinline)
+#else
+#define BITE_WS_NOINLINE __attribute__((noinline))
+#endif
+
 namespace bite::kernel {
 
 /// Throws bite::workspace_limit_error (src/drivers/workspace.cpp): a request of `request` doubles does not fit
 /// next to `held` doubles within the arena's limit.
 [[noreturn]] void workspace_limit_exceeded(std::size_t request, std::size_t held, std::size_t limit);
 
-namespace detail {
 /// > 0: Workspaces constructed on this thread track their high-water mark (TrackPeaks; the scratch estimate's probe).
 inline thread_local int track_new_workspaces = 0;
-}  // namespace detail
 /// RAII: Workspaces (and so ThreadStates and engines) constructed on this thread while it lives track their peak.
 struct TrackPeaks {
-  TrackPeaks() noexcept { ++detail::track_new_workspaces; }
-  ~TrackPeaks() { --detail::track_new_workspaces; }
+  TrackPeaks() noexcept { ++track_new_workspaces; }
+  ~TrackPeaks() { --track_new_workspaces; }
   TrackPeaks(const TrackPeaks&) = delete;
   TrackPeaks& operator=(const TrackPeaks&) = delete;
 };
@@ -56,7 +60,7 @@ class Workspace {
     std::size_t used = 0;
   };
 
-  Workspace() noexcept : track_(detail::track_new_workspaces > 0) {}
+  Workspace() noexcept : track_(track_new_workspaces > 0) {}
   explicit Workspace(std::size_t initial_doubles) : Workspace() { add_block(initial_doubles); }
   /// An arena whose first block is memory it does not own: n doubles at p (64-byte aligned, n a multiple of 8;
   /// it must outlive the arena and every pointer taken from it). Beyond it the arena grows by blocks of its own
@@ -182,13 +186,13 @@ class Workspace {
     double* ptr = nullptr;
     std::size_t size = 0;    // what alloc()'s fast path may use: real, or with tracking the highest end reached
     std::size_t real = 0;    // doubles owned
-    bool owned = true;       // false: the borrowed first block of Workspace(p, n, grow)
     std::size_t filled = 0;  // doubles allocated from it when the arena moved on to the next block
+    bool owned = true;       // false: the borrowed first block of Workspace(p, n, grow)
   };
 
   // alloc() beyond the fast path: the next block or a new one, and with tracking every allocation that ends
   // above the highest end reached in its block (so the fast path never raises the high-water mark)
-  double* alloc_slow(std::size_t n) {
+  BITE_WS_NOINLINE double* alloc_slow(std::size_t n) {
     if (!blocks_.empty() && blocks_[cur_].real - used_ >= n) {
       // tracking: room below the end of the current block
     } else if (!blocks_.empty() && cur_ + 1 < blocks_.size() && blocks_[cur_ + 1].real >= n) {
