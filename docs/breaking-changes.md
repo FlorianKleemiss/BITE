@@ -28,7 +28,8 @@ How to find the commit you built against: the commit hash of the BITE checkout y
   `x86-64-v3` and `native` stay available. **What to change on your side:** nothing for a build inside a parent project
   (NoSpherA2 already forces `portable`); a standalone build that wants the old code passes `-DBITE_ARCH=x86-64-v3`
   (the verify configurations, CI scripts and benchmarks that rely on the default must do so). Standalone builds with
-  the new default are slower, see `docs/benchmarks.md` (issue #52 entry) for the measured ratio. Results can differ in
+  the new default are slower: measured 1.48x the time (geometric mean over 3c/4c cases, 1.16x to 1.83x), whereas
+  `portable` plus `-mavx2 -mfma` costs 0.98x (`docs/benchmarks.md`, issue #52 entry). Results can differ in
   the last digits between the two settings (different vector width and instruction set).
 - **CPU check for AVX2/FMA builds.** A library compiled with AVX/AVX2/FMA/BMI/F16C (from `BITE_ARCH=x86-64-v3` or a
   parent's `-mavx2 -mfma`) now verifies once, at the first `Basis`/`Engine`/`DerivEngine`/`DensityFitter` construction
