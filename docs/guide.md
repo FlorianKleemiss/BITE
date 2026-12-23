@@ -503,6 +503,23 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     density bound; each skipped triple changes each element by less than the threshold): at the default 1e-14
     about 20 % of the triples of decane and 50 % of eicosane def2-SVP / def2-universal-jkfit. About 1.7 screened
     `coulomb_3c_gradient` calls at 1 thread, 1.9 to 2.0 at 8 threads.
+  * `coulomb_2c_hessian_general(aux, G)` and `coulomb_3c_hessian_general(orb, aux, Gamma)` (BITE #50) =
+    `sum_PQ G_PQ d^2(P|Q)` and `sum_mnP Gamma_mn^P d^2(mn|P)` with general weights (`G[P][Q]`, `Gamma[mu][nu][P]`
+    row-major, neither required symmetric: every ordered pair counts), for the RI-K terms whose weights do not
+    factorise: `Gamma_mn^P = sum_ij C_mi C_nj d_ij^P` and `G = sum_ij d_ij d_ij^T` are one call each instead of
+    `nocc (nocc + 1) / 2` calls of the factorised functions. `G = c c2^T` gives `coulomb_2c_hessian` bit for bit;
+    `Gamma = D (x) c` gives `coulomb_3c_hessian` to rounding (at most 4.3e-15 relative in the tests). The 3c function
+    also takes a `Coulomb3cWeights` callback instead of the `n^2 naux` tensor: `block(ish, jsh, buf)` fills
+    `buf[x][y][P]` of one orbital shell pair over every `P` (thread-safe, called concurrently for different pairs;
+    with `symmetric = true` only for `ish >= jsh`), e.g. as one small GEMM from the half-transformed
+    `X[mu][j][P] = sum_i C_mi d_ij^P`; an optional `bound(ish, jsh) >= max |Gamma|` over the pair lets screening skip a
+    pair without calling `block`. Screening as `coulomb_3c_hessian`, the bound taken from the triple's own weight
+    block (rigorous for any `Gamma`). Per orbital shell pair the second-derivative views are built once and per
+    auxiliary shell the weight block is contracted between ket and bra, so one call costs about 6.6 factorised
+    calls: 70 times faster than the `nocc (nocc + 1) / 2 = 465` factorised calls of the RI-K term of
+    (H2O)6 def2-SVP / def2-universal-jkfit at 8 threads (70 at 1 thread; `docs/benchmarks.md`). C (dense form):
+    `bite_coulomb_2c_hessian_general(aux, shell_atom, natom, G, nG, ...)`,
+    `bite_coulomb_3c_hessian_general(orb, orb_shell_atom, aux, aux_shell_atom, natom, Gamma, nGamma, ...)`.
   * `coulomb_4c_hessian(orb, nterm, Da, Db, cj, ck)` = the exact four-centre J/K term
     `sum_t sum_{mn kl} W^t_{mnkl} d^2(mn|kl)` with the densities, weights, symmetry and omega of
     `coulomb_4c_gradient` (J only: `ck = nullptr` or zeros; K only: `cj`; RHF: one term, `Da = Db = D`,

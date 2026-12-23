@@ -29,6 +29,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -75,6 +76,16 @@ void coulomb_2c_hessian(const Basis& aux, const double* c, const double* c2, int
 std::vector<double> coulomb_2c_hessian(const Basis& aux, std::span<const double> c, std::span<const double> c2,
                                        const ExecOptions& opt = {});
 
+/// General two-index weights (BITE #50): out[(3 A + x) * 3 natom + 3 B + y] = sum_PQ G_PQ d^2 (P|Q) / dR_{A,x} dR_{B,y},
+/// G: aux.nbf() x aux.nbf() row-major, not required symmetric (every ordered pair P, Q counts; the pair block enters
+/// as G_PQ + G_QP). With G = c c2^T (G_PQ = c_P c2_Q) the result is bit-identical to coulomb_2c_hessian(aux, c, c2)
+/// (same weights, same operation order); e.g. the RI-K metric term -1/2 sum_ij d_ij^T M^xy d_ij is one call with
+/// G = -1/2 sum_ij d_ij d_ij^T instead of nocc (nocc + 1) / 2 factorised calls. Method, cost, checks and
+/// conventions as coulomb_2c_hessian (no screening).
+void coulomb_2c_hessian_general(const Basis& aux, const double* G, int natom, double* out, const ExecOptions& opt = {});
+/// G: aux.nbf()^2 doubles; natom as the other vector overloads.
+std::vector<double> coulomb_2c_hessian_general(const Basis& aux, std::span<const double> G, const ExecOptions& opt = {});
+
 /// RI-J three-index term with the density and the fit coefficients held fixed:
 ///   out[(3 A + x) * 3 natom + 3 B + y] = sum_{mn P} D_mn c_P d^2 (mn|P) / dR_{A,x} dR_{B,y}
 /// D: orb.nbf() x orb.nbf() row-major, c: aux.nbf(); the density convention of coulomb_3c_gradient (D need not be
@@ -94,6 +105,58 @@ void coulomb_3c_hessian(const Basis& orb, const Basis& aux, const double* D, con
                         const ExecOptions& opt = {});
 std::vector<double> coulomb_3c_hessian(const Basis& orb, const Basis& aux, std::span<const double> D,
                                        std::span<const double> c, const ExecOptions& opt = {});
+
+/// General three-index weights (BITE #50):
+///   out[(3 A + x) * 3 natom + 3 B + y] = sum_{mn P} Gamma_mn^P d^2 (mn|P) / dR_{A,x} dR_{B,y},
+/// e.g. the RI-K term with Gamma_mn^P = sum_ij C_mi C_nj d_ij^P, which does not factorise into D_mn c_P (as
+/// coulomb_3c_hessian needs: nocc (nocc + 1) / 2 calls). Conventions of coulomb_3c_hessian: Gamma not required
+/// symmetric in m, n (every ordered pair counts, the pair block enters as Gamma_mn^P + Gamma_nm^P); orb and aux of
+/// one Angular type; shells l <= 8; any opt.omega. Dense form: Gamma[mu][nu][P] row-major, orb.nbf()^2 aux.nbf()
+/// doubles (n^2 naux: medium systems; the callback form below needs no tensor).
+/// Method: per orbital shell pair (j <= i) the pair's Gamma block over every P is gathered once and the
+/// second-derivative views of the pair (A, AA, plain) are built once; per auxiliary shell one kernel call
+/// (kernel::coulomb_3c_hess_general: one R evaluation, the ket gathered per auxiliary function, the weight block
+/// contracted between ket and bra; AA, AC, CC; the rest by translational invariance). One call costs about 6.6
+/// factorised calls ((H2O)6 def2-SVP / def2-universal-jkfit: 70 times faster than the 465 factorised calls of its
+/// RI-K term at 8 threads; docs/benchmarks.md). With Gamma = D (x) c the result equals coulomb_3c_hessian to rounding
+/// (not bit for bit: the factorised path contracts D at the cartesian level). Memory per thread: the pair views
+/// (about 10 nherm(L + 2) x pair functions doubles per primitive pair) and one pair block of
+/// nfunc(i) nfunc(j) aux.nbf() doubles; result bit-identical for every thread count.
+/// Screening (opt.screening; Estimate is treated as Rigorous; docs/implementation.md part 2, section 5.5): the
+/// bound of coulomb_3c_hessian with sum_r |w_r| sum_f |c_f| replaced by sum_{r, f} |W_rf| over the symmetrised
+/// weight block of the triple, computed from the block itself, so each skipped triple changes each element by less
+/// than the threshold for any Gamma. Screening::off(), enabled = false or a threshold <= 0 (or not finite) computes
+/// every triple.
+void coulomb_3c_hessian_general(const Basis& orb, const Basis& aux, const double* Gamma, int natom, double* out,
+                                const ExecOptions& opt = {});
+/// Gamma: orb.nbf()^2 aux.nbf() doubles; natom as the other vector overloads.
+std::vector<double> coulomb_3c_hessian_general(const Basis& orb, const Basis& aux, std::span<const double> Gamma,
+                                               const ExecOptions& opt = {});
+
+/// Weight source of the callback form of coulomb_3c_hessian_general (the consumer builds Gamma on the fly, e.g.
+/// from a half-transformed X[mu][j][P] = sum_i C_mi d_ij^P as one GEMM per pair: Gamma_mn^P = sum_j X[mu][j][P] C_nj).
+struct Coulomb3cWeights {
+  /// block(ish, jsh, buf) must write buf[x][y][P] = Gamma[offset(ish) + x][offset(jsh) + y][P] for every function
+  /// x of orbital shell ish, y of jsh and every auxiliary function P: nfunc(ish) nfunc(jsh) aux.nbf() doubles,
+  /// row-major (buf is not zeroed). Called once per needed ordered pair, concurrently from several threads for
+  /// different pairs (must be thread-safe); an exception propagates out of coulomb_3c_hessian_general.
+  std::function<void(std::size_t ish, std::size_t jsh, double* buf)> block;
+  /// true: Gamma_mn^P = Gamma_nm^P for every m, n, P (e.g. RI-K); block is called for ish >= jsh only and an
+  /// off-diagonal pair block enters twice. false: block is also called for (jsh, ish), ish > jsh.
+  bool symmetric = true;
+  /// Optional (empty: no pair pre-screening, block is called for every pair). With screening, bound(ish, jsh) for
+  /// ish >= jsh must return an upper bound of |Gamma_mn^P| over mu in ish, nu in jsh (both orders) and every P; a
+  /// pair whose rigorous bound with it is below the threshold is skipped without calling block, and the work split
+  /// uses the kept pairs. A bound that is too small breaks the error guarantee.
+  std::function<double(std::size_t ish, std::size_t jsh)> bound;
+};
+/// Callback form: as the dense form with Gamma supplied per orbital shell pair by w (see Coulomb3cWeights). The
+/// triple test always uses the exact block; without w.bound every pair's block is requested. std::invalid_argument
+/// if w.block is empty (and there is work).
+void coulomb_3c_hessian_general(const Basis& orb, const Basis& aux, const Coulomb3cWeights& w, int natom, double* out,
+                                const ExecOptions& opt = {});
+std::vector<double> coulomb_3c_hessian_general(const Basis& orb, const Basis& aux, const Coulomb3cWeights& w,
+                                               const ExecOptions& opt = {});
 
 // ---- Coulomb classes (exact four-centre J/K terms) -----------------------------------------------------------
 

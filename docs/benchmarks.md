@@ -303,6 +303,28 @@ threads, eicosane 7735 / 1230 ms against 4503 / 620 ms = 1.72 / 1.99; with the r
 (decane) 14.2 % of the triples are skipped, 1860 / 297 ms = 1.69 / 1.94 gradients (before: 1.91 / 1.98). The
 Hessian speeds up 6.3 times from 1 to 8 threads, the gradient 7.2 times (backlog row 28).
 
+### General weights: the RI-K three-index Hessian term in one call (W52 i50, BITE #50, AKL007, 2026-12-23)
+
+(H2O)6 (3 x 2 x 1 grid, O-O 3.0 A) def2-SVP (144 functions) / def2-universal-jkfit (678 functions), nocc = 30:
+`Gamma_mn^P = sum_ij C_mi C_nj d_ij^P` from core-guess orbitals and Coulomb-fitted `d_ij` (built by the test, 1.1 s),
+default screening. One `coulomb_3c_hessian_general` call (dense tensor, 100 MB; or the callback building each pair
+block from `X[mu][j][P] = sum_i C_mi d_ij^P`) against the `nocc (nocc + 1) / 2 = 465` `coulomb_3c_hessian` calls with
+`D = C_i C_j^T + C_j C_i^T`, `c = d_ij` that give the same term (results agree to 1.9e-13 relative). One Slurm job on
+a shared node (AKL005, 16 cpus = 8 cores with their hyperthreads, OMP_PROC_BIND=close), interleaved rounds with
+alternating order; ratio = factorised / general, geometric mean over the rounds with 95 % t-interval; times are
+medians. Not an `ab.sh` run: both sides are in one binary (`properties.test_hessian_general_weights`, "measure:" case,
+`--no-skip`, BITE_I50_THREADS / BITE_I50_ROUNDS).
+
+| threads | rounds | general, dense (s) | general, callback (s) | 465 factorised calls (s) | speed-up dense | speed-up callback |
+|---|---|---|---|---|---|---|
+| 8 | 15 | 0.302 | 0.306 | 21.11 | 70.2 [68.4, 72.0] | 69.6 [68.2, 71.1] |
+| 1 | 10 | 2.10 | 2.16 | 152.6 | 70.3 [66.8, 73.9] | 69.3 [66.1, 72.7] |
+
+One general call costs about 6.6 factorised calls (per triple the weight block is contracted between the ket and
+the pair's uncontracted views, `implementation.md` part 2 section 5.5), so the gain is about
+`nocc (nocc + 1) / 2 / 6.6` and grows with nocc; building the blocks through the callback costs about as much as
+reading the dense tensor.
+
 ### `coulomb_4c_hessian` against the gradient (S6-15/16, AKL007, 2026-12-12)
 
 RHF two-electron term (one term, Da = Db = core-Hamiltonian density, cj = 1/2, ck = -1/4), spherical, omega 0,

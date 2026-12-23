@@ -90,4 +90,14 @@ ContractedHessBra contract_hess_bra(const ShellPairData& base, const ShellView& 
 void coulomb_3c_hess_contracted(const ContractedHessBra& cb, const ShellPairData& c, const double* cvec, double omega,
                                 Workspace& ws, double aa[6], double ac[9], double cc[6]);
 
+/// General-weight form (coulomb_3c_hessian_general, BITE #50): adds sum_{r, col} G[col][r] d^2 (ab|c)[r][col] for the
+/// centre pairs AA (aa[6]), AC (ac[3 x + y]) and CC (cc[6]) as coulomb_3c_hess_contracted, with a weight that need not
+/// factorise into a pair part and a ket part. ab: make_hess_pair with at least kHessNeedA | kHessNeedAA (and the base
+/// E); c: one-centre data, same Angular; G: [ncol][nr], ncol = c.ncontr_a * c.nfa (the ket functions in shell
+/// order), nr = ab.base.nrows (pair rows in E order). Per bra primitive pair one R evaluation of order L + 2 + lc, the
+/// ket gather per column into W2[col][h] (h in box(L + 2)), V[h][r] = sum_col G[col][r] W2[col][h], then
+///   AA_e = E^AA_e . V,   AC_xy = -E^A_x . V[h + e_y],   CC_e = E . V[h + e_x + e_y]   (sums over h and r).
+void coulomb_3c_hess_general(const HessPair& ab, const ShellPairData& c, const double* G, double omega, Workspace& ws,
+                             double aa[6], double ac[9], double cc[6]);
+
 }  // namespace bite::kernel
