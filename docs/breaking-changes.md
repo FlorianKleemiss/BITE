@@ -25,17 +25,17 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 - **`BITE_ARCH` defaults to `portable` on every platform** (issue #52; was `x86-64-v3` on x86-64 except Apple).
   BITE is then compiled with the flags the build or the parent project sets, no longer with a hard `-march=x86-64-v3`
   that overrode a parent's ISA choice (NoSpherA2's SSE4.2 build got AVX2/FMA objects and died with SIGILL).
-  `x86-64-v3` and `native` stay available. **What to change on your side:** nothing for a build inside a parent project
-  (NoSpherA2 already forces `portable`); a standalone build that wants the old code passes `-DBITE_ARCH=x86-64-v3`
-  (the verify configurations, CI scripts and benchmarks that rely on the default must do so). Standalone builds with
-  the new default are slower: measured 1.48x the time (geometric mean over 3c/4c cases, 1.16x to 1.83x), whereas
-  `portable` plus `-mavx2 -mfma` costs 0.98x (`docs/benchmarks.md`, issue #52 entry). Results can differ in
-  the last digits between the two settings (different vector width and instruction set).
-- **CPU check for AVX2/FMA builds.** A library compiled with AVX/AVX2/FMA/BMI/F16C (from `BITE_ARCH=x86-64-v3` or a
-  parent's `-mavx2 -mfma`) now verifies once, at the first `Basis`/`Engine`/`DerivEngine`/`DensityFitter` construction
-  or C API call, that the CPU has them, and throws the new `bite::UnsupportedCpuError` (`include/bite/error.hpp`, derives
-  from `std::runtime_error`) instead of dying with SIGILL. C ABI: new status `BITE_ERR_UNSUPPORTED_CPU` (6), message in
-  `bite_last_error()`. Code that switches over `bite_status` exhaustively needs the new case. Additions: `error.hpp`.
+  `x86-64-v3` and `native` stay available. **What to change on your side:** a parent that relied on the old default
+  now gets ITS OWN flags for BITE, which for most parents means SSE2 and a silent slowdown (measured 1.48x the time,
+  geometric mean over 3c/4c cases, 1.16x to 1.83x, `docs/benchmarks.md`): DUSK (`add_subdirectory` without `BITE_ARCH`)
+  must pass `-DBITE_ARCH=x86-64-v3` or build with `-mavx2 -mfma` (the latter measured 0.98x, i.e. no loss); NoSpherA2
+  already forces `portable`; standalone builds, CI scripts and benchmarks that rely on the default pass
+  `-DBITE_ARCH=x86-64-v3` (verify and `ab.sh` already do). Results can differ in the last digits between the settings.
+- **Load-time CPU check.** A library compiled for AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE or AVX-512 (from
+  `BITE_ARCH=x86-64-v3`/`native` or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) verifies CPU and OS support when it
+  is loaded, before `main`, and on a mismatch prints one line to stderr (missing features, "rebuild with
+  `-DBITE_ARCH=portable`") and `abort()`s, instead of dying with SIGILL somewhere later. There is no exception and no
+  status code: nothing of BITE can run before the check. Additions: `bite::cpu_supported()`, C `bite_cpu_supported()`.
 
 - `Engine` and `DerivEngine` reject a hand-built `ShellView` (one not taken from a `Basis`) whose exponent is zero,
   negative, NaN or infinite, or whose centre has a non-finite coordinate, when it is a cached shell: `a` and `b` of

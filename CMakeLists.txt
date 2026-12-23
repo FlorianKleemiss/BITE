@@ -48,15 +48,16 @@ if(BITE_HAVE_OPENBLAS)
   target_include_directories(bite PRIVATE "${BITE_LAPACKE_INCLUDE_DIR}")
 endif()
 bite_apply_options(bite)
-# The CPU-feature check must run on CPUs that lack what the rest of the library is compiled for (x86-64-v3 or a parent's
-# -mavx2): compile it without those features, after the target flags.
+# cpu_guard.cpp is the load-time check that the CPU has what the rest of the library is compiled for (x86-64-v3, native,
+# or a parent's -mavx2): it must itself contain no AVX/BMI instruction, so it is compiled with those switched off, AFTER
+# the target and parent flags (CMake appends source-file options last; tests/cpu_guard_isa.cmake checks the object).
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x64|x86|i[3-6]86)$")
-  if(BITE_CLANG_CL)
-    set(_nofeat /clang:-mno-avx /clang:-mno-avx2 /clang:-mno-fma /clang:-mno-bmi /clang:-mno-bmi2 /clang:-mno-f16c)
+  if(MSVC AND NOT BITE_CLANG_CL)
+    set(_nofeat /arch:SSE2)
   else()
-    set(_nofeat -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-f16c)
+    set(_nofeat -mno-avx512f -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-f16c -mno-lzcnt -mno-movbe)
   endif()
-  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_check.cpp" PROPERTIES COMPILE_OPTIONS "${_nofeat}")
+  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_guard.cpp" PROPERTIES COMPILE_OPTIONS "${_nofeat}")
 endif()
 
 # ---- optional libcint reference (another task provides this file) --------
@@ -118,6 +119,15 @@ if(BITE_BUILD_TESTS)
   endfunction()
 
   bite_add_test_exe(unit)
+  # the load-time CPU guard object must be free of AVX/BMI/AVX-512 code (disassembly check)
+  if(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    find_program(BITE_OBJDUMP NAMES objdump llvm-objdump)
+    if(BITE_OBJDUMP)
+      add_test(NAME unit.cpu_guard_isa COMMAND ${CMAKE_COMMAND} -DOBJDUMP=${BITE_OBJDUMP}
+        "-DOBJS=$<JOIN:$<TARGET_OBJECTS:bite>,|>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_guard_isa.cmake")
+      set_tests_properties(unit.cpu_guard_isa PROPERTIES LABELS unit)
+    endif()
+  endif()
   bite_add_test_exe(properties)
   bite_add_test_exe(golden)
   # allocation-failure tests: replace the global operator new, hence their own executable

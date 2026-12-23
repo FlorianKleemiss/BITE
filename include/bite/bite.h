@@ -86,9 +86,7 @@ typedef enum bite_status {
   BITE_ERR_BUFFER_TOO_SMALL = 2, /* output capacity smaller than the required number of elements */
   BITE_ERR_IO = 3,               /* basis, ECP or StoredJK file could not be read or parsed, element missing */
   BITE_ERR_OUT_OF_MEMORY = 4,    /* an allocation failed (std::bad_alloc), or a memory budget is exceeded */
-  BITE_ERR_INTERNAL = 5,         /* any other failure */
-  BITE_ERR_UNSUPPORTED_CPU = 6   /* the library was compiled for AVX2/FMA (BITE_ARCH=x86-64-v3, -mavx2) and this
-                                    CPU lacks them; checked at first use instead of dying with SIGILL */
+  BITE_ERR_INTERNAL = 5          /* any other failure */
 } bite_status;
 
 /* Basis normalisation (see bite/basis.hpp). UNIT: coefficients refer to normalised primitives,
@@ -105,6 +103,7 @@ typedef struct bite_engine bite_engine; /* opaque, one per thread */
 /* ---- library info ------------------------------------------------------------------------ */
 BITE_API int bite_version(int* major, int* minor, int* patch);
 BITE_API const char* bite_version_string(void); /* "major.minor.patch", never NULL */
+BITE_API int bite_cpu_supported(void);          /* 1 if the CPU has what this build needs (see bite::cpu_supported) */
 BITE_API const char* bite_build_info(void);     /* openmp/blas/arch of this build */
 /* Message of the last failure on the calling thread ("" if none yet). Never NULL. The only error
  * channel: every function of this header reports through it. */

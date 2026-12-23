@@ -19,7 +19,6 @@
 #include "bite/derivatives.hpp"
 #include "bite/bite.h"
 #include "bite/bite.hpp"
-#include "core/cpu_check.hpp"
 
 struct bite_basis {
   bite::Basis basis;
@@ -61,15 +60,11 @@ inline void require(bool ok, const char* msg) {
 template <class F>
 int guard(F&& f) noexcept {
   try {
-    bite::detail::require_cpu_features();
     f();
     return BITE_OK;
   } catch (const Error& e) {
     last_error() = e.msg;
     return e.code;
-  } catch (const bite::UnsupportedCpuError& e) {
-    last_error() = e.what();
-    return BITE_ERR_UNSUPPORTED_CPU;
   } catch (const std::bad_array_new_length&) {  // derived from bad_alloc: a size that cannot exist, not low memory
     last_error() = "size too large: array length not representable";
     return BITE_ERR_INVALID_ARGUMENT;

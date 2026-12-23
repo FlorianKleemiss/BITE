@@ -7,8 +7,10 @@
 #include <stdexcept>
 #include <string>
 
-#include "core/cpu_check.hpp"
 #include "core/indexing.hpp"
+
+#include "core/cpu_features.h"
+BITE_CPU_GUARD_ANCHOR  // pulls cpu_guard.cpp (load-time CPU check) into every static link of this file
 
 namespace bite {
 
@@ -34,7 +36,6 @@ namespace {
 
 Basis::Basis(std::vector<Shell> shells, Angular angular, Normalization norm)
     : input_(std::move(shells)), angular_(angular), norm_(norm) {
-  detail::require_cpu_features();
   meta_.reserve(input_.size());
   for (std::size_t s = 0; s < input_.size(); ++s) {
     const Shell& sh = input_[s];

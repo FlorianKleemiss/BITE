@@ -5,12 +5,14 @@
 #include <vector>
 
 #include "bite/derivatives.hpp"
-#include "core/cpu_check.hpp"
 #include "core/portability.hpp"
 #include "drivers/options_check.hpp"
 #include "drivers/shell_check.hpp"
 #include "drivers/shell_pair_key.hpp"
 #include "integrals/deriv_kernels.hpp"
+
+#include "core/cpu_features.h"
+BITE_CPU_GUARD_ANCHOR  // pulls cpu_guard.cpp (load-time CPU check) into every static link of this file
 
 namespace bite {
 
@@ -116,8 +118,7 @@ struct DerivEngine::Impl {
   std::span<const double> result() const { return {buf.data(), n_out}; }
 };
 
-DerivEngine::DerivEngine(Angular angular)
-    : impl_((detail::require_cpu_features(), std::make_unique<Impl>(angular))) {}
+DerivEngine::DerivEngine(Angular angular) : impl_(std::make_unique<Impl>(angular)) {}
 DerivEngine::~DerivEngine() = default;
 DerivEngine::DerivEngine(DerivEngine&&) noexcept = default;
 DerivEngine& DerivEngine::operator=(DerivEngine&&) noexcept = default;

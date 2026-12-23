@@ -2469,7 +2469,5 @@ copy (`audit/w52/i52/scripts/ab.sh`, new side with `NEW_ARCH` / `NEW_XF` env) bu
   7 slower. This is what a standalone build that does not pass `-DBITE_ARCH=x86-64-v3` loses (SSE2 only: 2-wide SIMD, no FMA).
 - (b) new = `BITE_ARCH=portable` + `CMAKE_CXX_FLAGS="-mavx2 -mfma"` (`bench/20261223-175038-i52-b-portable-avx2`):
   geometric mean **0.981**, per case 0.970 [0.967, 0.973] to 0.988 [0.984, 0.991]; 5 faster, 0 slower, 2 no difference
-  (4c water cc-pVTZ, 4c water def2-SVP). So the parent's `-mavx2 -mfma` recovers the speed (the 2 % is probably the
-  missing `-march`-wide scheduling, BMI and F16C, not a loss of SIMD width); `-march=x86-64-v3` is no longer needed for speed
-  when the parent already sets AVX2/FMA.
+  (4c water cc-pVTZ, 4c water def2-SVP). So the parent's `-mavx2 -mfma` recovers the whole speed: 4-wide AVX2 and FMA are what matters. The 2 % in favour of the new side is not explained by missing features (that side has fewer BMI/F16C instructions, not more); it is a small effect, probably code layout or scheduling of a build without the `x86-64-v3` tuning, and was not investigated. `-march=x86-64-v3` is not needed for speed when the parent already sets AVX2/FMA.
 - build_jk (scf suite) was not measured. Not measured here: results of the two ISA settings differ in the last digits.

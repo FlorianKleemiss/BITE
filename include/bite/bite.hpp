@@ -2,7 +2,6 @@
 #pragma once
 
 #include "bite/config.hpp"
-#include "bite/error.hpp"
 #include "bite/basis.hpp"
 #include "bite/basis_io.hpp"
 #include "bite/engine.hpp"
@@ -34,5 +33,10 @@ const char* version_string() noexcept;
 
 /// One-line description of the build configuration (OpenMP / BLAS / arch).
 const char* build_info() noexcept;
+
+/// True if this CPU and OS have every instruction-set extension the library was compiled for (AVX, AVX2, FMA, BMI,
+/// AVX-512, ...: BITE_ARCH=x86-64-v3 / native or a parent's -mavx2). Always true in a running process: a library
+/// that is not supported prints a message and abort()s when it is loaded (src/core/cpu_guard.cpp), before main().
+bool cpu_supported() noexcept;
 
 }  // namespace bite
