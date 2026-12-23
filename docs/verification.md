@@ -154,6 +154,8 @@ element unless said otherwise.
 | `coulomb_3c_hessian` (omega 0 / erf / erfc, spherical and Cartesian, contracted, orbital s-g, aux to l = 8, coincident atoms) and its (ab\|c) second-derivative blocks (internal) | libcint `int3c2e_ipip1` / `ipvip1` / `ip1ip2` / `ipip2`, every ordered pair and aux shell, contracted in the test; 5-point central differences of `coulomb_3c_gradient`; blocks: libcint per block (l <= 4/4/5) and 5-point FD of `DerivEngine::coulomb` (l = 5..8) | `ref.test_ref_hessian_3c`, `ref.test_ref_hess_3c_blocks`, `properties.test_hessian_coulomb_3c`, `properties.test_hess_3c_blocks_fd` | libcint 1.7e-13, FD 1.4e-11; blocks 1.1e-12 / 2.2e-10 (below) |
 | `coulomb_3c_hessian` screening (default 1e-14, 1e-10, 1e-7, 1e-4; off) | the unscreened result of the same driver; screening off also against the code before screening (3b5a79f), bit for bit | `properties.test_hessian_3c_screening` | <= skipped triples x threshold per element (measured 0.002 to 1.9 threshold); off: identical bits |
 | `coulomb_4c_hessian` (J, K, J+K, omega 0 / erf / erfc, spherical and Cartesian, contracted, coincident atoms; screening 1e-14 .. 1e-4, off) and its (ab\|cd) second-derivative blocks (internal) | 5-point central differences (h = 1e-3 bohr) of `coulomb_4c_gradient`; plain-loop contraction of the 78-component blocks over every ordered quartet; blocks: libcint `int2e_ipip1` / `ipvip1` / `ip1ip2` per block (l <= 3), 5-point FD of `DerivEngine::coulomb` (l = 4..8); screening: the unscreened driver | `properties.test_hessian_coulomb_4c`, `ref.test_ref_hess_4c_blocks`, `properties.test_hess_4c_blocks_fd` | FD 6.7e-12, blocks contraction 1.1e-14; blocks libcint 1.4e-12 / FD 8.2e-11; screening <= skipped quartets x threshold (below) |
+| `multipole_hessian` (orders 0..4; spherical and Cartesian, l = 0..8) | 5-point central differences (h = 1e-3 bohr) of the gradient contracted from `multipole_deriv` (ip1, l+-1 method); row sums against the gradient of the order - 1 multipole (origin derivative); order 0 against `overlap_hessian`; dipole: libcint `int1e_ipipr`, `int1e_iprip` with the common origin, every block directly; see the section below | `properties.test_hessian_multipole`, `ref.test_ref_hessian_multipole` | FD: 5.3e-11; row sums 4.2e-14; libcint molecules 9.9e-14, l <= 8: 1.2e-10 |
+| `multipole_deriv_atoms` (orders 0..4) | 5-point central differences (h = 1e-3 bohr) of `multipole()`; `multipole_deriv` (ip1) + transpose; sum over atoms against `e_x(c) multipole(order - 1)`; `sum D out` against the `multipole_deriv` gradient | `properties.test_hessian_multipole` | FD: 3.5e-11; ip1 3.0e-14; origin term 7.3e-14 |
 | `nuclear_deriv_atoms` | 5-point central differences (h = 1e-3 bohr) of `nuclear()`, shells and charges moved with their atom; `sum D out` against `nuclear_gradient`; sum over atoms against 0 or `-DerivEngine::nuclear_all` of the fixed charges; all charges fixed against `nuclear_deriv` (ip1) + transpose; see the section below | `properties.test_deriv_atoms_nuclear` | FD: 2.4e-11; gradient 1.7e-14; invariance 2.5e-15; `nuclear_deriv` 1.6e-15 |
 | `build_jk` (both overloads, several densities, non-symmetric density, J only / K only, erf, erfc, screening off / 1e-14 / 1e-9), `StoredJK` | libcint `int2e`, contracted in the test | `ref.test_ref_jk` | about 1e-13 |
 | `contract_3c_density`, `contract_3c_coefficients`, `DensityFitter::fit` / `solve`, `fit_density`, `coulomb_matrix`, `coulomb_matrix_ri` (Coulomb and overlap metric; solver Auto, Cholesky, Eigen) | libcint `int3c2e`, `int2c2e`, overlaps; long-double Gauss-Jordan in the test | `ref.test_ref_fitting` | contractions 2e-14; c 1.3e-9 (metric condition 5.5e7); J 1.8e-11 |
@@ -521,6 +523,40 @@ plus its transpose restricted to the functions of `A` to 1.6e-15 / 9.2e-16 (COFN
 matrix is exactly symmetric; 1, 3 and 8 threads give bit-identical results, and so does a subset of the atoms in
 another order with repeats (benzene/def2-TZVP). `bite_nuclear_deriv_atoms` returns the C++ result bit for bit, with
 and without `charge_atom` (water/def2-SVP).
+
+### `multipole_hessian` and `multipole_deriv_atoms` (BITE #43, AKL007, 2026-12-23)
+
+`tests/properties/test_hessian_multipole.cpp`, `tests/ref/test_ref_hessian_multipole.cpp`; origin (0.31, -0.74,
+0.52) bohr (on no atom), random non-symmetric `D`, max |difference| relative to the largest element over all
+components. `multipole_hessian` against the 5-point central difference (h = 1e-3 bohr, criterion 1e-9) of the gradient
+`sum D dM/dR` contracted in the test from the ip1 tensor `multipole_deriv` (l+-1 method over the cartesian multipole
+kernels, independent of the Gauss-Hermite second-derivative kernel), every shell of an atom moved, the origin fixed.
+Row sums `sum_B H^c[A x][B y]` against `e_y(c)` times the gradient of the order - 1 component `c - e_y` (criterion
+1e-11). `multipole_deriv_atoms` against the 5-point central difference of `multipole()` (criterion 1e-9), against
+`multipole_deriv` plus its transpose restricted to the functions of the atom, and the sum over every atom against
+`e_x(c) multipole(order - 1)[c - e_x]` (criterion 1e-12). Worst over orders 0..4 (synthetic: `hessian_test_basis`,
+four atoms, l = 0..8, general contractions):
+
+| System | H: FD of the `multipole_deriv` gradient | H: row sums | `deriv_atoms`: FD of `multipole()` | ip1 | sum over atoms |
+|---|---|---|---|---|---|
+| water/cc-pVQZ sph | 1.1e-11 | 5.0e-15 | 6.6e-12 | 9.3e-16 | 7.1e-15 |
+| water/cc-pVQZ cart | 6.2e-12 | 3.4e-15 | 2.6e-12 | 1.0e-15 | 9.9e-15 |
+| synthetic l <= 8 sph | 5.3e-11 | 4.2e-14 | 3.5e-11 | 3.0e-14 | 7.3e-14 |
+| synthetic l <= 8 cart | 5.7e-12 | 6.7e-15 | 4.8e-12 | 5.3e-15 | 2.0e-14 |
+
+Dipole (order 1) against libcint's second-derivative dipole integrals with the common origin, `int1e_ipipr`
+(components `[u][v][c]`) for AA and BB and `int1e_iprip` (`[u][c][v]`) for AB, every ordered shell pair, pairs on one
+atom included: water/cc-pVQZ 2.0e-14 / 1.4e-14 (sph / cart), COFNH2/cc-pVTZ 6.0e-14 / 9.9e-14, synthetic l <= 8
+1.1e-10 / 1.2e-10 (libcint's digit loss at high l, as for the overlap); in libcint's sum the pairs on one atom (which
+`multipole_hessian` skips for order <= 1) cancel to 2.3e-15 of the magnitude of their terms. Order 0 equals
+`overlap_hessian` within 1e-13 (benzene/def2-TZVP). Every Hessian component and every derivative matrix is exactly
+symmetric; 1, 3 and 8 threads give bit-identical results (benzene/def2-TZVP, orders 1, 2), `H(D) = H((D + D^T)/2)`
+to 1e-13; a subset of atoms in another order with repeats and a shell-less atom gives the same doubles;
+`sum D out` matches the `multipole_deriv` gradient to 1e-12. One atom: dipole Hessian exactly zero, quadrupole
+`H^xx[x][x] = 2 sum D S`, `H^xy[x][y] = sum D S`. The C entry points return the C++ result bit for bit (water/def2-SVP,
+orders 1 and 2). Timing (skipped test case "timing:", Slurm node, decane/def2-SVP, 250 functions): `multipole_hessian`
+order 1 42 ms at 1 thread (6.2 ms at 8; `overlap_hessian` 5.1 / 1.0 ms, `multipole_deriv` order 1 22 / 4.0 ms), order
+2 84 / 12.7 ms; `multipole_deriv_atoms` for all 32 atoms (144 MB output) 318 / 89 ms. Single runs, not `ab.sh`.
 
 ### `ecp_hessian` and `ecp_deriv_atoms` (AKL007, 2026-12-11)
 
