@@ -4,7 +4,7 @@
 // Two schemes, both bit-identical for every thread count:
 //   (1) HessianAccumulator: fixed chunks of work items, one upper-triangle buffer per chunk. General: any
 //       number of centres, contributions on arbitrary atom pairs. coulomb_2c_hessian, coulomb_3c_hessian,
-//       nuclear_hessian.
+//       nuclear_hessian, multipole_hessian (several matrices at once: nmat).
 //   (2) hessian_2c_invariant: one task per atom pair with a slot of six doubles. Only for two-centre classes
 //       X(A - B) (contributions h, -h on one atom pair). overlap_hessian, kinetic_hessian.
 // Why (2) is not expressed through (1): (1) sums an element first within a chunk, then over the chunks
@@ -40,6 +40,9 @@
 //                           C1 on atom A, C2 on atom B; A == B allowed: H[A][A] += blk + blk^T)
 // Memory: nchunk upper triangles of 3 natom (3 natom + 1) / 2 doubles, nchunk <= kMaxChunks and capped so that
 // they stay below kBudgetDoubles (natom > ~400 means fewer than 128 chunks, hence less parallelism).
+// Several matrices (nmat > 1, e.g. one per multipole component): each chunk holds nmat upper triangles,
+// matrix(s, m) addresses matrix m of a slot, finish writes out[m][3 natom][3 natom]; the budget covers all of
+// them. With nmat = 1 everything is as described above.
 //
 // ---- (2) hessian_2c_invariant ------------------------------------------------------------------------------
 // For a translationally invariant TWO-centre class X(A - B) contracted with fixed weights and a shell pair
@@ -76,14 +79,17 @@ class HessianAccumulator {
   static constexpr std::size_t kMaxChunks = 128;
   static constexpr std::size_t kBudgetDoubles = std::size_t{1} << 24;  // 128 MiB of chunk buffers at most
 
-  /// natom >= 0 atoms; cost[i] >= 0: estimated cost of item i. Items are visited in index order.
-  HessianAccumulator(int natom, std::span<const double> cost)
-      : n_(3 * static_cast<std::size_t>(natom > 0 ? natom : 0)), tri_(n_ * (n_ + 1) / 2), row_(n_) {
+  /// natom >= 0 atoms; cost[i] >= 0: estimated cost of item i. Items are visited in index order. nmat >= 1
+  /// matrices of 3 natom x 3 natom.
+  HessianAccumulator(int natom, std::span<const double> cost, std::size_t nmat = 1)
+      : n_(3 * static_cast<std::size_t>(natom > 0 ? natom : 0)), tri_(n_ * (n_ + 1) / 2), nmat_(nmat), row_(n_) {
     if (natom < 0) throw std::invalid_argument("bite: natom must be >= 0");
+    if (nmat == 0) throw std::invalid_argument("bite: nmat must be >= 1");
     for (std::size_t r = 0; r < n_; ++r) row_[r] = r * n_ - r * (r + 1) / 2;  // packed (r, c) = row_[r] + c, c >= r
     const std::size_t nitem = cost.size();
     std::size_t nchunk = 0;
-    if (nitem > 0 && tri_ > 0) nchunk = std::min({nitem, kMaxChunks, std::max<std::size_t>(1, kBudgetDoubles / tri_)});
+    if (nitem > 0 && tri_ > 0)
+      nchunk = std::min({nitem, kMaxChunks, std::max<std::size_t>(1, kBudgetDoubles / (nmat_ * tri_))});
     bounds_.assign(nchunk + 1, nitem);
     if (nchunk > 0) {
       double total = 0.0;
@@ -97,7 +103,7 @@ class HessianAccumulator {
         if (acc >= total * static_cast<double>(k) / static_cast<double>(nchunk) || nitem - (i + 1) == nchunk - k)
           bounds_[k++] = i + 1;
       }
-      buf_.reset(new double[nchunk * tri_]);  // zeroed per chunk by slot() (first touch by the working thread)
+      buf_.reset(new double[nchunk * nmat_ * tri_]);  // zeroed per chunk by slot() (first touch by the working thread)
     }
   }
 
@@ -105,12 +111,14 @@ class HessianAccumulator {
   std::size_t begin(std::size_t k) const noexcept { return bounds_[k]; }
   std::size_t end(std::size_t k) const noexcept { return bounds_[k + 1]; }
 
-  /// Upper-triangle buffer of chunk k, zeroed by this call (call it once per chunk, before adding).
+  /// Upper-triangle buffer(s) of chunk k, zeroed by this call (call it once per chunk, before adding).
   double* slot(std::size_t k) noexcept {
-    double* s = buf_.get() + k * tri_;
-    std::fill(s, s + tri_, 0.0);
+    double* s = buf_.get() + k * nmat_ * tri_;
+    std::fill(s, s + nmat_ * tri_, 0.0);
     return s;
   }
+  /// Matrix m (< nmat) of a slot: the buffer to pass to add_self / add_pair.
+  double* matrix(double* s, std::size_t m) const noexcept { return s + m * tri_; }
 
   void add_self(double* s, int A, const double* blk) const noexcept {
     const std::size_t a = 3 * static_cast<std::size_t>(A);
@@ -131,24 +139,26 @@ class HessianAccumulator {
     }
   }
 
-  /// out (9 natom^2 doubles, overwritten) = sum of the chunk buffers in chunk order, mirrored. Every chunk's
-  /// slot() must have been called. Rows are summed in parallel; the per-element order is fixed.
+  /// out (nmat x 9 natom^2 doubles, overwritten) = sum of the chunk buffers in chunk order, mirrored. Every
+  /// chunk's slot() must have been called. Rows are summed in parallel; the per-element order is fixed.
   void finish(double* out, int nthreads) const {
     const std::size_t n = n_, nk = nchunk();
-    parallel_for(n, nthreads, [&](std::size_t r, ThreadState&) {
-      double* o = out + r * n;
+    parallel_for(nmat_ * n, nthreads, [&](std::size_t mr, ThreadState&) {
+      const std::size_t m = mr / (n > 0 ? n : 1), r = mr - m * n;
+      double* om = out + m * n * n;
+      double* o = om + r * n;
       std::fill(o + r, o + n, 0.0);
       for (std::size_t k = 0; k < nk; ++k) {
-        const double* s = buf_.get() + k * tri_ + row_[r];
+        const double* s = buf_.get() + (k * nmat_ + m) * tri_ + row_[r];
         for (std::size_t c = r; c < n; ++c) o[c] += s[c];
       }
-      for (std::size_t c = r + 1; c < n; ++c) out[c * n + r] = o[c];
+      for (std::size_t c = r + 1; c < n; ++c) om[c * n + r] = o[c];
     });
   }
 
  private:
   std::size_t at(std::size_t r, std::size_t c) const noexcept { return row_[r] + c; }  // r <= c
-  std::size_t n_, tri_;
+  std::size_t n_, tri_, nmat_;
   std::vector<std::size_t> row_;
   std::vector<std::size_t> bounds_;
   std::unique_ptr<double[]> buf_;

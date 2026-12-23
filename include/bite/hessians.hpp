@@ -16,6 +16,7 @@
 // * Bit-identical for every thread count (accumulation schemes: src/drivers/hessian_accum.hpp).
 // * Translational invariance: sum_B out[(3 A + x) * 3 natom + 3 B + y] = 0 (to rounding) whenever every
 //   centre belongs to an atom. It is also used to save work (centres on one atom cancel and are skipped).
+//   Exception: multipole_hessian, whose operator origin is fixed (see there).
 // * Differentiated shells must have l <= 8 (max_angular_momentum - 2); std::invalid_argument otherwise.
 // * Execution: ExecOptions (drivers.hpp). opt.omega selects the operator of the Coulomb classes as everywhere
 //   (0: 1/r, > 0: erf, < 0: erfc) and is validated there as everywhere (finite, |omega| <= max_abs_omega, else
@@ -28,6 +29,7 @@
 //   atom, as nuclear_gradient); std::invalid_argument for a shell with atom < 0; result 9 natom^2 doubles.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <span>
 #include <vector>
@@ -63,6 +65,22 @@ void nuclear_hessian(const Basis& basis, std::span<const PointCharge> charges, c
 std::vector<double> nuclear_hessian(const Basis& basis, std::span<const PointCharge> charges,
                                     std::span<const double> D, std::span<const int> charge_atom = {},
                                     const ExecOptions& opt = {});
+
+/// sum_mn D_mn d^2 M^c_mn / dR_{A,x} dR_{B,y},  M^c = <mu|(x-Ox)^i (y-Oy)^j (z-Oz)^k|nu>, i + j + k = order (0..4),
+/// components c in the order of multipole() (bite/drivers.hpp; order 1: x, y, z, the dipole of an electric-field
+/// perturbation). The origin O is FIXED (it moves with no atom); only the function centres move. Result
+/// out[c][(3 A + x) * 3 natom + 3 B + y], ncomp = (order+1)(order+2)/2 matrices of 3 natom x 3 natom, row-major,
+/// OVERWRITTEN, each exactly symmetric. No translational invariance: the row sums are the origin derivative,
+///   sum_B out[c][(3 A + x) 3 natom + 3 B + y] = e_y(c) sum_mn D_mn dM^(c - e_y)_mn / dR_{A,x}
+/// (e_y(c): the power of y in c; c - e_y: that monomial with one y less, a component of order - 1; for the dipole
+/// delta_{c y} times the overlap gradient of D). Origin: finite, else std::invalid_argument; order outside [0, 4]:
+/// std::invalid_argument. Per shell pair one Gauss-Hermite pass gives the AA, BB and AB blocks of every component
+/// (balanced 1-D forms, kernel::multipole_hess); pairs on one atom contribute d^2/dO^2, a lower multipole, which
+/// vanishes for order <= 1 (such pairs are skipped there).
+void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, int order, const double* D, int natom,
+                       double* out, const ExecOptions& opt = {});
+std::vector<double> multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, int order,
+                                      std::span<const double> D, const ExecOptions& opt = {});
 
 // ---- Coulomb classes (RI-J terms) --------------------------------------------------------------------------
 
@@ -149,5 +167,21 @@ void nuclear_deriv_atoms(const Basis& basis, std::span<const PointCharge> charge
 std::vector<double> nuclear_deriv_atoms(const Basis& basis, std::span<const PointCharge> charges,
                                         std::span<const int> charge_atom, std::span<const int> atoms,
                                         const ExecOptions& opt = {});
+
+/// out[k][x][c][mu][nu] = d M^c_mn / dR_{atoms[k], x},  M^c = <mu|(x-Ox)^i (y-Oy)^j (z-Oz)^k|nu> (components c and
+/// order 0..4 as multipole(), bite/drivers.hpp), total derivative with the functions on the atom (Shell::atom)
+/// moving and the origin O FIXED. Result 3 ncomp atoms.size() nbf^2 doubles, [atoms.size()][3][ncomp][nbf][nbf]
+/// row-major, OVERWRITTEN, exactly symmetric in mu, nu. atoms: any non-negative atom indices, any order, repeats
+/// allowed (an atom without shells gives zero matrices); the caller batches atoms to bound memory.
+/// sum_mn D_mn out[k][x][c] is the gradient of sum D M^c; the sum over every atom of out[.][x][c] is the origin term
+/// -dM^c/dO_x = e_x(c) M^(c - e_x) (dipole: delta_{c x} S). std::invalid_argument for a shell with atom < 0 or
+/// l > 9, a negative entry of atoms, order outside [0, 4], a non-finite origin or a null out (with atoms and
+/// nbf > 0). Method: per shell pair with a shell on a listed atom one kernel call (the multipole_deriv kernel) gives
+/// dA and dB; each output element is written by exactly one shell pair (no reduction): bit-identical for every
+/// thread count, and independent of which other atoms are listed.
+void multipole_deriv_atoms(const Basis& basis, const std::array<double, 3>& origin, int order,
+                           std::span<const int> atoms, double* out, const ExecOptions& opt = {});
+std::vector<double> multipole_deriv_atoms(const Basis& basis, const std::array<double, 3>& origin, int order,
+                                          std::span<const int> atoms, const ExecOptions& opt = {});
 
 }  // namespace bite

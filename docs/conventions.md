@@ -217,6 +217,9 @@ Derivative components come first: `[centre][xyz]` for blocks, `[xyz]` for the wh
 | `nuclear_charge_deriv` | `[ncharge][3]` | `3k + x` |
 | `*_gradient` helpers | `[natom][3]` | `3*atom + x` |
 | `*_hessian` helpers (`hessians.hpp`) | `[3 natom][3 natom]` | `(3*A + x)*3*natom + 3*B + y` |
+| `multipole_hessian(b, O, order, D)` | `[comp][3 natom][3 natom]` | `(k*3*natom + 3*A + x)*3*natom + 3*B + y` |
+| `nuclear_deriv_atoms`, `ecp_deriv_atoms` | `[atoms][3][mu][nu]` | `((k*3 + x)*n + mu)*n + nu` |
+| `multipole_deriv_atoms` | `[atoms][3][comp][mu][nu]` | `(((k*3 + x)*ncomp + c)*n + mu)*n + nu` |
 
 ### Contracted drivers (`density_fitting.hpp`, `fock.hpp`)
 
@@ -276,13 +279,15 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   | `coulomb_3c_hessian(orb, aux, D, c)` | `sum D_mn c_P d^2(mn\|P)` (density convention of `coulomb_3c_gradient`) | `bite_coulomb_3c_hessian` |
   | `coulomb_4c_hessian(orb, Da, Db, cj, ck)` | `sum_t cj[t] Da_mn Db_ls d^2(mn\|ls) + ck[t] Da_ml Db_ns d^2(mn\|ls)` (arguments and density conventions of `coulomb_4c_gradient`) | `bite_coulomb_4c_hessian` |
   | `ecp_hessian(b, centers, D)` (`ecp.hpp`) | `sum D_mn d^2 U_mn`, semi-local ECP (function and ECP-centre blocks; centres move with `EcpCenter::atom`, `-1` fixed, as `ecp_gradient`) | `bite_ecp_hessian` |
+  | `multipole_hessian(b, O, order, D)` | `sum D_mn d^2 M^c_mn` per multipole component `c` (order 0..4, components of `multipole`), `[comp][3 natom][3 natom]`; origin `O` fixed, so the row sums are the origin derivative `e_y(c) g^(c - e_y)`, not zero | `bite_multipole_hessian` |
 
   `opt.omega` selects the operator of the Coulomb classes as everywhere and is checked as everywhere (finite,
   `|omega| <= max_abs_omega`, else `std::invalid_argument`); the one-electron and ECP classes ignore it unchecked.
   Every exponent `Basis` accepts (`<= max_exponent(l)`) gives finite Hessians up to `l = 8`.
   libcint's `ipip` / `ip1ip2` integrals apply two electron gradients, so the signs cancel: bite `d^2/dA dA` =
   libcint `int1e_ipipovlp` / `ipipkin` / `ipipnuc` / `int2c2e_ipip1`, `d^2/dA dB` = `int1e_ipovlpip` / `ipkinip` /
-  `ipnucip` / `int2c2e_ip1ip2`, the charge blocks of `V` = `int1e_ipiprinv` / `iprinvip`; for `(ab|c)`:
+  `ipnucip` / `int2c2e_ip1ip2`, the charge blocks of `V` = `int1e_ipiprinv` / `iprinvip`, the dipole blocks of
+  `multipole_hessian` (order 1) = `int1e_ipipr` (`[u][v][c]`) / `int1e_iprip` (`[u][c][v]`) with the common origin `O`; for `(ab|c)`:
   `int3c2e_ipip1` (AA), `ipvip1` (AB), `ip1ip2` (AC), `ipip2` (CC); for `(ab|cd)`: `int2e_ipip1` (AA), `ipvip1` (AB),
   `ip1ip2` (AC). A function on an ECP centre (same atom and
   position) moves with it, as in `ecp_gradient`. The RI-J/K Hessians follow (design: `S6_HESSIAN_DESIGN.md`); every
@@ -297,7 +302,10 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   Differentiated shells `l <= 9` (a first derivative). `ecp_deriv_atoms(b, centers, atoms)` (`ecp.hpp`; C:
   `bite_ecp_deriv_atoms`) is the same for the ECP matrix `U`: functions of the atom and ECP centres with
   `EcpCenter::atom` equal to it move, `sum D out[k][x]` = `ecp_gradient` component `3 atoms[k] + x` (screening off),
-  shells `l <= 10` (the limits of `ecp_gradient`). `ri_jk_deriv` follows.
+  shells `l <= 10` (the limits of `ecp_gradient`). `multipole_deriv_atoms(b, O, order, atoms)` (C:
+  `bite_multipole_deriv_atoms`) is the same for the multipole integrals: `out[k][x][c][mu][nu]`, functions of the atom
+  moving, origin `O` fixed, so the sum over every atom is `-dM^c/dO_x = e_x(c) M^(c - e_x)` (dipole: `delta_{c x} S`),
+  not zero; shells `l <= 9`, order 0..4. `ri_jk_deriv` follows.
 
 ## 7. Equality and symmetry guarantees
 

@@ -69,6 +69,15 @@ void kinetic_hess(const ShellView& a, const ShellView& b, Angular ang, Workspace
   one_body_gh(5, a, b, nullptr, 0, ang, ws, out);
 }
 
+// second derivatives of the multipoles, AA, BB and AB by Gauss-Hermite quadrature (one_body_gh.cpp, kind 6)
+void multipole_hess(const ShellView& a, const ShellView& b, const double origin[3], int order, Angular ang,
+                    Workspace& ws, double* out) {
+  if (a.l > hess_max_l || b.l > hess_max_l || a.l < 0 || b.l < 0)
+    throw std::invalid_argument("bite::kernel::multipole_hess: shell l outside [0, hess_max_l]");
+  if (order < 0 || order > 4) throw std::invalid_argument("bite::kernel::multipole_hess: order must be in [0, 4]");
+  one_body_gh(6, a, b, origin, order, ang, ws, out);
+}
+
 void kinetic_deriv(const ShellView& a, const ShellView& b, Angular ang, Workspace& ws, double* out) {
   two_index(a, b, 1, true, ang, ws, out, [&](const ShellView& x, const ShellView& y, double* o) {
     kinetic(x, y, Angular::Cartesian, ws, o);

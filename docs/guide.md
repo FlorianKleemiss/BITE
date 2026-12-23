@@ -478,7 +478,8 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   `out[(3A+x)*3natom + 3B+y]` = `d^2 E / dR_{A,x} dR_{B,y}` at fixed weights, with the conventions of the gradient
   helpers (total derivatives with respect to atom positions through `Shell::atom`, both triangles of a weight matrix
   used as given), shells `l <= 8`. Every result is exactly symmetric, its row sums over the atoms vanish to rounding
-  when every centre is on an atom, and it is bit-identical for every thread count. No screening (`opt.screening` is
+  when every centre is on an atom (not for `multipole_hessian`, whose origin is fixed), and it is bit-identical for
+  every thread count. No screening (`opt.screening` is
   ignored). Each has a C entry point `bite_<name>_hessian` with the arguments of the matching `bite_<name>_gradient`
   and `nout >= 9 natom^2`. Costs are in units of the matching gradient (`docs/benchmarks.md`, a 5-point finite
   difference needs 12 natom gradients); each is checked against 5-point finite differences of the gradient and
@@ -492,6 +493,18 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     function-function, function-charge and charge-charge blocks. Point charges only (no omega, no finite nucleus,
     as `nuclear_gradient`). The charge-charge block of a charge alone on its atom is `-q_k` times
     `contract_point_potential_hessian(b, C_k, D)`, contact term included. About 1.8 to 2.5 gradients.
+  * `multipole_hessian(b, O, order, D)` = `sum D_{mu nu} d2M^c_{mu nu}/dR_{A x} dR_{B y}` for the multipole
+    integrals `M^c = <mu|(x-Ox)^i (y-Oy)^j (z-Oz)^k|nu>` of `multipole(b, O, order)` (same component order, order
+    0..4; order 1 is the dipole, i.e. the electron part of a uniform electric field perturbation `F . r`). Result
+    `[ncomp][3 natom][3 natom]`, one exactly symmetric Hessian per component. The origin `O` is **fixed**: only the
+    function centres move with their atoms, the operator does not, so the row sums are not zero but the origin
+    derivative, `sum_B H^c[A x][B y] = e_y(c) g^(c - e_y)[A x]` (`e_y(c)` the power of `y` in `c`, `g^(c - e_y)` the
+    gradient of the order - 1 component with one `y` less; dipole: `delta_{c y}` times the overlap gradient of
+    `D`). Its sum over all atoms is `sum D d^2M/dO dO`, zero for order <= 1. One Gauss-Hermite pass per shell pair
+    gives the AA, BB and AB blocks of every component (the balanced forms of `overlap_hessian`). Order 0 equals
+    `overlap_hessian` to rounding. C: `bite_multipole_hessian(basis, shell_atom, natom, origin, order, D, nD, out,
+    nout, opts)`, `nout >= ncomp 9 natom^2`. For the nuclear part of a dipole perturbation (`-Z_A (R_A - O)`, linear
+    in R) there is nothing to differentiate twice.
   * `coulomb_2c_hessian(aux, c, c2)` = `sum_PQ c_P c2_Q d^2(P|Q)` (any `opt.omega`; with `c2 = c` it is
     `c^T M^xy c`, which enters the RI-J Hessian as `-1/2 c^T M^xy c`). About 1.4 gradients.
   * `coulomb_3c_hessian(orb, aux, D, c)` = `sum_mnP D_mn c_P d^2(mn|P)` (the RI-J three-index term at fixed D and
@@ -542,6 +555,16 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   unscreened `ecp_gradient`. C: `bite_ecp_deriv_atoms` (arguments of `bite_ecp_gradient` without `D`, plus
   `atoms[natoms_list]`).
 
+  `multipole_deriv_atoms(b, O, order, atoms)` is the same for the multipole integrals of `multipole(b, O, order)`:
+  `out[k][x][c][mu][nu] = dM^c_{mu nu}/dR_{atoms[k], x}` (`[atoms.size()][3][ncomp][nbf][nbf]`, derivative direction
+  before the component as in `multipole_deriv`), the functions of the atom moving and the origin `O` fixed. Each
+  matrix is exactly symmetric; `sum D out[k][x][c]` is the gradient of `sum D M^c`, and the sum over every atom is
+  the origin term `-dM^c/dO_x = e_x(c) M^(c - e_x)` (dipole: `delta_{c x} S`), to 7e-14 in the tests. The same list,
+  batching and reproducibility rules; differentiated shells `l <= 9`, order 0..4. C: `bite_multipole_deriv_atoms(basis,
+  shell_atom, natom, origin, order, atoms, natoms_list, out, nout, opts)`, `nout >= 3 ncomp natoms_list nbf^2`.
+  With the dipole of a field perturbation the CPHF right-hand side needs `-F . out[k][x]` (sign of your
+  perturbation term) next to the other derivative matrices; `multipole_hessian` is the second-derivative partner.
+
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:
 
@@ -553,6 +576,17 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     for (std::size_t e = 0; e < H.size(); ++e) H[e] += HV[e];         // ... + Tr(D V)
     const std::vector<int> batch = {0, 1, 2};                         // CPHF rhs: dV/dR of atoms 0-2
     const std::vector<double> dV = bite::nuclear_deriv_atoms(basis, q, {}, batch);  // [3][3][nbf][nbf]
+```
+
+A uniform field `F` adds `F . sum D <mu|r - O|nu>` (electron part, sign of your Hamiltonian) to the energy; its
+Hessian and CPHF matrices at fixed `D`:
+
+```cpp
+    const std::array<double, 3> O = {0.0, 0.0, 0.0};                  // the origin of the dipole operator
+    const std::vector<double> Hmu = bite::multipole_hessian(basis, O, 1, D);  // [3][3 natom][3 natom]
+    const std::size_t m = 9 * std::size_t(natom) * natom;
+    for (std::size_t e = 0; e < m; ++e) H[e] += F[0] * Hmu[e] + F[1] * Hmu[m + e] + F[2] * Hmu[2 * m + e];
+    const std::vector<double> dmu = bite::multipole_deriv_atoms(basis, O, 1, batch);  // [3 atoms][3 x][3 c][nbf][nbf]
 ```
 
 `examples/gradient/main.cpp` checks `nuclear_gradient + overlap_gradient` for water against central finite

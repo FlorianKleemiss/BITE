@@ -449,6 +449,22 @@ BITE_API int bite_nuclear_deriv_atoms(const bite_basis* basis, const int64_t* sh
                                           int64_t ncharge, const double* charge, const double* xyz,
                                           const int64_t* charge_atom, const int64_t* atoms, int64_t natoms_list,
                                           double* out, int64_t nout, const bite_exec_options* opts);
+/* Nuclear Hessians of sum D_mn <m|(x-Ox)^i (y-Oy)^j (z-Oz)^k|n> (bite::multipole_hessian), i+j+k = order (0..4),
+ * components as bite_multipole: out[c][(3A+x)*3natom + 3B+y], ncomp = bite_multipole_ncomp(order) matrices of
+ * 3natom x 3natom, nout >= ncomp*9*natom^2, each exactly symmetric; the origin origin[3] is fixed (only the
+ * functions move), so the row sums are the origin derivative, not zero. shell_atom and natom as
+ * bite_overlap_gradient. omega is not used. Shells must have l <= 8. */
+BITE_API int bite_multipole_hessian(const bite_basis* basis, const int64_t* shell_atom, int64_t natom,
+                                        const double* origin, int order, const double* D, int64_t nD, double* out,
+                                        int64_t nout, const bite_exec_options* opts);
+/* Per-atom multipole derivative matrices (bite::multipole_deriv_atoms): out[k][x][c][mu][nu] =
+ * d<mu|(x-Ox)^i (y-Oy)^j (z-Oz)^k|nu>/dR_{atoms[k],x} (functions of the atom move, origin fixed), row-major,
+ * nout >= 3*ncomp*natoms_list*nbf^2, exactly symmetric in mu, nu. shell_atom and natom as bite_overlap_gradient;
+ * atoms[natoms_list] in [0, natom), any order, repeats allowed. omega is not used. Shells must have l <= 9. */
+BITE_API int bite_multipole_deriv_atoms(const bite_basis* basis, const int64_t* shell_atom, int64_t natom,
+                                            const double* origin, int order, const int64_t* atoms,
+                                            int64_t natoms_list, double* out, int64_t nout,
+                                            const bite_exec_options* opts);
 /* Density-contracted gradient. Da and Db each hold nterm row-major nbf x nbf matrices.
  * cj and ck each hold nterm weights (or NULL with length zero for no contribution).
  * out[atom][xyz]; shell_atom[nshell] or NULL to use the basis's existing owners. */
