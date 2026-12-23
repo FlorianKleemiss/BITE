@@ -154,7 +154,7 @@ used by the Windows and Linux MKL builds and has been verified on those systems.
 |---|---|---|
 | `BITE_OPENMP` | `OFF` `SYSTEM` `LLVM` `IOMP` (Windows `IOMP`, Linux `SYSTEM`, macOS `OFF`; as a subproject `IOMP` if the parent's MKL found libiomp5) | OpenMP runtime of the drivers: `SYSTEM` is the compiler's own, `IOMP` Intel's |
 | `BITE_BLAS` | `NONE` `MKL` `ACCELERATE` `OPENBLAS` (Windows `MKL`, Linux `NONE`, macOS `ACCELERATE`; as a subproject `MKL` if the parent found MKL) | linear algebra of the density fitter; MKL is linked statically |
-| `BITE_ARCH` | `portable` `x86-64-v3` `native` (`x86-64-v3` on x86-64) | `x86-64-v3` needs AVX2 + FMA |
+| `BITE_ARCH` | `portable` `x86-64-v3` `native` (`portable` everywhere) | `portable`: no `-march`, BITE uses the flags of your build or parent project. `x86-64-v3` (opt-in, faster standalone) needs AVX2 + FMA; a build with AVX2/FMA from any source checks the CPU at first use and fails with a clear message instead of SIGILL |
 | `BITE_AVX512_DISPATCH` | `ON` | x86-64: AVX-512 copy of the `StoredJK` contraction kernels, chosen at run time (same results) |
 | `BITE_BUILD_SHARED` | `OFF` | shared library (`bite.dll`, `libbite.so`) |
 | `BITE_BUILD_TESTS` | `ON` (`OFF` as a subproject) | test suite |

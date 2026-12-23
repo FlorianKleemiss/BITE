@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/cpu_check.hpp"
 #include "core/portability.hpp"
 #include "drivers/options_check.hpp"
 #include "drivers/shell_check.hpp"
@@ -89,7 +90,7 @@ struct Engine::Impl {
   }
 };
 
-Engine::Engine(Angular angular) : impl_(std::make_unique<Impl>(angular)) {}
+Engine::Engine(Angular angular) : impl_((detail::require_cpu_features(), std::make_unique<Impl>(angular))) {}
 Engine::~Engine() = default;
 Engine::Engine(Engine&&) noexcept = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;

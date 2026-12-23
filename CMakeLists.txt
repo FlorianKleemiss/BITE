@@ -48,6 +48,16 @@ if(BITE_HAVE_OPENBLAS)
   target_include_directories(bite PRIVATE "${BITE_LAPACKE_INCLUDE_DIR}")
 endif()
 bite_apply_options(bite)
+# The CPU-feature check must run on CPUs that lack what the rest of the library is compiled for (x86-64-v3 or a parent's
+# -mavx2): compile it without those features, after the target flags.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x64|x86|i[3-6]86)$")
+  if(BITE_CLANG_CL)
+    set(_nofeat /clang:-mno-avx /clang:-mno-avx2 /clang:-mno-fma /clang:-mno-bmi /clang:-mno-bmi2 /clang:-mno-f16c)
+  else()
+    set(_nofeat -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-f16c)
+  endif()
+  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_check.cpp" PROPERTIES COMPILE_OPTIONS "${_nofeat}")
+endif()
 
 # ---- optional libcint reference (another task provides this file) --------
 if(BITE_WITH_LIBCINT_REF AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcintRef.cmake")

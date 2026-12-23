@@ -86,7 +86,9 @@ typedef enum bite_status {
   BITE_ERR_BUFFER_TOO_SMALL = 2, /* output capacity smaller than the required number of elements */
   BITE_ERR_IO = 3,               /* basis, ECP or StoredJK file could not be read or parsed, element missing */
   BITE_ERR_OUT_OF_MEMORY = 4,    /* an allocation failed (std::bad_alloc), or a memory budget is exceeded */
-  BITE_ERR_INTERNAL = 5          /* any other failure */
+  BITE_ERR_INTERNAL = 5,         /* any other failure */
+  BITE_ERR_UNSUPPORTED_CPU = 6   /* the library was compiled for AVX2/FMA (BITE_ARCH=x86-64-v3, -mavx2) and this
+                                    CPU lacks them; checked at first use instead of dying with SIGILL */
 } bite_status;
 
 /* Basis normalisation (see bite/basis.hpp). UNIT: coefficients refer to normalised primitives,

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "bite/config.hpp"
+#include "core/cpu_check.hpp"
 #include "core/result_buffer.hpp"
 #include "drivers/contracted_detail.hpp"
 #include "drivers/linalg.hpp"
@@ -282,7 +283,7 @@ struct DensityFitter::Impl {
 
 DensityFitter::DensityFitter(const Basis& aux, const FitOptions& opt) : DensityFitter(aux, opt, 0) {}
 DensityFitter::DensityFitter(const Basis& aux, const FitOptions& opt, int metric_threads)
-    : impl_(std::make_unique<Impl>(aux, opt, metric_threads)) {}
+    : impl_((detail::require_cpu_features(), std::make_unique<Impl>(aux, opt, metric_threads))) {}
 DensityFitter::~DensityFitter() = default;
 DensityFitter::DensityFitter(DensityFitter&&) noexcept = default;
 DensityFitter& DensityFitter::operator=(DensityFitter&&) noexcept = default;

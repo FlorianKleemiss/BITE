@@ -2,6 +2,7 @@
 #pragma once
 
 #include "bite/config.hpp"
+#include "bite/error.hpp"
 #include "bite/basis.hpp"
 #include "bite/basis_io.hpp"
 #include "bite/engine.hpp"
