@@ -2456,3 +2456,34 @@ Not done: keeping chunk buffers between calls (I70 found no gain; after (1)-(2) 
 page faults left, a full-density call ~3600 = ~14 MB, a few tenths of a ms spread over the threads); fusing the J
 unpack into the symmetrisation (~0.2 ms of a call); caching the density-independent set-up (ket records, shapes,
 chunk bounds: ~0.13 ms).
+
+## AKL007, 2026-12-23: `ao_values` fourth derivatives (issue #48)
+
+`ao_values(deriv = 4)` (35 components, for Hessians of Laplacian meta-GGAs) against `deriv = 3` in the same binary,
+new cases `scf/ao_d4 <system> <all|list> @<N>t vs d3` (as the `ao_d3` cases: the 256-point blocks of part 1, OpenMP over
+the blocks, 4 passes per run, minimum of 7 runs, the two orders interleaved). `ab.sh` old = a442c42 (`w52-base`), new =
+this change, suite `scf`, filter `ao_d`, n = 10, AKL005 shared (16 cpus), `bench/20261223-180258-i48-ao-d4`. Time per
+point and function (minimum over the 10 rounds of the new build) and the geometric mean of the per-round ratio with
+its 95 % interval:
+
+| case | d4 ns/(pt*bf) | d3 ns/(pt*bf) | d4/d3 |
+|---|---:|---:|---|
+| benzene def2-TZVP, all functions, 1 thread | 56.6 | 30.7 | 1.838 [1.790, 1.887] |
+| benzene def2-TZVP, shell lists, 1 thread | 55.2 | 30.1 | 1.881 [1.828, 1.935] |
+| benzene def2-TZVP, all functions, 8 threads | 11.0 | 5.75 | 1.890 [1.871, 1.910] |
+| benzene def2-TZVP, shell lists, 8 threads | 11.0 | 5.69 | 1.924 [1.909, 1.938] |
+| benzene cc-pVQZ, all functions, 1 thread | 63.3 | 30.9 | 2.026 [2.000, 2.053] |
+| benzene cc-pVQZ, shell lists, 1 thread | 64.9 | 32.4 | 2.047 [2.007, 2.087] |
+| benzene cc-pVQZ, all functions, 8 threads | 10.8 | 5.41 | 1.967 [1.948, 1.987] |
+| benzene cc-pVQZ, shell lists, 8 threads | 10.9 | 5.61 | 1.940 [1.925, 1.956] |
+
+Order 4 writes 1.75 times the output of order 3 (35 against 20 components) and costs 1.84 to 2.05 times as much (g
+functions on C in cc-pVQZ: more angular terms per function). No speed pass of its own (backlog row 1, `shortcut:` in
+`src/core/ao_grid.cpp`). The first twenty components of every block at order 4 equal order 3 bit for bit (memcmp in the
+bench, all blocks, every round).
+
+Order 3 unchanged: the `ao_d3` cases of the same job, new against old, 8 of 8 no difference (geometric mean 1.000,
+0.989 [0.950, 1.028] to 1.008 [0.995, 1.021]). The d0-d2 object code of `ao_grid.cpp` is that of a442c42 (every
+function except `ao_shell_radii` the same instructions at the same offsets; disassembly compared); in `ao_grid_d3.cpp`
+only the entry `eval_d3` changed (the deriv-4 dispatch), the `shell_out<3, ...>` and `cart_all<3, ...>` bodies are
+the same instructions, 64 bytes further on.
