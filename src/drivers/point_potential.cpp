@@ -10,6 +10,9 @@
 // Hermite-space potentials of all points into the
 // contracted (spherical) AO blocks (dense: A[point][row]; contracted: transposed At[row][point], so that the
 // products with F run along the points).
+// Screening per (pair, block) first (issue #47, block_screen): skip the block, keep all its points, or test each point
+// (flags, then the kept indices); a partly kept block is contracted on the gathered kept points. Both give exactly the
+// per-point rule's (pair, point) set and the same operations per G element: bit-identical to the per-point code.
 // PointPotentialPlan holds the pair data of EVERY shell pair (packed lower triangle) and the pair envelopes; a
 // call with a plan forms the same surviving-pair list and the same chunk boundaries as a call without one and only
 // takes the pair data from the plan instead of building them, so the arithmetic is the same: bit-identical.
@@ -76,6 +79,9 @@ using Plan = PointPotentialPlan::Impl;
 constexpr size_t kBlock = 128;                       // points per task
 constexpr size_t kChunkDoubles = size_t{1} << 25;    // estimated pair-data doubles built at a time (256 MiB)
 std::atomic<size_t> g_chunk_doubles{kChunkDoubles};  // test hook drv::set_point_potential_chunk_doubles
+std::atomic<bool> g_block_tests{true};               // test hook drv::set_point_potential_block_tests
+// test hook drv::point_potential_block_stats: (pair, block) outcomes skip / keep / per point, (pair, point)s computed
+std::atomic<size_t> g_block_stats[4] = {};
 constexpr size_t kPlanChunkDoubles = size_t{1} << 13;  // estimated pair-data doubles per arena of an unlimited plan
 constexpr size_t kPlanChunks = 256;                   // or at most about this many arenas of a kind
 constexpr size_t kPlanSlabDoubles = size_t{1} << 21;   // the arenas' first blocks are slices of blocks of this size
@@ -95,6 +101,60 @@ struct PairInfo {
   std::uint32_t i, j;
   drv::PairEnvelope env;
 };
+
+// Block tests of the value screening (issue #47). Per point block: a bounding sphere (centre c, radius R) and, per
+// shell, the largest and the smallest per-point factor maximum over the block's points (fsh). For a pair with
+// envelope (S, P, cap) and fmax / fmin the larger of its two shells' block maxima / minima:
+//   Skip      if S fmax cap < tau  or  (S fmax)^2 < tau^2 dn^2   (dn > 0 a lower bound of every |P - r_g|),
+//   Keep      if S fmin cap >= tau and (S fmin)^2 >= tau^2 df^2  (df an upper bound of every |P - r_g|),
+//   PerPoint  otherwise (the per-point rule of run()).
+// The per-point rule (S f_g cap < tau or (S f_g)^2 < tau^2 |P - r_g|^2) is monotone in the factor and the distance,
+// so Skip / Keep imply the per-point rule's outcome at every point of the block: the kept (pair, point) set and hence
+// the results are BIT-IDENTICAL to the per-point rule alone. dn and df are moved outwards by kBlockMargin (relative)
+// and the distance clauses compared with that margin, far more than the rounding of either side (a few ulps of
+// tau^2 r^2); the cap clause needs none (fl(S f) is monotone in f). Below kBlockTestMinTau (tau^2 towards the
+// subnormal range, where the per-point comparison loses its relative accuracy) only the per-point rule runs.
+constexpr double kBlockMargin = 1e-12;
+constexpr double kBlockTestMinTau = 1e-100;
+// Fewer points (a call of a few points): the per-point rule alone, the sphere and block maxima would cost more
+// than they save (ab.sh: 1-point calls 1.006 [1.000, 1.011] with them).
+constexpr size_t kBlockTestMinPoints = 8;
+
+struct BlockSphere {
+  double c[3] = {0.0, 0.0, 0.0};
+  double r = 0.0;  // every point is within r of c (inflated by kBlockMargin)
+};
+
+/// Centre of the bounding box of the points (xyz per point) and the largest distance from it.
+BlockSphere bounding_sphere(const double* p, size_t np) {
+  BlockSphere s;
+  double lo[3] = {p[0], p[1], p[2]}, hi[3] = {p[0], p[1], p[2]};
+  for (size_t i = 1; i < np; ++i)
+    for (int x = 0; x < 3; ++x) lo[x] = std::min(lo[x], p[3 * i + x]), hi[x] = std::max(hi[x], p[3 * i + x]);
+  for (int x = 0; x < 3; ++x) s.c[x] = 0.5 * (lo[x] + hi[x]);
+  double r2 = 0.0;
+  for (size_t i = 0; i < np; ++i) {
+    const double dx = p[3 * i] - s.c[0], dy = p[3 * i + 1] - s.c[1], dz = p[3 * i + 2] - s.c[2];
+    r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+  }
+  s.r = std::sqrt(r2) * (1.0 + kBlockMargin);
+  return s;
+}
+
+enum class BlockDecision { Skip, Keep, PerPoint };
+
+inline BlockDecision block_screen(const drv::PairEnvelope& e, double cap, double tau, const BlockSphere& s,
+                                  double fmax, double fmin) {
+  const double sfmax = e.S * fmax;
+  if (sfmax * cap < tau) return BlockDecision::Skip;
+  const double dx = e.P[0] - s.c[0], dy = e.P[1] - s.c[1], dz = e.P[2] - s.c[2];
+  const double dc = std::sqrt(dx * dx + dy * dy + dz * dz), tau2 = tau * tau;
+  const double dn = dc * (1.0 - kBlockMargin) - s.r;
+  if (dn > 0.0 && sfmax * sfmax < tau2 * (dn * dn) * (1.0 - kBlockMargin)) return BlockDecision::Skip;
+  const double sfmin = e.S * fmin, df = dc * (1.0 + kBlockMargin) + s.r;
+  if (sfmin * cap >= tau && sfmin * sfmin >= tau2 * (df * df) * (1.0 + kBlockMargin)) return BlockDecision::Keep;
+  return BlockDecision::PerPoint;
+}
 
 enum class PointMode { Potential, Hessian, ContractedHessian };
 
@@ -203,11 +263,13 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
       }
     });
 
+    // the paths of issue #47 (block tests, gathered contraction); off only through the test hook
+    const bool i47 = g_block_tests.load(std::memory_order_relaxed);
     drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) {
       Workspace& ws = st.ws;
       Workspace::Scope scope(ws);
       const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0;
-      double* fsh = nullptr;  // max |F[g][f]| per point and shell
+      double* fsh = nullptr;  // max |F[g][f]| per shell and point ([shell][point])
       if (!dense && tau > 0.0) {
         fsh = ws.alloc(nb * ns);
         for (size_t i = 0; i < nb; ++i)
@@ -215,8 +277,27 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
             const double* f = F + (g0 + i) * n + S.v[s].offset;
             double m = 0.0;
             for (size_t x = 0; x < S.dim[s]; ++x) m = std::max(m, std::fabs(f[x]));
-            fsh[i * ns + s] = m;
+            fsh[s * nb + i] = m;
           }
+      }
+      // Block tests (issue #47): the block's bounding sphere and, per shell, the largest and smallest fsh over its
+      // points ([max, min][shell]; 1 without F). See block_screen for the rule.
+      const bool block_tests = tau >= kBlockTestMinTau && i47 && nb >= kBlockTestMinPoints;
+      size_t stats[4] = {0, 0, 0, 0};
+      BlockSphere sphere;
+      double* fext = nullptr;
+      if (block_tests) {
+        sphere = bounding_sphere(pts + 3 * g0, nb);
+        fext = ws.alloc(2 * ns);
+        for (size_t s = 0; s < ns; ++s) {
+          double hi = 1.0, lo = 1.0;
+          if (fsh) {
+            hi = 0.0, lo = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < nb; ++i) hi = std::max(hi, fsh[s * nb + i]), lo = std::min(lo, fsh[s * nb + i]);
+          }
+          fext[s] = hi;
+          fext[ns + s] = lo;
+        }
       }
       // contraction layout: F and G of the block transposed to [function][point] so that the per-pair products run
       // along the points (unit stride); G is written back to [point][function] after the last pair.
@@ -226,6 +307,21 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         Gt = ws.alloc_zero(n * nb);
         for (size_t i = 0; i < nb; ++i)
           for (size_t f = 0; f < n; ++f) Ft[f * nb + i] = F[(g0 + i) * n + f];
+      }
+      // per-point rule: the block's coordinates by axis, factor 1 without F (S * 1.0, as before), keep flags
+      double *bx = nullptr, *by = nullptr, *bz = nullptr, *ones = nullptr;
+      std::uint8_t kept[kBlock];
+      if (tau > 0.0) {
+        bx = ws.alloc(4 * nb);
+        by = bx + nb;
+        bz = by + nb;
+        ones = bz + nb;
+        for (size_t i = 0; i < nb; ++i) {
+          bx[i] = pts[3 * (g0 + i)];
+          by[i] = pts[3 * (g0 + i) + 1];
+          bz[i] = pts[3 * (g0 + i) + 2];
+          ones[i] = 1.0;
+        }
       }
       st.ibuf.resize(kBlock);
       std::uint32_t* idx = st.ibuf.data();
@@ -237,18 +333,36 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         if constexpr (contracted_hessian)
           if (density_h[q - c0].empty()) continue;
         size_t m = 0;
-        for (size_t i = 0; i < nb; ++i) {
-          if (tau > 0.0) {
-            // pair_bound(...) * fmax < tau without the sqrt and the division (same rule, rearranged):
-            // S fmax min(cap, 1/r) < tau  <=>  S fmax cap < tau  or  (S fmax)^2 < tau^2 r^2
-            const double* r = pts + 3 * (g0 + i);
-            const double dx = pi.env.P[0] - r[0], dy = pi.env.P[1] - r[1], dz = pi.env.P[2] - r[2];
-            const double sf = pi.env.S * (fsh ? std::max(fsh[i * ns + pi.i], fsh[i * ns + pi.j]) : 1.0);
-            if (sf * cap < tau || sf * sf < tau * tau * (dx * dx + dy * dy + dz * dz)) continue;
+        const BlockDecision bd =
+            block_tests ? block_screen(pi.env, cap, tau, sphere, std::max(fext[pi.i], fext[pi.j]),
+                                       std::max(fext[ns + pi.i], fext[ns + pi.j]))
+                        : BlockDecision::PerPoint;
+        ++stats[static_cast<int>(bd)];
+        if (bd == BlockDecision::Skip) continue;
+        if (bd == BlockDecision::Keep) {
+          for (size_t i = 0; i < nb; ++i) idx[i] = static_cast<std::uint32_t>(i);
+          m = nb;
+        } else if (tau > 0.0) {
+          // pair_bound(...) * fmax < tau without the sqrt and the division (same rule, rearranged):
+          // S fmax min(cap, 1/r) < tau  <=>  S fmax cap < tau  or  (S fmax)^2 < tau^2 r^2
+          // As flags first (no branch per point, vectorises), then the indices of the kept points.
+          const double *fa = fsh ? fsh + pi.i * nb : ones, *fb = fsh ? fsh + pi.j * nb : ones;
+          const double Px = pi.env.P[0], Py = pi.env.P[1], Pz = pi.env.P[2], Se = pi.env.S;
+          for (size_t i = 0; i < nb; ++i) {
+            const double dx = Px - bx[i], dy = Py - by[i], dz = Pz - bz[i];
+            const double sf = Se * std::max(fa[i], fb[i]);
+            kept[i] = !((sf * cap < tau) | (sf * sf < tau * tau * (dx * dx + dy * dy + dz * dz)));
           }
-          idx[m++] = static_cast<std::uint32_t>(i);
+          for (size_t i = 0; i < nb; ++i) {
+            idx[m] = static_cast<std::uint32_t>(i);
+            m += kept[i];
+          }
+        } else {
+          for (size_t i = 0; i < nb; ++i) idx[i] = static_cast<std::uint32_t>(i);
+          m = nb;
         }
         if (m == 0) continue;
+        stats[3] += m;
 
         Workspace::Scope s2(ws);
         const int L = d.L, nh = d.nherm, nk = d.nprim, nrows = d.nrows;
@@ -345,6 +459,39 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
             else
               for (size_t j = 0; j < m; ++j) gt[idx[j]] += a[j] * f[idx[j]];
           };
+          if (i47 && m < nb && da * db > da + db) {
+            // Some points kept (issue #47): gather the kept points' F rows of both shells and each G row once,
+            // accumulate along the compact points, scatter the G row back. Each G element receives the same products
+            // in the same order as with fma_pts below: bit-identical, with (da + db) instead of da db indexed rows.
+            double* fg = ws.alloc((da + db) * m);  // [F rows of a (if not diag), F rows of b][kept point]
+            double* gg = ws.alloc(m);
+            auto gather = [&](double* dst, const double* row) {
+              for (size_t j = 0; j < m; ++j) dst[j] = row[idx[j]];
+            };
+            for (size_t y = 0; y < db; ++y) gather(fg + (da + y) * m, Ft + (ob + y) * nb);
+            if (!diag)
+              for (size_t x = 0; x < da; ++x) gather(fg + x * m, Ft + (oa + x) * nb);
+            for (size_t x = 0; x < da; ++x) {
+              double* gt = Gt + (oa + x) * nb;
+              gather(gg, gt);
+              for (size_t y = 0; y < db; ++y) {
+                const double *a = A + (x * db + y) * ldr, *f = fg + (da + y) * m;
+                for (size_t j = 0; j < m; ++j) gg[j] += a[j] * f[j];
+              }
+              for (size_t j = 0; j < m; ++j) gt[idx[j]] = gg[j];
+            }
+            if (!diag)
+              for (size_t y = 0; y < db; ++y) {
+                double* gt = Gt + (ob + y) * nb;
+                gather(gg, gt);
+                for (size_t x = 0; x < da; ++x) {
+                  const double *a = A + (x * db + y) * ldr, *f = fg + x * m;
+                  for (size_t j = 0; j < m; ++j) gg[j] += a[j] * f[j];
+                }
+                for (size_t j = 0; j < m; ++j) gt[idx[j]] = gg[j];
+              }
+            continue;
+          }
           for (size_t x = 0; x < da; ++x)
             for (size_t y = 0; y < db; ++y) fma_pts(Gt + (oa + x) * nb, A + (x * db + y) * ldr, Ft + (ob + y) * nb);
           if (!diag)
@@ -356,6 +503,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         for (size_t i = 0; i < nb; ++i)
           // += (out was zeroed): with more than one pair chunk every chunk adds its pairs (an = kept only the last)
           for (size_t f = 0; f < n; ++f) out[(g0 + i) * n + f] += Gt[f * nb + i];
+      for (int k = 0; k < 4; ++k) g_block_stats[k].fetch_add(stats[k], std::memory_order_relaxed);
     });
   }
 }
@@ -919,6 +1067,14 @@ void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span
 
 void drv::set_point_potential_chunk_doubles(std::size_t doubles) {
   g_chunk_doubles.store(doubles ? doubles : kChunkDoubles, std::memory_order_relaxed);
+}
+
+void drv::set_point_potential_block_tests(bool on) { g_block_tests.store(on, std::memory_order_relaxed); }
+
+drv::PointPotentialBlockStats drv::point_potential_block_stats(bool reset) {
+  size_t v[4];
+  for (int k = 0; k < 4; ++k) v[k] = reset ? g_block_stats[k].exchange(0) : g_block_stats[k].load();
+  return {v[0], v[1], v[2], v[3]};
 }
 
 }  // namespace bite

@@ -752,6 +752,20 @@ unscreened code before issue #42. Results stay bit-identical with and without a 
 On a COSX gradient shaped like DUSK's (eicosane / def2-SVP, 16 threads, threshold 1e-12) the call takes
 0.29 of its unscreened time (4.8 s -> 1.39 s) (`docs/benchmarks.md`, issue #42).
 
+### Point order and screening per point block
+
+`point_potential` and `contract_point_potential` apply their screening rule (header `point_potential.hpp`) to each
+block of 128 consecutive points before they test single points (issue #47). From the block's bounding sphere and the
+largest and smallest factor maxima over its points, a shell pair is skipped for the whole block or kept at all its
+points when that already decides the per-point rule at every point; otherwise each point is tested as before. The
+skipped (pair, point)s and the results are exactly those of the per-point rule, bit for bit, for every threshold.
+Pass the points in spatial order, consecutive points close together (as a grid sorted into spatial blocks of a few
+hundred points): then the spheres are small and most decisions are made per block. On a COSX K build shaped like
+DUSK's (sucrose / def2-SVP, 97830 points in calls of 8192 with a plan, 16 threads, threshold 1e-11) the
+incremental build (a difference density of 1e-5) takes 0.79 and the full-density build 0.86 of the time before
+(`docs/benchmarks.md`, issue #47). What is left of the incremental build is mostly the integral work of the
+(pair, point)s the rule keeps, which a block test cannot remove.
+
 ### Many point-potential calls with few points each
 
 Each call without a plan rebuilds the shell-pair data of the basis first. For benzene / def2-SVP on one thread

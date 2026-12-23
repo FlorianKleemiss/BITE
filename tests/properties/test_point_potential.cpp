@@ -8,6 +8,8 @@
 //  * contract_point_potential_gradient screening (issue #42): the derivative envelope bounds every derivative element
 //    (random shells l <= 4, one-hot factors); screened vs unscreened within the per-(pair, point) contract;
 //    threshold 0 bit-identical to Screening::off(); plan and thread counts bit-identical under screening.
+//  * block tests of the value screening (issue #47): contract_point_potential and point_potential with and without
+//    them (test hook) bit-identical, plan and no plan, compact and scattered point blocks; every block outcome taken.
 //  * nthreads 1 and 4 bit-identical.
 #include <doctest.h>
 
@@ -261,6 +263,78 @@ std::vector<drv::hbound::PointGradEnvelope> pair_grad_envelopes(const Basis& b) 
 }
 
 }  // namespace
+
+// ---- block tests of the value screening (issue #47) --------------------------------------------------------------
+
+TEST_CASE("point potential block tests (issue #47): bit-identical to the per-point rule; skip, keep, per point taken") {
+  struct HookReset {
+    ~HookReset() { drv::set_point_potential_block_tests(true); }
+  } reset;
+  const auto mol = alkane(4);
+  const Basis b = load_basis(mol, "def2-svp");
+  const PointPotentialPlan plan(b);
+  // 64 points per atom at 0.1 .. 6 bohr, atom after atom (compact blocks of 128 points, as from a spatially sorted
+  // grid), then the same points shuffled (blocks spanning the molecule)
+  Vec pts;
+  std::mt19937_64 rng(47);
+  bite::testing::uniform_real_distribution<double> u(-1.0, 1.0), rad(0.1, 6.0);
+  for (const Atom& a : mol)
+    for (int k = 0; k < 64; ++k) {
+      double v[3] = {u(rng), u(rng), u(rng)};
+      const double s = rad(rng) / std::max(1e-3, std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+      for (int d = 0; d < 3; ++d) pts.push_back(a.position[d] + s * v[d]);
+    }
+  const std::size_t np = pts.size() / 3;
+  Vec shuffled(pts.size());
+  {
+    std::vector<std::size_t> perm(np);
+    for (std::size_t i = 0; i < np; ++i) perm[i] = (i * 389) % np;  // 389 is prime to np = 896
+    for (std::size_t i = 0; i < np; ++i)
+      for (std::size_t d = 0; d < 3; ++d) shuffled[3 * i + d] = pts[3 * perm[i] + d];
+  }
+  const Vec F1 = decaying_factor(b, pts, 48), F2 = decaying_factor(b, shuffled, 48);
+  drv::point_potential_block_stats(true);
+  for (const Vec* P : {&pts, &shuffled})
+    for (double scale : {1.0, 1e-6}) {
+      Vec F = P == &pts ? F1 : F2;
+      for (double& x : F) x *= scale;
+      for (double omega : {0.0, -0.4})
+        for (double tau : {1e-14, 1e-11, 1e-8, 1e-5}) {
+          const int nt = tau < 1e-10 ? 1 : 4;
+          ExecOptions o = with(omega, true, nt);
+          o.screening.threshold = tau;
+          drv::set_point_potential_block_tests(true);
+          const auto before = drv::point_potential_block_stats();
+          const Vec G = contract_point_potential(b, *P, F, o), Gp = contract_point_potential(plan, *P, F, o);
+          const auto after = drv::point_potential_block_stats();
+          drv::set_point_potential_block_tests(false);
+          const Vec G0 = contract_point_potential(b, *P, F, o);
+          INFO("shuffled " << (P != &pts) << " scale " << scale << " omega " << omega << " tau " << tau << " threads "
+                           << nt << ": skip " << after.skip - before.skip << " keep " << after.keep - before.keep
+                           << " per point " << after.per_point - before.per_point);
+          CHECK(bit_equal(G, G0));
+          CHECK(bit_equal(Gp, G0));
+        }
+    }
+  // the dense tensor (factor 1) on fewer points
+  const std::span<const double> few(pts.data(), 3 * 300);
+  for (double tau : {1e-14, 1e-8, 1e-4}) {
+    ExecOptions o = with(0.0, true, 4);
+    o.screening.threshold = tau;
+    drv::set_point_potential_block_tests(true);
+    const Vec A = point_potential(b, few, o), Ap = point_potential(plan, few, o);
+    drv::set_point_potential_block_tests(false);
+    INFO("dense tau " << tau);
+    const Vec A0 = point_potential(b, few, o);
+    CHECK(bit_equal(A, A0));
+    CHECK(bit_equal(Ap, A0));
+  }
+  const auto st = drv::point_potential_block_stats(true);
+  INFO("skip " << st.skip << " keep " << st.keep << " per point " << st.per_point << " computed " << st.computed);
+  CHECK(st.skip > 0);
+  CHECK(st.keep > 0);
+  CHECK(st.per_point > 0);
+}
 
 TEST_CASE("point-potential gradient: the derivative envelope bounds every derivative element (random shells)") {
   // Two shells on atoms 0 and 1; left = e_mu (mu in shell 0), right = e_nu (nu in shell 1) at one point: the call

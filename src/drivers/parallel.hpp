@@ -227,6 +227,16 @@ void force_4c_fallback(bool on);
 /// default (256 MiB). Small values force many chunks on small bases. GLOBAL, process-wide setting read at the
 /// start of every point-potential call (affects calls on all threads): test-only, not for production use.
 void set_point_potential_chunk_doubles(std::size_t doubles);
+/// Test hook (point_potential.cpp): the paths of issue #47 in point_potential / contract_point_potential (block
+/// tests of the screening, gathered contraction of partly kept blocks) on (default) or off. Off runs the per-point
+/// rule alone and the indexed contraction; the results are bit-identical either way. GLOBAL, process-wide, test-only.
+void set_point_potential_block_tests(bool on);
+/// Test hook (point_potential.cpp): (pair, point block) outcomes of the value screening summed over all calls since
+/// the last reset: skipped whole, kept whole, tested per point; and the (pair, point)s computed. GLOBAL, test-only.
+struct PointPotentialBlockStats {
+  std::size_t skip, keep, per_point, computed;
+};
+PointPotentialBlockStats point_potential_block_stats(bool reset = false);
 
 /// A Workspace taken from (and returned to) detail::ArenaPool.
 class PooledArena {
