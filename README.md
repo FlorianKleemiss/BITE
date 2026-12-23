@@ -51,6 +51,8 @@ integrals.
 | Windows 11 x64 | MSVC 19.51, portable scalar Release, OpenMP off, no BLAS | exploratory run, 24/24 unit tests |
 | Linux x86-64 (Xeon cluster node) | GCC 11.5, libgomp, no BLAS (preset `linux-gcc-release`) | full suite, 80/80 in the PR review |
 | Linux x86-64 | clang 22 (conda-forge, libstdc++ 15), Intel OpenMP, static MKL | full suite, 80/80 in the PR review |
+| Linux x86-64 (Xeon cluster node) | clang 22 (conda-forge), LLVM OpenMP, OpenBLAS 0.3.34 (conda-forge); also as a subproject of a parent project with the tests on | full suite, 103/103 (standalone) and 70/70 (parent project, incl. `install.consumer`) |
+| Linux x86-64 (Xeon cluster node) | clang 22, LLVM OpenMP, no BLAS, shared library | full suite, 70/70, including Python ctypes (Python 3.9) |
 | Linux x86-64 (Ubuntu WSL) | GCC 13.3, libgomp, OpenBLAS, shared library | full suite including the Fortran install example and Python ctypes |
 | Linux x86-64 (Ubuntu WSL) | GCC 13.3, shared BITE in an OpenBLAS parent project | 81/81 tests, including the parent smoke test, installed Fortran and Python ctypes examples, and libcint references. The overlap benchmark also passed. |
 | Linux x86-64 (Ubuntu WSL) | Clang 18.1.3, LLVM OpenMP, no BLAS (preset `linux-clang-release`) | 52/52, including the installation tests and overlap example |
