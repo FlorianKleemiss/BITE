@@ -152,6 +152,50 @@ double inverse_norm1_estimate(int n, Solve&& solve) {
   return std::max(est, 2.0 * nx / (3.0 * n));
 }
 
+
+// Blocked triangular solves of the condition estimate, used with every back end: the off-diagonal updates are spread
+// over threads in pieces fixed by n, and each element is updated in the same order whatever the thread count (a
+// threaded LAPACK dpotrs is not: with MKL the estimate changed with the thread count, docs/pitfalls.md).
+// shortcut: block sizes chosen for the caches of one CPU type (Xeon 8160), not swept (docs/benchmarks.md
+// "built-in blocked Cholesky"); other values change only speed and rounding
+constexpr int kCondSerial = 128;  // up to this n the plain per-vector solves (fallback::cholesky_condition)
+constexpr int kSolveTile = 256;   // diagonal blocks of the blocked triangular solves (condition estimate)
+constexpr int kSolveRows = 256;   // rows per task of the forward solve update
+constexpr int kSolveCols = 512;   // columns per task of the backward solve update
+
+/// x <- (L L^T)^-1 x in diagonal blocks of kSolveTile; the updates outside the diagonal blocks spread over threads.
+void cholesky_solve_blocked(int n, const double* L, double* x, int nthreads) {
+  const int nb = kSolveTile, nt = (n + nb - 1) / nb;
+  for (int k = 0; k < nt; ++k) {  // L y = x
+    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
+    for (int i = k0; i < k1; ++i) x[i] = (x[i] - dot(L + at(i, k0, n), x + k0, i - k0)) / L[at(i, i, n)];
+    if (k1 == n) break;
+    drv::parallel_tasks(static_cast<size_t>((n - k1 + kSolveRows - 1) / kSolveRows), nthreads,
+                        [&](size_t t, drv::ThreadState&) {
+                          const int i0 = k1 + static_cast<int>(t) * kSolveRows, i1 = std::min(n, i0 + kSolveRows);
+                          for (int i = i0; i < i1; ++i) x[i] -= dot(L + at(i, k0, n), x + k0, k1 - k0);
+                        });
+  }
+  for (int k = nt - 1; k >= 0; --k) {  // L^T x = y
+    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
+    for (int i = k1 - 1; i >= k0; --i) {
+      const double xi = x[i] / L[at(i, i, n)];
+      x[i] = xi;
+      const double* r = L + at(i, 0, n);
+      for (int c = k0; c < i; ++c) x[c] -= r[c] * xi;
+    }
+    if (k0 == 0) break;
+    drv::parallel_tasks(static_cast<size_t>((k0 + kSolveCols - 1) / kSolveCols), nthreads,
+                        [&](size_t t, drv::ThreadState&) {
+                          const int c0 = static_cast<int>(t) * kSolveCols, c1 = std::min(k0, c0 + kSolveCols);
+                          for (int i = k0; i < k1; ++i) {
+                            const double xi = x[i];
+                            const double* r = L + at(i, 0, n);
+                            for (int c = c0; c < c1; ++c) x[c] -= r[c] * xi;
+                          }
+                        });
+  }
+}
 }  // namespace
 
 // =================================================================================================
@@ -596,11 +640,6 @@ int eigh(int n, double* A, double* w, int nthreads) {
   return static_cast<int>(info);
 }
 
-double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
-  require_size(n);
-  return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve(n, 1, L, x, nthreads); });
-}
-
 namespace {
 // shortcut: tile sizes of the thread-count independent factorisation and inversion from one sweep on one CPU type
 // (AKL007 Xeon 8160, docs/benchmarks.md "fixed-tile metric factorisation"); any value keeps the bits independent of
@@ -699,9 +738,6 @@ constexpr int kSubTile = 32;      // tiles of the sequential diagonal-tile facto
 constexpr int kPanelRows = 64;    // rows per task of the panel solve
 constexpr int kInvRows = 64;      // rows of X = L^-T per task
 constexpr int kKc = 256;          // k blocking of the tile product (packed panel of 8 x 256 doubles in L1)
-constexpr int kSolveTile = 256;   // diagonal blocks of the blocked triangular solves (condition estimate)
-constexpr int kSolveRows = 256;   // rows per task of the forward solve update
-constexpr int kSolveCols = 512;   // columns per task of the backward solve update
 constexpr int kNR = 8;            // columns of a register tile
 constexpr int kNV = kNR / sd::width < 1 ? 1 : kNR / sd::width;  // vectors per tile row
 constexpr int kMR = std::clamp(12 / kNV, 1, 6);  // rows of a register tile: 12 accumulator vectors with AVX2
@@ -845,39 +881,6 @@ int potrf_serial(int n, double* A, int lda, std::vector<double>& buf) {
   return 0;
 }
 
-/// x <- (L L^T)^-1 x in diagonal blocks of kSolveTile; the updates outside the diagonal blocks spread over threads.
-void cholesky_solve_blocked(int n, const double* L, double* x, int nthreads) {
-  const int nb = kSolveTile, nt = (n + nb - 1) / nb;
-  for (int k = 0; k < nt; ++k) {  // L y = x
-    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
-    for (int i = k0; i < k1; ++i) x[i] = (x[i] - dot(L + at(i, k0, n), x + k0, i - k0)) / L[at(i, i, n)];
-    if (k1 == n) break;
-    drv::parallel_tasks(static_cast<size_t>((n - k1 + kSolveRows - 1) / kSolveRows), nthreads,
-                        [&](size_t t, drv::ThreadState&) {
-                          const int i0 = k1 + static_cast<int>(t) * kSolveRows, i1 = std::min(n, i0 + kSolveRows);
-                          for (int i = i0; i < i1; ++i) x[i] -= dot(L + at(i, k0, n), x + k0, k1 - k0);
-                        });
-  }
-  for (int k = nt - 1; k >= 0; --k) {  // L^T x = y
-    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
-    for (int i = k1 - 1; i >= k0; --i) {
-      const double xi = x[i] / L[at(i, i, n)];
-      x[i] = xi;
-      const double* r = L + at(i, 0, n);
-      for (int c = k0; c < i; ++c) x[c] -= r[c] * xi;
-    }
-    if (k0 == 0) break;
-    drv::parallel_tasks(static_cast<size_t>((k0 + kSolveCols - 1) / kSolveCols), nthreads,
-                        [&](size_t t, drv::ThreadState&) {
-                          const int c0 = static_cast<int>(t) * kSolveCols, c1 = std::min(k0, c0 + kSolveCols);
-                          for (int i = k0; i < k1; ++i) {
-                            const double xi = x[i];
-                            const double* r = L + at(i, 0, n);
-                            for (int c = c0; c < c1; ++c) x[c] -= r[c] * xi;
-                          }
-                        });
-  }
-}
 }  // namespace
 
 int cholesky(int n, double* A, int) { return fallback::cholesky(n, A); }
@@ -963,12 +966,13 @@ int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthread
 }
 
 int eigh(int n, double* A, double* w, int) { return fallback::eigh(n, A, w); }
-double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
-  require_size(n);
-  if (n <= kTile) return fallback::cholesky_condition(n, L, anorm1);
-  return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve_blocked(n, L, x, nthreads); });
-}
 
 #endif
+
+double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
+  require_size(n);
+  if (n <= kCondSerial) return fallback::cholesky_condition(n, L, anorm1);
+  return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve_blocked(n, L, x, nthreads); });
+}
 
 }  // namespace bite::la

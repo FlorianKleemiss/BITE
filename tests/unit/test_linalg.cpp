@@ -309,7 +309,7 @@ TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and hav
       }
     CHECK(d <= 1e-10);
     CHECK(nonzero == 0);
-    // condition estimate (blocked triangular solves without BLAS) against the plain per-vector one
+    // condition estimate (blocked triangular solves, every back end) against the plain per-vector one
     const double anorm = la::norm1(n, A.data());
     const double c1 = la::cholesky_condition(n, L.data(), anorm, 1);
     const double cf = la::fallback::cholesky_condition(n, L.data(), anorm);
@@ -321,10 +321,8 @@ TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and hav
       CAPTURE(nt);
       CHECK(std::memcmp(Lt.data(), L.data(), un * un * sizeof(double)) == 0);
       CHECK(std::memcmp(Xt.data(), X.data(), un * un * sizeof(double)) == 0);
-#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)
-      const double ct = la::cholesky_condition(n, L.data(), anorm, nt);  // with a BLAS: its threaded dpotrs
+      const double ct = la::cholesky_condition(n, L.data(), anorm, nt);  // BITE's blocked solves with every back end
       CHECK(std::memcmp(&ct, &c1, sizeof(double)) == 0);
-#endif
     }
   }
   // failure reports as la::cholesky: leading minor of order 501 (third tile), the small cases in one tile

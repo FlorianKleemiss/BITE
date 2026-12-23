@@ -2482,3 +2482,20 @@ Config A (MKL) on the same node type, `ab.sh` n = 10 (`bench/20261223-193043-i41
 a442c42). No-BLAS / MKL for the constructor: 1.45x / 1.22x / 1.12x (before 4.9x / 9.8x / 11.9x). Rounding: L differs
 from the old no-BLAS factor by 4.8e-10 of max|L| (old no-BLAS vs MKL: 4.8e-10), X by 1.9e-8 of max|X| (1.5e-8), the
 condition estimate (9.8e9) by 2.2e-8 relative (4.3e-9); L, X and the estimate are bit-identical for 1 and 4 threads.
+
+## AKL005, 2026-12-23: condition estimate thread-count independent with every back end (W52 i41c, backlog F2)
+
+The #41 review (`audit/w52/R5_I41.md`) found the MKL build's condition estimate different between thread counts in 22 of
+144 test matrices (1, 2, 3, 5, 8, 16 threads), with L and X identical. Cause: the estimator's solves were
+`LAPACKE_dpotrs` with one right-hand side and the caller's MKL thread count, and MKL's threaded triangular solves sum in
+a different order from 2 threads on: on the sucrose / def2-universal-jkfit factor (naux 2143) the solution differs
+from the 1-thread one by 1.3e-12 and 5e-13 of max\|x\| for the two estimator vectors at every count >= 2
+(`scratch-w52-i41b/r5/potrs.cpp`). BITE's 1-norm and the Hager / Higham iteration were already serial. Now
+`cholesky_condition` uses BITE's blocked solves (`cholesky_solve_blocked`, 256 diagonal blocks, off-diagonal updates in
+pieces fixed by n; n <= 128 the per-vector solves) with every back end. The review harness on this tree's MKL build: 144
+of 144 matrices thread-identical (before 122), failing columns, L and X unchanged, estimates changed by at most 9.5e-16
+relative (sucrose: 9795186966.5384598 at 1 / 4 / 8 threads, before ...5532 at 1 and ...5475 at 4 / 8; the B tensor is
+memcmp-equal to a442c42). Cost, `ab.sh` config A, AKL005 exclusive, n = 12
+(`bench/20261223-223814-w52-i41b-base-vs-w52-i41b-noblas-btensor-scf`), `fitter_setup construct` (metric, Cholesky,
+estimate) against 019481d: 0.985 [0.980, 0.990] at 1 thread (0.163 -> 0.161 s), 0.981 [0.969, 0.992] at 4 (0.084 ->
+0.081 s), 0.982 [0.971, 0.993] at 8 (0.067 -> 0.064 s): no cost, slightly faster than the MKL solves.

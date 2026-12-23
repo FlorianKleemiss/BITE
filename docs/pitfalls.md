@@ -473,8 +473,9 @@ silently to an eigen-decomposition pseudo-inverse (`density_fitting.hpp:93-101`)
 atoms displaced by 1e-7 bohr: `method = EigenPseudoInverse`, condition inf, 113 eigenvectors dropped, note "metric not
 positive definite: Cholesky failed at column 116 of 226". Normal water/jkfit: Cholesky, condition 5.5e7.
 **Quick check:** read `info()` / `bite_fitter_info` once per auxiliary basis and log `method`, `condition`, `ndropped`.
-On the Cholesky path the factorisation and the inverse root are bit-identical for every thread count
-(fixed tiles). The eigen path (MKL `dsyevd`) may vary in the last bits across MKL thread counts: pass
+On the Cholesky path the factorisation, the inverse root and the condition estimate (hence the Auto choice) are
+bit-identical for every thread count (fixed tiles; the estimate uses BITE's own blocked solves also with MKL, whose
+threaded `dpotrs` changed it with the MKL thread count before 2026-12-23). The eigen path (MKL `dsyevd`) may vary in the last bits across MKL thread counts: pass
 `1` as the metric thread count to `DensityFitter` to hold it fixed. RI-J
 (`coulomb_matrix`) uses Coulomb three-index integrals for either fit metric.
 
