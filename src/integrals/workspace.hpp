@@ -11,7 +11,10 @@
 //
 // Accounting (bite::workspace_bytes, ExecOptions::workspace_bytes_max): peak() is the high-water mark in doubles of the
 // allocations alive at the same time (with the rounding to 8 doubles; not the unused tails of blocks), kept until
-// reset_peak(); updated in release() (one compare; alloc() is unchanged). set_limit(n) caps capacity() at n doubles: under a limit the
+// reset_peak(), if the arena tracks it (set_tracking(true), or constructed under a TrackPeaks; otherwise peak() is
+// capacity()). Tracking costs nothing in the fast path: a block's fast-path size is then the highest end reached in
+// it, so only an allocation that raises it takes the slow path, which records the mark. alloc() and release() of an
+// untracked arena do exactly what they did before (any bookkeeping there made the 3c kernels 1-2 % slower). set_limit(n) caps capacity() at n doubles: under a limit the
 // arena grows by about the request (at least 2048 doubles or 1/8 of its capacity), never beyond the limit, and a
 // request that does not fit throws bite::workspace_limit_error (a std::bad_alloc) without allocating. Default: no
 // limit (the doubling rule above).
@@ -34,6 +37,18 @@ namespace bite::kernel {
 /// next to `held` doubles within the arena's limit.
 [[noreturn]] void workspace_limit_exceeded(std::size_t request, std::size_t held, std::size_t limit);
 
+namespace detail {
+/// > 0: Workspaces constructed on this thread track their high-water mark (TrackPeaks; the scratch estimate's probe).
+inline thread_local int track_new_workspaces = 0;
+}  // namespace detail
+/// RAII: Workspaces (and so ThreadStates and engines) constructed on this thread while it lives track their peak.
+struct TrackPeaks {
+  TrackPeaks() noexcept { ++detail::track_new_workspaces; }
+  ~TrackPeaks() { --detail::track_new_workspaces; }
+  TrackPeaks(const TrackPeaks&) = delete;
+  TrackPeaks& operator=(const TrackPeaks&) = delete;
+};
+
 class Workspace {
  public:
   struct Mark {
@@ -41,15 +56,19 @@ class Workspace {
     std::size_t used = 0;
   };
 
-  Workspace() = default;
-  explicit Workspace(std::size_t initial_doubles) { add_block(initial_doubles); }
+  Workspace() noexcept : track_(detail::track_new_workspaces > 0) {}
+  explicit Workspace(std::size_t initial_doubles) : Workspace() { add_block(initial_doubles); }
   /// An arena whose first block is memory it does not own: n doubles at p (64-byte aligned, n a multiple of 8;
   /// it must outlive the arena and every pointer taken from it). Beyond it the arena grows by blocks of its own
   /// of max(request, grow_doubles) instead of doubling its capacity: for arenas sized by an estimate that are
   /// kept (PointPotentialPlan), where a request beyond the estimate should cost about its own size.
   Workspace(double* p, std::size_t n, std::size_t grow_doubles) : grow_(grow_doubles) {
     blocks_.reserve(4);
-    blocks_.push_back(Block{p, n, false});
+    Block b;
+    b.ptr = p;
+    b.size = b.real = n;
+    b.owned = false;
+    blocks_.push_back(b);
   }
   Workspace(const Workspace&) = delete;
   Workspace& operator=(const Workspace&) = delete;
@@ -59,7 +78,8 @@ class Workspace {
         used_(std::exchange(o.used_, 0)),
         grow_(std::exchange(o.grow_, 0)),
         peak_(std::exchange(o.peak_, 0)),
-        limit_(std::exchange(o.limit_, 0)) {}
+        limit_(std::exchange(o.limit_, 0)),
+        track_(std::exchange(o.track_, false)) {}
   Workspace& operator=(Workspace&& o) noexcept {
     if (this != &o) {
       free_all();
@@ -69,6 +89,7 @@ class Workspace {
       grow_ = std::exchange(o.grow_, 0);
       peak_ = std::exchange(o.peak_, 0);
       limit_ = std::exchange(o.limit_, 0);
+      track_ = std::exchange(o.track_, false);
     }
     return *this;
   }
@@ -81,16 +102,7 @@ class Workspace {
     if (n > kMaxDoubles) throw std::bad_alloc();
     n = (n + 7) & ~std::size_t{7};
     if (n == 0) n = 8;
-    if (blocks_.empty() || blocks_[cur_].size - used_ < n) {
-      // blocks after cur_ are unused (stack discipline): reuse the next one or replace them
-      if (!blocks_.empty() && cur_ + 1 < blocks_.size() && blocks_[cur_ + 1].size >= n) {
-        blocks_[cur_].filled = used_;
-        ++cur_;
-      } else {
-        grow(n);
-      }
-      used_ = 0;
-    }
+    if (blocks_.empty() || blocks_[cur_].size - used_ < n) return alloc_slow(n);
     double* p = blocks_[cur_].ptr + used_;
     used_ += n;
 #ifdef BITE_POISON_WORKSPACE
@@ -108,20 +120,31 @@ class Workspace {
   Mark mark() const noexcept { return {cur_, used_}; }
 
   void release(Mark m) noexcept {
-    // the stack only shrinks here, so its high-water mark is the largest depth seen at a release (or now)
-    const std::size_t d = depth();
-    if (d > peak_) peak_ = d;
     cur_ = m.block;
     used_ = m.used;
     if (cur_ == 0 && used_ == 0 && blocks_.size() > 1) consolidate();
   }
 
-  /// High-water mark (doubles) of the allocations alive at the same time since construction or reset_peak().
+  /// With tracking: the high-water mark (doubles) of the allocations alive at the same time since construction,
+  /// set_tracking(true) or reset_peak(). Without: capacity() (an upper bound).
   std::size_t peak() const noexcept {
+    if (!track_) return capacity();
     const std::size_t d = depth();
     return d > peak_ ? d : peak_;
   }
-  void reset_peak() noexcept { peak_ = depth(); }
+  void reset_peak() noexcept {
+    if (!track_) return;
+    for (std::size_t b = 0; b < cur_; ++b) blocks_[b].size = blocks_[b].filled;
+    if (!blocks_.empty()) blocks_[cur_].size = used_;
+    peak_ = depth();
+  }
+  /// Peak tracking on / off (see the header comment); meant for an arena with nothing allocated.
+  void set_tracking(bool on) noexcept {
+    track_ = on;
+    for (Block& b : blocks_) b.size = b.real;
+    reset_peak();
+  }
+  bool tracking() const noexcept { return track_; }
   /// Cap on capacity() in doubles (0: none); see the header comment. Does not shrink what is already held.
   void set_limit(std::size_t doubles) noexcept { limit_ = doubles; }
   std::size_t limit() const noexcept { return limit_; }
@@ -137,7 +160,7 @@ class Workspace {
   /// Total doubles owned.
   std::size_t capacity() const noexcept {
     std::size_t c = 0;
-    for (const Block& b : blocks_) c += b.size;
+    for (const Block& b : blocks_) c += b.real;
     return c;
   }
 
@@ -157,10 +180,38 @@ class Workspace {
  private:
   struct Block {
     double* ptr = nullptr;
-    std::size_t size = 0;
-    bool owned = true;  // false: the borrowed first block of Workspace(p, n, grow)
+    std::size_t size = 0;    // what alloc()'s fast path may use: real, or with tracking the highest end reached
+    std::size_t real = 0;    // doubles owned
+    bool owned = true;       // false: the borrowed first block of Workspace(p, n, grow)
     std::size_t filled = 0;  // doubles allocated from it when the arena moved on to the next block
   };
+
+  // alloc() beyond the fast path: the next block or a new one, and with tracking every allocation that ends
+  // above the highest end reached in its block (so the fast path never raises the high-water mark)
+  double* alloc_slow(std::size_t n) {
+    if (!blocks_.empty() && blocks_[cur_].real - used_ >= n) {
+      // tracking: room below the end of the current block
+    } else if (!blocks_.empty() && cur_ + 1 < blocks_.size() && blocks_[cur_ + 1].real >= n) {
+      // blocks after cur_ are unused (stack discipline): reuse the next one or replace them
+      blocks_[cur_].filled = used_;
+      ++cur_;
+      used_ = 0;
+    } else {
+      grow(n);
+      used_ = 0;
+    }
+    double* p = blocks_[cur_].ptr + used_;
+    used_ += n;
+    if (track_) {
+      blocks_[cur_].size = used_;
+      const std::size_t d = depth();
+      if (d > peak_) peak_ = d;
+    }
+#ifdef BITE_POISON_WORKSPACE
+    poison(p, n);
+#endif
+    return p;
+  }
 
   // doubles allocated now (the unused tails of earlier blocks not counted)
   std::size_t depth() const noexcept {
@@ -211,13 +262,14 @@ class Workspace {
     if (blocks_.size() == blocks_.capacity()) blocks_.reserve(blocks_.empty() ? 4 : 2 * blocks_.size());
     Block b;
     b.ptr = static_cast<double*>(::operator new(n * sizeof(double), kAlign));
-    b.size = n;
+    b.real = n;
+    b.size = track_ ? 0 : n;
     blocks_.push_back(b);  // cannot throw: capacity reserved above
   }
   static void free_block(Block& b) noexcept {
     if (b.ptr && b.owned) ::operator delete(b.ptr, kAlign);
     b.ptr = nullptr;
-    b.size = 0;
+    b.size = b.real = 0;
   }
   void free_all() noexcept {
     for (Block& b : blocks_) free_block(b);
@@ -229,15 +281,20 @@ class Workspace {
     double* p = static_cast<double*>(::operator new(total * sizeof(double), kAlign, std::nothrow));
     if (!p) return;  // keep the fragmented blocks; still correct
     free_all();
-    blocks_.push_back(Block{p, total});
+    Block b;
+    b.ptr = p;
+    b.real = total;
+    b.size = track_ ? 0 : total;
+    blocks_.push_back(b);
   }
 
   std::vector<Block> blocks_;
   std::size_t cur_ = 0;
   std::size_t used_ = 0;
   std::size_t grow_ = 0;  // 0: double the capacity when growing
-  std::size_t peak_ = 0;   // high-water mark of depth() at the releases so far
+  std::size_t peak_ = 0;   // with tracking: high-water mark of depth()
   std::size_t limit_ = 0;  // cap on capacity(), 0: none
+  bool track_ = false;     // high-water mark tracking (set_tracking, TrackPeaks)
 };
 
 }  // namespace bite::kernel

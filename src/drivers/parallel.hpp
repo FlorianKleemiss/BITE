@@ -61,7 +61,8 @@ struct ThreadState {
     v.resize(n);
   }
 
-  /// High-water mark in doubles: the arenas' peaks plus every vector and the ecp / ao scratch (which only grow).
+  /// High-water mark in doubles: the arenas' peaks (exact if they track it, else their capacity) plus every vector
+  /// and the ecp / ao scratch (which only grow).
   std::size_t peak() const noexcept { return ws.peak() + pair_ws.peak() + (retained() - ws.capacity() - pair_ws.capacity()); }
   void reset_peak() noexcept {
     ws.reset_peak();
@@ -308,6 +309,22 @@ inline void release_thread_states() {
 }
 
 /// Doubles held by the kept ThreadStates of all threads (states in use included; approximate while drivers run).
+/// Tests and measurements: peak tracking (kernel::Workspace::set_tracking) on or off for the arenas of the thread
+/// states kept now (states in use are skipped), so that ThreadState::peak() of the next calls is exact.
+inline void track_kept_states(bool on) {
+  SlotRegistry& r = slot_registry();
+  std::lock_guard<std::mutex> lk(r.m);
+  for (StateSlot* s : r.slots) {
+    bool expected = false;
+    if (!s->busy.compare_exchange_strong(expected, true, std::memory_order_acquire)) continue;
+    if (s->st) {
+      s->st->ws.set_tracking(on);
+      s->st->pair_ws.set_tracking(on);
+    }
+    s->busy.store(false, std::memory_order_release);
+  }
+}
+
 inline std::size_t thread_states_held() {
   SlotRegistry& r = slot_registry();
   std::lock_guard<std::mutex> lk(r.m);

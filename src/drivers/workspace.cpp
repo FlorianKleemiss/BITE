@@ -98,6 +98,7 @@ ThreadNeed probe(F&& f) {
       detail::current_probe() = p;
     }
   } restore{b, p};
+  const kernel::TrackPeaks track;  // the probe's thread state is made during f()
   f();
   return {rec.total, rec.arena};
 }
@@ -282,6 +283,7 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
     case Workload::DerivEngine: {
       const std::optional<Basis> aux_env = a.aux ? std::optional<Basis>(envelope(*a.aux)) : std::nullopt;
       const ThreadNeed e = cached(h.h, [&] {
+        const kernel::TrackPeaks track;
         std::size_t peak = 0;
         if (what == Workload::Engine) {
           Engine eng(orb.angular());

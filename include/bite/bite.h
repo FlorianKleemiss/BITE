@@ -352,7 +352,8 @@ BITE_API int bite_overlap_3c_pairs(const bite_basis* orb, const bite_basis* aux,
  * BITE_ERR_BUFFER_TOO_SMALL is returned and *nwritten holds the REQUIRED number of doubles. */
 BITE_API int bite_engine_create(bite_engine** out, int spherical);
 BITE_API int bite_engine_destroy(bite_engine* engine);
-/* Bytes the engine holds now and the high-water mark of its scratch (Engine::workspace_bytes / workspace_peak_bytes);
+/* Bytes the engine holds now and a bound of the high-water mark of its scratch (Engine::workspace_bytes /
+ * workspace_peak_bytes);
  * either pointer may be NULL. */
 BITE_API int bite_engine_workspace_bytes(const bite_engine* e, int64_t* held, int64_t* peak);
 

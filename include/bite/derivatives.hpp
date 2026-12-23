@@ -119,7 +119,7 @@ class DerivEngine {
 
   Angular angular() const noexcept;
   int dim(const ShellView& s) const noexcept;
-  /// Bytes held now and high-water mark of the scratch, as Engine::workspace_bytes / workspace_peak_bytes (the
+  /// Bytes held now and the bound of the high-water mark, as Engine::workspace_bytes / workspace_peak_bytes (the
   /// one-centre cache of the third shell of coulomb(a, b, c) included).
   std::size_t workspace_bytes() const noexcept;
   std::size_t workspace_peak_bytes() const noexcept;

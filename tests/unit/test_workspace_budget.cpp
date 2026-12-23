@@ -1,6 +1,7 @@
 // Issue #44: bite::workspace_bytes (estimate of the per-thread scratch of an entry point), bite::retained_bytes and
 // ExecOptions::workspace_bytes_max (cap on the scratch of one call summed over its threads), C++ and C.
-// - the estimate is at least the measured high-water mark of a thread's scratch (water def2-SVP and cc-pVTZ);
+// - the estimate is at least the measured high-water mark of a thread's scratch (water def2-SVP and cc-pVTZ; arenas
+//   with peak tracking, kernel::TrackPeaks / track_kept_states);
 // - with a cap the covered drivers give memcmp-identical results on fewer threads and keep at most the cap;
 // - a cap below one thread's need throws workspace_limit_error (a std::bad_alloc; C: BITE_ERR_OUT_OF_MEMORY)
 //   before any work, naming the entry point; a cap of 0 is no cap;
@@ -27,6 +28,7 @@
 #include "common/contracted.hpp"
 #include "common/molecules.hpp"
 #include "drivers/parallel.hpp"
+#include "integrals/workspace.hpp"
 
 using namespace bite;
 
@@ -157,8 +159,11 @@ TEST_CASE("workspace_bytes is at least the measured per-thread scratch") {
         CAPTURE(what);
         const std::size_t est = workspace_bytes(c.w, s.orb, o1, c.args);
         release_memory();
+        (void)c.run(o);  // makes the thread states, then measured with peak tracking
+        drv::detail::track_kept_states(true);
         (void)c.run(o);
         const Kept k = kept();
+        drv::detail::track_kept_states(false);
         CHECK(k.max_peak <= est);
       }
     }
@@ -173,13 +178,17 @@ TEST_CASE("workspace_bytes is at least the measured per-thread scratch") {
       const std::size_t np = s.pts.size() / 3;
       Vec v(ao_ncomp(deriv) * np * s.n);
       ao_values(s.orb, np, s.pts.data(), deriv, v.data());
+      drv::detail::track_kept_states(true);
+      ao_values(s.orb, np, s.pts.data(), deriv, v.data());
       CHECK(kept().max_peak <= est);
+      drv::detail::track_kept_states(false);
     }
     // engines: every block of the first shells
     WorkspaceArgs a;
     a.aux = &s.aux;
     ExecOptions o1;
     o1.nthreads = 1;
+    const kernel::TrackPeaks track;  // the engines' arenas record their high-water marks
     Engine e(s.orb.angular());
     DerivEngine d(s.orb.angular());
     const std::size_t ns = std::min<std::size_t>(s.orb.nshell(), 10);

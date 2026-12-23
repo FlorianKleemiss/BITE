@@ -64,8 +64,9 @@ class Engine {
   /// Bytes the engine holds now (workspaces, block buffer, pair caches); freed with the engine. A moved-from engine
   /// reports 0. bite::workspace_bytes(Workload::Engine, ...) estimates the high-water mark below in advance.
   std::size_t workspace_bytes() const noexcept;
-  /// High-water mark in bytes of what the engine's calls needed at the same time since construction (workspace
-  /// allocations, block buffer, pair caches); workspace_bytes() is at most about 3 times this (growth by doubling).
+  /// Largest block buffer requested plus what the scratch arenas hold, in bytes: an upper bound of the high-water mark
+  /// of what the engine's calls needed at the same time, and at most workspace_bytes(). (Exact high-water mark for the
+  /// engines the estimate of bite::workspace_bytes runs, whose arenas track it.)
   std::size_t workspace_peak_bytes() const noexcept;
 
   /// Extent of one shell index of a block: ncontr * (2l+1) or ncontr * (l+1)(l+2)/2.
