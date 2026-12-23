@@ -696,19 +696,19 @@ Not counted (and not capped): the output, the per-call buffers capped by `buffer
 block) doubles per thread; they are counted in its cap, not in the `ThreeCenter` estimate). The point-potential
 Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
 
-How tight: estimate per thread / measured high-water mark of the busiest thread (`$B/audit/w52/i44`, 1, 8 and 16
-threads, def2-universal-jkfit, 1000 points, 8 MOs):
+How tight: estimate per thread / measured high-water mark of the busiest thread (issue #44 evaluation, Xeon 8160,
+1, 8 and 16 threads, def2-universal-jkfit, 1000 points, 8 MOs; ranges over the thread counts):
 
 | entry point | water def2-SVP (l 2) | butane def2-TZVP (l 3) | water cc-pVQZ (l 4) | MB per thread (QZ) |
 |---|---|---|---|---|
-| `build_jk` | 1.00 | 1.00 | 1.00-1.06 | 0.83 |
-| `b_tensor_packed` | 1.9-3.4 | 1.24 | 1.22-1.36 | 0.59 |
+| `build_jk` | 1.00 | 1.00 | 1.00-1.05 | 0.83 |
+| `b_tensor_packed` | 1.9-3.4 | 1.24 | 1.24-1.29 | 0.59 |
 | `contract_3c_*` | 1.00 | 1.00-1.01 | 1.00 | 0.24 |
 | `coulomb_4c_hessian` | 1.50 | 1.00 | 1.27 | 1.90 |
 | `point_potential` / `contract_` / `_gradient` | 1.95 / 1.25 / 1.25 | 3.95 / 1.11 / 2.03 | 1.85 / 1.16 / 1.34 | 0.84 / 0.84 / 1.08 |
-| `mo_eri` | 1.13 | 1.06 | 1.09-1.23 | 1.62 |
+| `mo_eri` | 1.13 | 1.06 | 1.09-1.27 | 1.62 |
 | `ao_values` (deriv 1, 3) | 1.00 | 1.00 | 1.00 | 0.04, 0.10 |
-| `Engine` / `DerivEngine` | 1.03 / 1.01 | 1.01 / 1.01-1.06 | 1.01 / 1.01 | 0.95 / 5.7 |
+| `Engine` / `DerivEngine` | 1.03 / 1.01 | 1.01 / 1.01 | 1.01 / 1.01 | 0.95 / 5.7 |
 
 The estimate was never below the measurement. Without a cap a thread may hold up to about twice its high-water
 mark (its arena doubles when it grows); with a cap of a quarter of the uncapped estimate every covered driver gave
