@@ -65,6 +65,9 @@ int guard(F&& f) noexcept {
   } catch (const Error& e) {
     last_error() = e.msg;
     return e.code;
+  } catch (const bite::workspace_limit_error& e) {  // a std::bad_alloc with a message: report it
+    last_error() = e.what();
+    return BITE_ERR_OUT_OF_MEMORY;
   } catch (const std::bad_array_new_length&) {  // derived from bad_alloc: a size that cannot exist, not low memory
     last_error() = "size too large: array length not representable";
     return BITE_ERR_INVALID_ARGUMENT;
@@ -170,6 +173,8 @@ inline bite::ExecOptions exec_of(const bite_exec_options* o) {
   }
   if (o->buffer_bytes < 0) fail(BITE_ERR_INVALID_ARGUMENT, "buffer_bytes must be >= 0");
   r.buffer_bytes = static_cast<std::size_t>(o->buffer_bytes);
+  if (o->workspace_bytes_max < 0) fail(BITE_ERR_INVALID_ARGUMENT, "workspace_bytes_max must be >= 0");
+  r.workspace_bytes_max = static_cast<std::size_t>(o->workspace_bytes_max);
   return r;
 }
 

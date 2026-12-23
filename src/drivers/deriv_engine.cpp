@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -104,7 +105,9 @@ struct DerivEngine::Impl {
   // buf only grows: a shrink-then-grow resize zero-filled the regrown part on every call whose block is larger than
   // the previous one (consecutive auxiliary shells alternate in size); n_out is the length of the current result
   std::size_t n_out = 0;
+  std::size_t buf_peak = 0;  // largest block requested
   double* prepare(std::size_t n) {
+    buf_peak = std::max(buf_peak, n);
     if (n > buf.size()) {
       detail::guard_double_allocation(n);
       buf.resize(n);
@@ -121,6 +124,21 @@ DerivEngine::DerivEngine(DerivEngine&&) noexcept = default;
 DerivEngine& DerivEngine::operator=(DerivEngine&&) noexcept = default;
 
 Angular DerivEngine::angular() const noexcept { return impl_->ang; }
+
+std::size_t DerivEngine::workspace_bytes() const noexcept {
+  if (!impl_) return 0;
+  const Impl& m = *impl_;
+  return sizeof(double) * (m.ws.capacity() + m.buf.capacity() + m.pair_ws.capacity() + m.ov_ws.capacity() +
+                           m.aux_ws.capacity()) +
+         m.aux_slots.capacity() * sizeof(Impl::AuxSlot);
+}
+
+std::size_t DerivEngine::workspace_peak_bytes() const noexcept {
+  if (!impl_) return 0;
+  const Impl& m = *impl_;
+  return sizeof(double) * (m.ws.peak() + m.buf_peak + m.pair_ws.peak() + m.ov_ws.peak() + m.aux_ws.peak()) +
+         m.aux_slots.capacity() * sizeof(Impl::AuxSlot);
+}
 int DerivEngine::dim(const ShellView& s) const noexcept { return kernel::block_dim(s, impl_->ang); }
 
 std::span<const double> DerivEngine::overlap(const ShellView& a, const ShellView& b) {

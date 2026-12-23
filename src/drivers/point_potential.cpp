@@ -71,7 +71,7 @@ using kernel::Workspace;
 using std::size_t;
 using Plan = PointPotentialPlan::Impl;
 
-constexpr size_t kBlock = 128;                       // points per task
+constexpr size_t kBlock = drv::kPointPotentialBlock;  // points per task (128)
 constexpr size_t kChunkDoubles = size_t{1} << 25;    // estimated pair-data doubles built at a time (256 MiB)
 std::atomic<size_t> g_chunk_doubles{kChunkDoubles};  // test hook drv::set_point_potential_chunk_doubles
 constexpr size_t kPlanChunkDoubles = size_t{1} << 13;  // estimated pair-data doubles per arena of an unlimited plan
@@ -125,6 +125,9 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
     if constexpr (contracted_hessian) std::fill_n(out, npts * ldo, 0.0);
     return;
   }
+  // the point-potential Hessians are not covered by the estimate and ignore workspace_bytes_max
+  const drv::WorkspaceBudget budget(hessian ? ExecOptions{} : opt, F ? "bite::contract_point_potential" : "bite::point_potential",
+                                    [&] { return drv::thread_need(Workload::PointPotential, basis, opt, {}); });
 
   // zero the output, global max |F| (max is order independent)
   std::vector<double> fblk(nblk, 0.0);
@@ -225,7 +228,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         for (size_t i = 0; i < nb; ++i)
           for (size_t f = 0; f < n; ++f) Ft[f * nb + i] = F[(g0 + i) * n + f];
       }
-      st.ibuf.resize(kBlock);
+      st.fit(st.ibuf, kBlock);
       std::uint32_t* idx = st.ibuf.data();
       for (size_t q = c0; q < c1; ++q) {
         const PairInfo& pi = pairs[q];
@@ -446,6 +449,11 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
   std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
   std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
   if (np == 0 || n == 0) return;
+  const drv::WorkspaceBudget budget(opt, "bite::contract_point_potential_gradient", [&] {
+    WorkspaceArgs a;
+    a.gradient = true;
+    return drv::thread_need(Workload::PointPotential, basis, opt, a);
+  });
 
   std::vector<ShellPair> pairs;
   const size_t chunk_cap = g_chunk_doubles.load(std::memory_order_relaxed);

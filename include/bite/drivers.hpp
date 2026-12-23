@@ -56,7 +56,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <new>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "bite/basis.hpp"
@@ -143,6 +146,24 @@ struct ExecOptions {
   /// exactly as passed. Each nonsymmetric density adds one antisymmetric K contraction. The integrals are
   /// computed once, and J uses only the symmetric parts.
   bool nonsymmetric_k = false;
+  /// Cap (bytes) on the per-thread scratch of one call, summed over the team: the integral workspaces and block
+  /// buffers every thread holds (what workspace_bytes() estimates; not the output, not the per-call buffers that
+  /// buffer_bytes caps, not the shell-pair tables). 0 (default): no cap, no effect. With a cap the drivers listed at
+  /// workspace_bytes() run on at most floor(cap / one thread's estimate) threads -- results are bit-identical for
+  /// every thread count, so only the time changes -- and every thread holds at most cap / threads bytes; a cap below
+  /// one thread's need throws workspace_limit_error before any work. Other drivers ignore it.
+  std::size_t workspace_bytes_max = 0;
+};
+
+/// A driver's per-thread scratch does not fit ExecOptions::workspace_bytes_max (C ABI: BITE_ERR_OUT_OF_MEMORY with
+/// the message). A std::bad_alloc, so code that handles allocation failures handles it too.
+class workspace_limit_error : public std::bad_alloc {
+ public:
+  explicit workspace_limit_error(const std::string& msg) : msg_(msg) {}
+  const char* what() const noexcept override { return msg_.what(); }
+
+ private:
+  std::runtime_error msg_;  // reference-counted message: copies cannot throw
 };
 
 /// An orbital shell pair (shell indices, i >= j).
@@ -261,5 +282,51 @@ std::vector<double> coulomb_4c(const Basis& orb, const ExecOptions& opt = {});
 /// call allocates afresh (slightly slower: new pages). Thread-safe; meant to be called while no driver is
 /// running (a buffer in use by a concurrent call is skipped and kept).
 void release_memory();
+
+/// Bytes held now by the buffers release_memory() frees (thread workspaces, pair-data arena pool, coulomb_4c scratch
+/// buffer; not MKL's). Approximate while drivers run. Engine / DerivEngine and PointPotentialPlan hold their own
+/// memory (Engine::workspace_bytes(), PointPotentialPlan::memory_bytes()). C: bite_retained_bytes.
+std::size_t retained_bytes();
+
+// ---- scratch estimate -------------------------------------------------------------------------------------------
+/// The entry points workspace_bytes() estimates (C: bite_workload).
+enum class Workload : int {
+  Engine = 0,               ///< one Engine per thread: every block class of orb; with args.aux also (orb orb|aux), (aux|aux)
+  DerivEngine = 1,          ///< one DerivEngine per thread: the first-derivative classes of orb (and with args.aux)
+  BuildJK = 2,              ///< build_jk (args.ndens densities)
+  ThreeCenter = 3,          ///< coulomb_3c_packed / coulomb_3c_pairs, DensityFitter::b_tensor_packed / b_tensor_pairs
+  ContractThreeCenter = 4,  ///< contract_3c_density / _coefficients (args.ndens), DensityFitter::fit / coulomb_matrix,
+                            ///< coulomb_matrix_ri, fit_density; Coulomb metric (args.aux)
+  Coulomb4cHessian = 5,     ///< coulomb_4c_hessian
+  PointPotential = 6,       ///< point_potential, contract_point_potential, with or without a PointPotentialPlan;
+                            ///< args.gradient: contract_point_potential_gradient too
+  AOValues = 7,             ///< ao_values from args.deriv (0..3), one call per thread
+  MoEri = 8,                ///< mo_eri and mo_eri_half with args.nmo = {nmo1, nmo2, nmo3, nmo4}
+};
+
+struct WorkspaceArgs {
+  const Basis* aux = nullptr;           ///< auxiliary basis (ThreeCenter, ContractThreeCenter; optional for the engines)
+  std::size_t ndens = 1;                ///< densities / coefficient vectors (BuildJK, ContractThreeCenter)
+  int deriv = 0;                        ///< AOValues: derivative order 0..3
+  bool gradient = false;                ///< PointPotential: also the gradient driver
+  std::array<std::size_t, 4> nmo{};     ///< MoEri: columns of c1..c4 (mo_eri_half: nmo1 = 0)
+};
+
+/// Estimate (bytes) of the per-thread scratch of `what` for orb (and args), summed over resolve(opt.nthreads)
+/// threads -- opt.nthreads = 1 gives one thread's share. Counted: what each thread of the call holds -- integral
+/// workspace arenas and block / row buffers (ExecOptions::workspace_bytes_max caps the same quantity); not counted:
+/// the output, buffers capped by ExecOptions::buffer_bytes, shell-pair tables and other per-call data, and MKL.
+/// The estimate runs the entry point once on one thread for a small basis of envelope shells (per angular momentum
+/// the most primitives and contractions of orb, on two centres; the full auxiliary basis) and records the high-water
+/// marks of the workspaces and buffers, then adds the parts that grow with nbf / naux / nmo (mo_eri, ao_values, the
+/// row buffers). It is an upper bound of the high-water mark of every thread in the bases measured (docs/guide.md,
+/// section 11.2, gives the ratios); what a thread holds without a cap may be up to about twice its high-water mark
+/// (the workspaces double when they grow; capped calls reserve the estimate in one block instead). Results are cached per
+/// basis content and options (a few ms to a second for the first call of a basis with g functions).
+/// workspace_bytes_max is honoured by BuildJK, ThreeCenter, ContractThreeCenter (Coulomb metric), Coulomb4cHessian,
+/// PointPotential (not the Hessians) and MoEri; the Q-slice b_tensor_pairs adds its batch buffers, 2 x (2^17 + one pair
+/// block) doubles per thread, to its own need. Throws std::invalid_argument for a missing args.aux where it is
+/// required, a bad deriv or workload.
+std::size_t workspace_bytes(Workload what, const Basis& orb, const ExecOptions& opt = {}, const WorkspaceArgs& args = {});
 
 }  // namespace bite

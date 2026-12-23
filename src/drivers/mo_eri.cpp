@@ -66,7 +66,7 @@ void transform_fourth(const Shells& shells, const PairTable& table, size_t a, si
         if (!any) st.buf.assign(product(bra_size, slab_row), 0.0);
         any = true;
         const size_t nc = shells.dim[c], ket_size = product(nc, nd), c0 = shells.v[c].offset;
-        st.blk.resize(product(bra_size, ket_size));
+        st.fit(st.blk, product(bra_size, ket_size));
         kernel::coulomb_4c(table.d[std::max(p, q)], table.d[std::min(p, q)], omega, st.ws, st.blk.data());
         for (size_t ia = 0; ia < na; ++ia)
           for (size_t ib = 0; ib < nb; ++ib) {
@@ -149,6 +149,13 @@ void transform_ket(const Setup& s, size_t a, size_t b_end, MOCoefficients c3, MO
   });
 }
 
+drv::ThreadNeed mo_eri_need(const Basis& orb, const ExecOptions& opt, MOCoefficients c1, MOCoefficients c2,
+                            MOCoefficients c3, MOCoefficients c4) {
+  WorkspaceArgs a;
+  a.nmo = {c1.nmo, c2.nmo, c3.nmo, c4.nmo};
+  return drv::thread_need(Workload::MoEri, orb, opt, a);
+}
+
 }  // namespace
 
 void mo_eri_half(const Basis& orb, MOCoefficients c2, MOCoefficients c3, MOCoefficients c4,
@@ -164,6 +171,8 @@ void mo_eri_half(const Basis& orb, MOCoefficients c2, MOCoefficients c3, MOCoeff
     return;
   }
   const size_t n34 = product(c3.nmo, c4.nmo), n234 = product(c2.nmo, n34);
+  const drv::WorkspaceBudget budget(opt, "bite::mo_eri_half",
+                                    [&] { return mo_eri_need(orb, opt, MOCoefficients{0, {}}, c2, c3, c4); });
 
   const int ao = blas_size(n);
   const int m2 = blas_size(c2.nmo);
@@ -208,6 +217,7 @@ void mo_eri(const Basis& orb, MOCoefficients c1, MOCoefficients c2, MOCoefficien
   if (out.empty()) return;
   std::fill(out.begin(), out.end(), 0.0);
   if (n == 0) return;
+  const drv::WorkspaceBudget budget(opt, "bite::mo_eri", [&] { return mo_eri_need(orb, opt, c1, c2, c3, c4); });
 
   const size_t n134 = product(c1.nmo, n34);
   const int m1 = blas_size(c1.nmo), m2 = blas_size(c2.nmo), m34 = blas_size(n34), m234 = blas_size(n234);

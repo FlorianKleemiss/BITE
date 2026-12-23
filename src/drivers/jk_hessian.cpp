@@ -108,6 +108,8 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
   std::fill(out, out + n3 * n3, 0.0);
   if (nterm == 0 || n == 0 || n3 == 0 || (cj == nullptr && ck == nullptr)) return;
   drv::require_hessian_ptr(Da, nterm * n2, what, "Da");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_4c_hessian",
+                                    [&] { return drv::thread_need(Workload::Coulomb4cHessian, orb, opt, {}); });
   drv::require_hessian_ptr(Db, nterm * n2, what, "Db");
   const int nt = opt.nthreads;
   const double tau = drv::ctr::screen_threshold(opt);

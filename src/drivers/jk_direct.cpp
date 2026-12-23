@@ -153,6 +153,11 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   require_ptr(D, ndens * n2, "density");
   const bool wantJ = J != nullptr, wantK = K != nullptr;
   if (ndens == 0 || n == 0 || (!wantJ && !wantK)) return;
+  const drv::WorkspaceBudget budget(opt, "bite::build_jk", [&] {
+    WorkspaceArgs a;
+    a.ndens = ndens;
+    return drv::thread_need(Workload::BuildJK, orb, opt, a);
+  });
   const int nt = opt.nthreads;
   const double tau = screen_threshold(opt);
   const bool scr = tau > 0.0;
@@ -298,7 +303,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
         const size_t di = O.dim[I], dj = O.dim[Jn], dk = O.dim[Kn], dl = O.dim[Ln];
         const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, ok = O.v[Kn].offset, ol = O.v[Ln].offset;
         const size_t nel = di * dj * dk * dl;
-        st.blk.resize(nel);
+        st.fit(st.blk, nel);
         double* v = st.blk.data();
         kernel::coulomb_4c(tab.d[kept[p]], tab.d[kept[q]], opt.omega, st.ws, v);
         const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);

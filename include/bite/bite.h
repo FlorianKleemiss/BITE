@@ -112,6 +112,8 @@ BITE_API const char* bite_last_error(void);
  * next call allocates afresh. Thread-safe; call it while no driver is running (buffers in use are kept).
  * Returns 0. */
 BITE_API int bite_release_memory(void);
+/* Bytes held now by what bite_release_memory frees (bite::retained_bytes; MKL's buffers not counted). */
+BITE_API int bite_retained_bytes(int64_t* bytes);
 
 /* ---- execution options ------------------------------------------------------------------------- */
 /* Screening of the Coulomb / three-centre / contracted drivers (see bite/drivers.hpp, Screening):
@@ -136,11 +138,35 @@ typedef struct bite_exec_options {
                            time; at least one is always allowed; bite_coulomb_4c_hessian: cap on its derivative
                            pair views (built in phases over blocks of ket tiles if all do not fit; one tile and
                            one bra pair always allowed); results do not depend on it */
+  int64_t workspace_bytes_max; /* cap (bytes, >= 0) on the per-thread scratch of one call summed over the threads
+                           (bite::ExecOptions::workspace_bytes_max): the covered drivers (bite_workspace_bytes) run on
+                           fewer threads to stay within it, BITE_ERR_OUT_OF_MEMORY if one thread does not fit;
+                           0: no cap (default; a zero-initialised struct keeps the old behaviour) */
 } bite_exec_options;
 
 /* nthreads = 0, omega = 0, screening = BITE_SCREEN_RIGOROUS, threshold = 1e-14,
- * buffer_bytes = 4 GiB (= what NULL means) */
+ * buffer_bytes = 4 GiB, workspace_bytes_max = 0 (= what NULL means) */
 BITE_API int bite_exec_options_init(bite_exec_options* opts);
+
+/* Estimate (bytes) of the per-thread scratch of an entry point summed over the threads of opts (bite::workspace_bytes,
+ * bite/drivers.hpp; nthreads = 1: one thread). aux: required for BITE_WORKLOAD_THREE_CENTER and _CONTRACT_THREE_CENTER,
+ * optional for the engines, else ignored (may be NULL). ndens: densities / vectors (BUILD_JK, CONTRACT_THREE_CENTER;
+ * values < 1 count as 1); deriv: AO_VALUES order 0..3; gradient: POINT_POTENTIAL with the gradient driver (non-zero);
+ * nmo: MO_ERI columns nmo1..nmo4 (4 values; NULL elsewhere). */
+typedef enum bite_workload {
+  BITE_WORKLOAD_ENGINE = 0,
+  BITE_WORKLOAD_DERIV_ENGINE = 1,
+  BITE_WORKLOAD_BUILD_JK = 2,
+  BITE_WORKLOAD_THREE_CENTER = 3,
+  BITE_WORKLOAD_CONTRACT_THREE_CENTER = 4,
+  BITE_WORKLOAD_COULOMB_4C_HESSIAN = 5,
+  BITE_WORKLOAD_POINT_POTENTIAL = 6,
+  BITE_WORKLOAD_AO_VALUES = 7,
+  BITE_WORKLOAD_MO_ERI = 8
+} bite_workload;
+BITE_API int bite_workspace_bytes(int workload, const bite_basis* orb, const bite_basis* aux,
+                                  const bite_exec_options* opts, int64_t ndens, int deriv, int gradient,
+                                  const int64_t* nmo, int64_t* bytes);
 
 /* ---- basis ------------------------------------------------------------------------------- */
 /* Creates a basis from flat arrays (all copied):
@@ -326,6 +352,9 @@ BITE_API int bite_overlap_3c_pairs(const bite_basis* orb, const bite_basis* aux,
  * BITE_ERR_BUFFER_TOO_SMALL is returned and *nwritten holds the REQUIRED number of doubles. */
 BITE_API int bite_engine_create(bite_engine** out, int spherical);
 BITE_API int bite_engine_destroy(bite_engine* engine);
+/* Bytes the engine holds now and the high-water mark of its scratch (Engine::workspace_bytes / workspace_peak_bytes);
+ * either pointer may be NULL. */
+BITE_API int bite_engine_workspace_bytes(const bite_engine* e, int64_t* held, int64_t* peak);
 
 BITE_API int bite_engine_overlap(bite_engine* e, const bite_basis* ba, int64_t ia, const bite_basis* bb,
                                      int64_t ib, double* out, int64_t nout, int64_t* nwritten);
@@ -478,6 +507,7 @@ BITE_API int bite_coulomb_4c_hessian(const bite_basis* orb, const int64_t* shell
 typedef struct bite_deriv_engine bite_deriv_engine; /* opaque, one per thread */
 BITE_API int bite_deriv_engine_create(bite_deriv_engine** out, int spherical);
 BITE_API int bite_deriv_engine_destroy(bite_deriv_engine* engine);
+BITE_API int bite_deriv_engine_workspace_bytes(const bite_deriv_engine* e, int64_t* held, int64_t* peak);
 BITE_API int bite_deriv_engine_overlap(bite_deriv_engine* e, const bite_basis* ba, int64_t ia,
                                            const bite_basis* bb, int64_t ib, double* out, int64_t nout,
                                            int64_t* nwritten);

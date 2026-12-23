@@ -136,6 +136,19 @@ Additions:
   (`PointPotentialPlan`: `_create`, `_destroy`, `_nbf`, `_memory_bytes`, `_evaluate`, `_contract`; bit-identical
   to the C++ plan and to `bite_point_potential` / `bite_contract_point_potential`). The plan has no memory cap and
   no gradient data in C.
+- Per-thread scratch: an estimate and a cap (issue #44; docs/guide.md, section 11.2). `ExecOptions::workspace_bytes_max`
+  (C: `bite_exec_options::workspace_bytes_max`, a new last member) caps the scratch every thread of a call holds,
+  summed over the team; 0, the default, is no cap and changes nothing. With a cap the covered drivers (`build_jk`,
+  `coulomb_3c_packed` / `_pairs`, `DensityFitter::b_tensor_*`, `contract_3c_*` with the Coulomb metric,
+  `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`), `mo_eri`, `mo_eri_half`) run
+  on fewer threads (bit-identical results) and throw `bite::workspace_limit_error` (a `std::bad_alloc`; C:
+  `BITE_ERR_OUT_OF_MEMORY` with the message) if one thread does not fit. `bite::workspace_bytes(Workload, orb, opt,
+  args)` (C: `bite_workspace_bytes`, `bite_workload`) estimates that scratch before a call; `bite::retained_bytes()`
+  (C: `bite_retained_bytes`) gives what is held between calls; `Engine::workspace_bytes()` /
+  `workspace_peak_bytes()` and the `DerivEngine` ones (C: `bite_engine_workspace_bytes`,
+  `bite_deriv_engine_workspace_bytes`) what an engine holds. `bite_exec_options` is larger: code using the C ABI must
+  be recompiled against the new header (a zero-initialised struct or `bite_exec_options_init` gives no cap); C++
+  code is unaffected (the member is last).
 
 ---
 

@@ -429,7 +429,7 @@ struct ThreeCentre {
       const bool diag = pr.i == pr.j;
       const size_t kb = segs[tk.begin].cover_b, ke = segs[tk.end - 1].cover_e;
       const size_t col0 = X.offset_end(kb), ncols = X.offset_end(ke) - col0;
-      st.buf.resize(drow * ncols);
+      st.fit(st.buf, drow * ncols);
       double* buf = st.buf.data();
       auto zero_cols = [&](size_t k0, size_t k1) {
         if (k0 >= k1) return;
@@ -524,6 +524,12 @@ struct ThreeCentre {
     });
   }
 };
+
+drv::ThreadNeed three_centre_need(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
+  WorkspaceArgs a;
+  a.aux = &aux;
+  return drv::thread_need(Workload::ThreeCenter, orb, opt, a);
+}
 
 void run3(const Basis& orb, const Basis& aux, Kind3 kind, Layout3 layout, double* out, const ExecOptions& opt) {
   const Shells O(orb), X(aux);
@@ -933,6 +939,7 @@ void coulomb_2c(const Basis& bra, const Basis& ket, double* out, const ExecOptio
 
 void coulomb_3c(const Basis& orb, const Basis& aux, double* out, const ExecOptions& opt) {
   drv::check_exec(opt, "bite::coulomb_3c");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_3c", [&] { return three_centre_need(orb, aux, opt); });
   run3(orb, aux, Kind3::Coulomb, Layout3::Dense, out, opt);
 }
 
@@ -943,6 +950,7 @@ void overlap_3c(const Basis& orb, const Basis& aux, double* out, const ExecOptio
 
 void coulomb_3c_packed(const Basis& orb, const Basis& aux, double* out, const ExecOptions& opt) {
   drv::check_exec(opt, "bite::coulomb_3c_packed");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_3c_packed", [&] { return three_centre_need(orb, aux, opt); });
   run3(orb, aux, Kind3::Coulomb, Layout3::Packed, out, opt);
 }
 
@@ -976,6 +984,7 @@ std::size_t pair_blocks_size(const Basis& orb, const Basis& aux, std::span<const
 void coulomb_3c_pairs(const Basis& orb, const Basis& aux, std::span<const ShellPair> pairs, double* out,
                       const ExecOptions& opt) {
   drv::check_exec(opt, "bite::coulomb_3c_pairs");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_3c_pairs", [&] { return three_centre_need(orb, aux, opt); });
   pairs3(orb, aux, Kind3::Coulomb, pairs, out, opt);
 }
 
@@ -1086,5 +1095,7 @@ std::size_t drv::retained_bytes() {
   return sizeof(double) *
          (drv::detail::thread_states_held() + drv::detail::ArenaPool::get().held() + scratch4().held());
 }
+
+std::size_t retained_bytes() { return drv::retained_bytes(); }
 
 }  // namespace bite

@@ -61,6 +61,13 @@ class Engine {
 
   Angular angular() const noexcept;
 
+  /// Bytes the engine holds now (workspaces, block buffer, pair caches); freed with the engine. A moved-from engine
+  /// reports 0. bite::workspace_bytes(Workload::Engine, ...) estimates the high-water mark below in advance.
+  std::size_t workspace_bytes() const noexcept;
+  /// High-water mark in bytes of what the engine's calls needed at the same time since construction (workspace
+  /// allocations, block buffer, pair caches); workspace_bytes() is at most about 3 times this (growth by doubling).
+  std::size_t workspace_peak_bytes() const noexcept;
+
   /// Extent of one shell index of a block: ncontr * (2l+1) or ncontr * (l+1)(l+2)/2.
   int dim(const ShellView& s) const noexcept;
 
