@@ -11,7 +11,7 @@
 //
 // Accounting (bite::workspace_bytes, ExecOptions::workspace_bytes_max): peak() is the high-water mark in doubles of the
 // allocations alive at the same time (with the rounding to 8 doubles; not the unused tails of blocks), kept until
-// reset_peak(); one add and one compare per alloc(). set_limit(n) caps capacity() at n doubles: under a limit the
+// reset_peak(); updated in release() (one compare; alloc() is unchanged). set_limit(n) caps capacity() at n doubles: under a limit the
 // arena grows by about the request (at least 2048 doubles or 1/8 of its capacity), never beyond the limit, and a
 // request that does not fit throws bite::workspace_limit_error (a std::bad_alloc) without allocating. Default: no
 // limit (the doubling rule above).
@@ -39,7 +39,6 @@ class Workspace {
   struct Mark {
     std::size_t block = 0;
     std::size_t used = 0;
-    std::size_t base = 0;  ///< doubles allocated in the blocks before `block`
   };
 
   Workspace() = default;
@@ -59,7 +58,6 @@ class Workspace {
         cur_(std::exchange(o.cur_, 0)),
         used_(std::exchange(o.used_, 0)),
         grow_(std::exchange(o.grow_, 0)),
-        base_(std::exchange(o.base_, 0)),
         peak_(std::exchange(o.peak_, 0)),
         limit_(std::exchange(o.limit_, 0)) {}
   Workspace& operator=(Workspace&& o) noexcept {
@@ -69,7 +67,6 @@ class Workspace {
       cur_ = std::exchange(o.cur_, 0);
       used_ = std::exchange(o.used_, 0);
       grow_ = std::exchange(o.grow_, 0);
-      base_ = std::exchange(o.base_, 0);
       peak_ = std::exchange(o.peak_, 0);
       limit_ = std::exchange(o.limit_, 0);
     }
@@ -87,7 +84,7 @@ class Workspace {
     if (blocks_.empty() || blocks_[cur_].size - used_ < n) {
       // blocks after cur_ are unused (stack discipline): reuse the next one or replace them
       if (!blocks_.empty() && cur_ + 1 < blocks_.size() && blocks_[cur_ + 1].size >= n) {
-        base_ += used_;
+        blocks_[cur_].filled = used_;
         ++cur_;
       } else {
         grow(n);
@@ -96,7 +93,6 @@ class Workspace {
     }
     double* p = blocks_[cur_].ptr + used_;
     used_ += n;
-    if (base_ + used_ > peak_) peak_ = base_ + used_;
 #ifdef BITE_POISON_WORKSPACE
     poison(p, n);
 #endif
@@ -109,18 +105,23 @@ class Workspace {
     return p;
   }
 
-  Mark mark() const noexcept { return {cur_, used_, base_}; }
+  Mark mark() const noexcept { return {cur_, used_}; }
 
   void release(Mark m) noexcept {
+    // the stack only shrinks here, so its high-water mark is the largest depth seen at a release (or now)
+    const std::size_t d = depth();
+    if (d > peak_) peak_ = d;
     cur_ = m.block;
     used_ = m.used;
-    base_ = m.base;
     if (cur_ == 0 && used_ == 0 && blocks_.size() > 1) consolidate();
   }
 
   /// High-water mark (doubles) of the allocations alive at the same time since construction or reset_peak().
-  std::size_t peak() const noexcept { return peak_; }
-  void reset_peak() noexcept { peak_ = base_ + used_; }
+  std::size_t peak() const noexcept {
+    const std::size_t d = depth();
+    return d > peak_ ? d : peak_;
+  }
+  void reset_peak() noexcept { peak_ = depth(); }
   /// Cap on capacity() in doubles (0: none); see the header comment. Does not shrink what is already held.
   void set_limit(std::size_t doubles) noexcept { limit_ = doubles; }
   std::size_t limit() const noexcept { return limit_; }
@@ -158,7 +159,15 @@ class Workspace {
     double* ptr = nullptr;
     std::size_t size = 0;
     bool owned = true;  // false: the borrowed first block of Workspace(p, n, grow)
+    std::size_t filled = 0;  // doubles allocated from it when the arena moved on to the next block
   };
+
+  // doubles allocated now (the unused tails of earlier blocks not counted)
+  std::size_t depth() const noexcept {
+    std::size_t d = used_;
+    for (std::size_t b = 0; b < cur_; ++b) d += blocks_[b].filled;
+    return d;
+  }
   static constexpr std::size_t kMinBlock = 1 << 14;  // 128 KiB
   static constexpr std::size_t kMaxDoubles = (std::size_t{1} << 58);  // 2 EiB: never satisfiable
   static constexpr std::align_val_t kAlign{64};
@@ -177,7 +186,7 @@ class Workspace {
   // the replacing branch of alloc(): drops the unused blocks after cur_ and appends one of the growth size
   void grow(std::size_t n) {
     const std::size_t keep = blocks_.empty() ? 0 : cur_ + 1;
-    const std::size_t nbase = blocks_.empty() ? 0 : base_ + used_;
+    if (!blocks_.empty()) blocks_[cur_].filled = used_;
     for (std::size_t b = keep; b < blocks_.size(); ++b) free_block(blocks_[b]);
     blocks_.resize(keep);
     std::size_t want = grow_ ? grow_ : 2 * capacity();
@@ -194,7 +203,6 @@ class Workspace {
     }
     add_block(want);
     cur_ = blocks_.size() - 1;
-    base_ = nbase;
   }
 
   void add_block(std::size_t n) {
@@ -214,7 +222,7 @@ class Workspace {
   void free_all() noexcept {
     for (Block& b : blocks_) free_block(b);
     blocks_.clear();
-    cur_ = used_ = base_ = 0;
+    cur_ = used_ = 0;
   }
   void consolidate() noexcept {
     const std::size_t total = capacity();
@@ -228,8 +236,7 @@ class Workspace {
   std::size_t cur_ = 0;
   std::size_t used_ = 0;
   std::size_t grow_ = 0;  // 0: double the capacity when growing
-  std::size_t base_ = 0;   // doubles allocated in the blocks before cur_ (their unused tails not counted)
-  std::size_t peak_ = 0;   // high-water mark of base_ + used_
+  std::size_t peak_ = 0;   // high-water mark of depth() at the releases so far
   std::size_t limit_ = 0;  // cap on capacity(), 0: none
 };
 

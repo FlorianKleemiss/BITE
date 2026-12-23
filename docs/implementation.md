@@ -944,7 +944,7 @@ Source: `src/integrals/one_body_gh.cpp` lines 160–167
 
 `Workspace` is a per-thread pointer-bump arena with stack discipline: take a mark, allocate, release to the mark (`Workspace::Scope` does this RAII-style). Growth adds a block and never moves existing allocations. When the arena is released completely and consists of several blocks, they are merged into one block of the combined size, so after warm-up no heap allocation happens. Every allocation is 64-byte aligned and rounded up to a multiple of 8 doubles. Memory is not initialised; a debug build with `-DBITE_POISON_WORKSPACE` fills every allocation with a NaN (`=2`: the finite value −1.35e250), so that a read of workspace memory no kernel wrote gives a wrong result instead of passing by chance (used for backlog F3).
 
-Source: `src/integrals/workspace.hpp` lines 81–98
+Source: `src/integrals/workspace.hpp` lines 78–95
 ```cpp
   double* alloc(std::size_t n) {
     // sizes beyond any addressable arena (e.g. a negative int cast to size_t) must not wrap around in the
@@ -955,7 +955,7 @@ Source: `src/integrals/workspace.hpp` lines 81–98
     if (blocks_.empty() || blocks_[cur_].size - used_ < n) {
       // blocks after cur_ are unused (stack discipline): reuse the next one or replace them
       if (!blocks_.empty() && cur_ + 1 < blocks_.size() && blocks_[cur_ + 1].size >= n) {
-        base_ += used_;
+        blocks_[cur_].filled = used_;
         ++cur_;
       } else {
         grow(n);
@@ -964,10 +964,9 @@ Source: `src/integrals/workspace.hpp` lines 81–98
     }
     double* p = blocks_[cur_].ptr + used_;
     used_ += n;
-    if (base_ + used_ > peak_) peak_ = base_ + used_;
 ```
 
-`grow` adds a block of twice the current capacity (at least 128 KiB, at least the request). `peak()` is the high-water mark of the allocations alive at a time (`base_` counts what is allocated in the blocks before the current one); the scratch estimate `bite::workspace_bytes` reads it. Under `set_limit(n)` (a call with `ExecOptions::workspace_bytes_max`) the arena grows only by about the request and never beyond `n` doubles, else it throws `workspace_limit_error` (guide section 11.2).
+`grow` adds a block of twice the current capacity (at least 128 KiB, at least the request). `peak()` is the high-water mark of the allocations alive at a time (`filled` records what was allocated from a block when the arena moved on, so unused tails do not count); since the stack only shrinks in `release()`, the mark is updated there and `alloc()` does no bookkeeping (an update per `alloc()` made the three-centre kernel benchmarks 2 % slower). The scratch estimate `bite::workspace_bytes` reads it. Under `set_limit(n)` (a call with `ExecOptions::workspace_bytes_max`) the arena grows only by about the request and never beyond `n` doubles, else it throws `workspace_limit_error` (guide section 11.2).
 
 Kernels usually make one allocation and carve it into all buffers, each part rounded up to 8 doubles (`r8`) so that 64-byte alignment is kept (e.g. `coulomb_2c3c.cpp` lines 223–227).
 
