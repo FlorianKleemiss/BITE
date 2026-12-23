@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "drivers/deriv_detail.hpp"
+#include "bite/config.hpp"
 #include "drivers/linalg.hpp"
 
 using namespace bite;
@@ -275,8 +276,9 @@ TEST_CASE("linalg: trmm_right_upper equals the general product with the upper tr
 }
 
 TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and have the same bits for every thread count") {
-  // 600 = two full 256 tiles and a ragged one
-  for (int n : {5, 300, 600}) {
+  // 600 = two full 256 tiles and a ragged one (MKL); without BLAS 128 tiles of 32-column sub-tiles: 131 and 300 end
+  // in ragged tiles of 3 and 44 rows
+  for (int n : {5, 131, 300, 600}) {
     const std::size_t un = static_cast<std::size_t>(n);
     const Vec A = spd(n, 1e6, 77u + static_cast<unsigned>(n));
     Vec L = A;
@@ -307,6 +309,11 @@ TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and hav
       }
     CHECK(d <= 1e-10);
     CHECK(nonzero == 0);
+    // condition estimate (blocked triangular solves without BLAS) against the plain per-vector one
+    const double anorm = la::norm1(n, A.data());
+    const double c1 = la::cholesky_condition(n, L.data(), anorm, 1);
+    const double cf = la::fallback::cholesky_condition(n, L.data(), anorm);
+    CHECK(std::fabs(c1 - cf) <= 1e-8 * cf);
     for (int nt : {2, 3, 8}) {
       Vec Lt = A, Xt(un * un, -1.0);
       REQUIRE(la::cholesky_fixed_tiles(n, Lt.data(), nt) == 0);
@@ -314,6 +321,10 @@ TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and hav
       CAPTURE(nt);
       CHECK(std::memcmp(Lt.data(), L.data(), un * un * sizeof(double)) == 0);
       CHECK(std::memcmp(Xt.data(), X.data(), un * un * sizeof(double)) == 0);
+#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)
+      const double ct = la::cholesky_condition(n, L.data(), anorm, nt);  // with a BLAS: its threaded dpotrs
+      CHECK(std::memcmp(&ct, &c1, sizeof(double)) == 0);
+#endif
     }
   }
   // failure reports as la::cholesky: leading minor of order 501 (third tile), the small cases in one tile

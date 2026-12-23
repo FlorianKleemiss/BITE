@@ -93,12 +93,14 @@ int invert_lower(int n, double* A, int nthreads = 0);
 /// triangular solve of the tiles below it, update of the trailing tiles, each a single-threaded BLAS call, the
 /// independent tile operations of a step spread over nthreads threads. The bits of the result do not depend on
 /// nthreads (a multithreaded LAPACK dpotrf changes its blocking and reductions with the thread count).
+/// Without BLAS the same scheme with BITE's own kernels (128 tiles, register-tiled updates); n <= 128: cholesky().
 int cholesky_fixed_tiles(int n, double* A, int nthreads = 0);
 
 /// X = L^-T for the lower-triangular n x n L (row-major, only the lower triangle is read): X is upper triangular
 /// with an exactly zero strict lower triangle. Row blocks of X (fixed, depending on n only) are solved
 /// independently with one single-threaded triangular solve each, so the bits do not depend on nthreads.
 /// Returns 0, or k > 0 if diagonal element k of L is zero or not finite (X is then unspecified).
+/// Without BLAS: the same row blocks, solved in column tiles with BITE's own kernels; n <= 128: invert_lower().
 int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthreads = 0);
 
 /// Eigen-decomposition of a symmetric n x n matrix (row-major, both triangles valid on input).
@@ -108,7 +110,8 @@ int eigh(int n, double* A, double* w, int nthreads = 0);
 
 /// 1-norm condition estimate ||A||_1 ||A^-1||_1 of the SPD matrix whose Cholesky factor is L
 /// (Hager / Higham estimator: a lower bound of the true value, usually within a factor of a few);
-/// anorm1 = ||A||_1 of the original matrix.
+/// anorm1 = ||A||_1 of the original matrix. Without BLAS (n > 128) the solves are blocked, their off-diagonal
+/// updates spread over nthreads threads in pieces fixed by n, so the estimate does not depend on nthreads.
 double cholesky_condition(int n, const double* L, double anorm1, int nthreads = 0);
 
 /// ||A||_1 (max column sum of |a_ij|) of a row-major n x n matrix.
