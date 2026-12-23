@@ -542,6 +542,26 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   unscreened `ecp_gradient`. C: `bite_ecp_deriv_atoms` (arguments of `bite_ecp_gradient` without `D`, plus
   `atoms[natoms_list]`).
 
+  Per-atom contracted RI derivatives (`derivatives.hpp`, BITE #51) replace the dense `3 n^2 naux` tensors of
+  `coulomb_3c_deriv_orb/aux` and the `3 naux^2` tensor of `coulomb_2c_deriv` in RI CPHF right-hand sides and RI
+  Hessians. Each is the total derivative with respect to atom `atoms[k]` (its orbital and auxiliary functions move),
+  contracted over one index:
+  `coulomb_3c_deriv_atoms_density(orb, aux, D, atoms)` gives `out[d][k][x][P] = sum_mn D[d]_mn d(mn|P)/dR_{atoms[k] x}`,
+  `coulomb_3c_deriv_atoms_coefficients(orb, aux, c, atoms)` gives `out[v][k][x][mu][nu] = sum_P c[v]_P d(mn|P)/dR`
+  (exactly symmetric matrices), and `coulomb_2c_deriv_atoms(aux, c, atoms)` gives
+  `out[v][k][x][P] = sum_Q d(P|Q)/dR c[v]_Q`, that is `(M^x c)_P`. Several densities or vectors are stored one
+  after another. `atoms` follows the rules of `nuclear_deriv_atoms`, and `D` need not be symmetric (every ordered pair
+  counts, as in `coulomb_3c_gradient`). With `c = M^-1 gamma[D]` the first-order RI-J fit right-hand side is
+  `density(D) - 2c(c)`, and the `(mn|P)^x c` part of the skeleton derivative Coulomb matrix is `coefficients(c)`.
+  Contracting with the other weight gives `coulomb_3c_gradient` or `coulomb_2c_gradient`. Results are bit-identical
+  for every thread count, and each density, vector and atom gives the same bits as in a call of its own. The 3c forms
+  screen triples by the rigorous bound of `coulomb_3c_deriv_bounds` times the weight sum of each density or vector;
+  the 2c form is exact. Against the dense tensors contracted by plain loops (decane/def2-SVP +
+  def2-universal-jkfit, 8 threads, one density and one vector), the peak memory is 67 MiB against 1.7 GiB, at
+  0.38 of the time. C: `bite_coulomb_3c_deriv_atoms_density`, `bite_coulomb_3c_deriv_atoms_coefficients`,
+  `bite_coulomb_2c_deriv_atoms` (the arguments of `bite_coulomb_3c_gradient` / `bite_coulomb_2c_gradient` with
+  `ndens`/`nvec` and `atoms[natoms_list]`).
+
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:
 

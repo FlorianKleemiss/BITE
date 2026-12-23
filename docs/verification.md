@@ -155,6 +155,7 @@ element unless said otherwise.
 | `coulomb_3c_hessian` screening (default 1e-14, 1e-10, 1e-7, 1e-4; off) | the unscreened result of the same driver; screening off also against the code before screening (3b5a79f), bit for bit | `properties.test_hessian_3c_screening` | <= skipped triples x threshold per element (measured 0.002 to 1.9 threshold); off: identical bits |
 | `coulomb_4c_hessian` (J, K, J+K, omega 0 / erf / erfc, spherical and Cartesian, contracted, coincident atoms; screening 1e-14 .. 1e-4, off) and its (ab\|cd) second-derivative blocks (internal) | 5-point central differences (h = 1e-3 bohr) of `coulomb_4c_gradient`; plain-loop contraction of the 78-component blocks over every ordered quartet; blocks: libcint `int2e_ipip1` / `ipvip1` / `ip1ip2` per block (l <= 3), 5-point FD of `DerivEngine::coulomb` (l = 4..8); screening: the unscreened driver | `properties.test_hessian_coulomb_4c`, `ref.test_ref_hess_4c_blocks`, `properties.test_hess_4c_blocks_fd` | FD 6.7e-12, blocks contraction 1.1e-14; blocks libcint 1.4e-12 / FD 8.2e-11; screening <= skipped quartets x threshold (below) |
 | `nuclear_deriv_atoms` | 5-point central differences (h = 1e-3 bohr) of `nuclear()`, shells and charges moved with their atom; `sum D out` against `nuclear_gradient`; sum over atoms against 0 or `-DerivEngine::nuclear_all` of the fixed charges; all charges fixed against `nuclear_deriv` (ip1) + transpose; see the section below | `properties.test_deriv_atoms_nuclear` | FD: 2.4e-11; gradient 1.7e-14; invariance 2.5e-15; `nuclear_deriv` 1.6e-15 |
+| `coulomb_3c_deriv_atoms_density`, `coulomb_3c_deriv_atoms_coefficients`, `coulomb_2c_deriv_atoms` (omega 0 / erf / erfc, spherical and Cartesian, l <= 9, an auxiliary-only atom) | plain-loop contraction of the dense `coulomb_3c_deriv_orb/aux` and `coulomb_2c_deriv` tensors (screening off); 5-point central differences (h = 1e-3 bohr) of `sum D (mn\|P)`, `sum c (mn\|P)` and `(P\|Q) c` from `coulomb_3c` / `coulomb_2c`; contraction against `coulomb_3c_gradient` / `coulomb_2c_gradient`; sum over atoms; see the section below | `properties.test_deriv_atoms_coulomb` | dense 5.9e-15 (l <= 9: 1.6e-13); FD 3.8e-12 (l <= 9: 1.7e-10); gradient 1.3e-14; invariance 2.1e-15 |
 | `build_jk` (both overloads, several densities, non-symmetric density, J only / K only, erf, erfc, screening off / 1e-14 / 1e-9), `StoredJK` | libcint `int2e`, contracted in the test | `ref.test_ref_jk` | about 1e-13 |
 | `contract_3c_density`, `contract_3c_coefficients`, `DensityFitter::fit` / `solve`, `fit_density`, `coulomb_matrix`, `coulomb_matrix_ri` (Coulomb and overlap metric; solver Auto, Cholesky, Eigen) | libcint `int3c2e`, `int2c2e`, overlaps; long-double Gauss-Jordan in the test | `ref.test_ref_fitting` | contractions 2e-14; c 1.3e-9 (metric condition 5.5e7); J 1.8e-11 |
 | `inverse_root`, `apply_inverse_root`, `b_tensor_packed`, `b_tensor_pairs` (also a Q range) | the same; compared are X X^T with V^-1 and B B^T with (ab\|P) V^-1 (Q\|cd), since B is unique only up to a rotation | `ref.test_ref_fitting` | X X^T 2.4e-10; B B^T 3.2e-11 |
@@ -521,6 +522,33 @@ plus its transpose restricted to the functions of `A` to 1.6e-15 / 9.2e-16 (COFN
 matrix is exactly symmetric; 1, 3 and 8 threads give bit-identical results, and so does a subset of the atoms in
 another order with repeats (benzene/def2-TZVP). `bite_nuclear_deriv_atoms` returns the C++ result bit for bit, with
 and without `charge_atom` (water/def2-SVP).
+
+### Per-atom contracted RI derivatives (AKL007, 2026-12-23, BITE #51)
+
+`tests/properties/test_deriv_atoms_coulomb.cpp`, two random non-symmetric densities and two random vectors per case,
+every atom listed, screening off unless stated. Reference: the dense tensors `coulomb_3c_deriv_orb` (d/dA_mu, also
+read transposed for the nu centre), `coulomb_3c_deriv_aux` and `coulomb_2c_deriv` (both index orders), contracted by
+plain loops, as an independent code path (block kernel with full blocks, no contraction inside the kernel). Values
+are max |out - ref| / max |ref|, the largest over omega 0, 0.3 and -0.3. The criterion is 1e-13, and 1e-12 for the
+synthetic shells: with generally contracted l <= 9 shells, the derived centre B = -(A + C) carries rounding at the
+scale of the larger A and C pieces.
+
+| System | density form | coefficient form | 2c form | sum over atoms | vs gradient helpers |
+|---|---|---|---|---|---|
+| water/def2-SVP + jkfit sph / cart | 1.5e-15 / 1.5e-15 | 1.9e-15 / 9.9e-16 | 6.3e-16 / 7.1e-16 | 1.3e-15 | 2.5e-15 |
+| COFNH2/def2-SVP + jkfit sph / cart | 5.9e-15 / 4.7e-15 | 2.1e-15 / 1.5e-15 | 1.2e-15 / 1.8e-15 | 2.1e-15 | 4.1e-15 |
+| synthetic l <= 9 sph / cart (aux l <= 9, aux-only atom) | 7.6e-14 / 1.7e-14 | 1.6e-13 / 1.0e-14 | 6.8e-16 / 8.5e-16 | 7.7e-16 | 1.3e-14 |
+
+5-point central differences (h = 1e-3 bohr, every shell of the atom moved, omega 0 and -0.3) of the contracted
+integrals from `coulomb_3c` / `coulomb_2c`, criterion 1e-9 max |out|: water 3.8e-12, synthetic l <= 9 1.7e-10
+(coefficient form, cartesian). The bench program `audit/w52/i51/bench_deriv_atoms.cpp` (under the BITE root,
+outside the repository) compared all atoms of alanine and decane against the same dense contraction, with 1 and 4
+densities and vectors at the default screening: at most 9.0e-15. With 1, 3 and 8 threads (benzene/def2-SVP + jkfit, three densities and three vectors,
+screening off and default), the results are bit-identical. They are also bit-identical for a subset of the atoms in
+another order with repeats and a shell-less atom, and for one density or vector per call against three in one call.
+Each coefficient-form matrix is exactly symmetric. Default screening against off differs by 3.6e-15 (density form)
+and 8.3e-15 (coefficient form) absolute, against max |out| 22 and 11. The C entry points return the C++ result bit
+for bit (water, omega -0.3, explicit shell atoms).
 
 ### `ecp_hessian` and `ecp_deriv_atoms` (AKL007, 2026-12-11)
 

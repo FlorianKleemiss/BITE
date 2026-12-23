@@ -1457,6 +1457,18 @@ $\bar A$, $\bar B$: $L_1$ norms of the shell blocks of the symmetrised densities
 
 **Cost.** Per quartet 45 contracted components at most against the gradient's 9: 4.8 screened gradients on decane def2-SVP at 1 and 8 threads, 2.8 to 4.2 on water def2-TZVP (`benchmarks.md`).
 
+#### 5.7 Per-atom contracted RI derivatives (`coulomb_3c_deriv_atoms_*`, `coulomb_2c_deriv_atoms`)
+
+**Problem.** RI CPHF right-hand sides and RI Hessians need the first derivatives $(\mu\nu|P)^x$ per atom and direction, contracted with a density over $\mu\nu$ or with coefficient vectors over $P$. The dense tensors of `coulomb_3c_deriv_orb/aux` take $3n^2 n_{aux}$ doubles each.
+
+**Mathematics.** For a triple (pair $ab$, auxiliary shell $P$), atom $T$ receives $[A\in T]\,g_A + [B\in T]\,g_B + [P\in T]\,g_C$ of the contracted pieces, with $g_B = -(g_A + g_C)$ by translational invariance applied to the contracted values. Only the centres a listed atom needs are computed: a pair on one atom needs $g_C$ alone, and a triple on one atom is skipped. The density form contracts the rows of the pair's Hermite-to-AO matrices $E$ and $E^A$ with the densities once per pair. The unmodified block kernel then returns $[3][n_{dens}][n_P]$ instead of $[3][n_{rows}][n_P]$ (`contract_deriv_pair_rows`). The coefficient form contracts the ket intermediate $W_1[f][k,h']$ with the vectors before the Hermite-to-AO products (`coulomb_3c_deriv_ket_contracted`). The 2c form uses $\partial_Q = -\partial_P$ per pair on two atoms.
+
+**Screening.** The bound $B_{abP}$ of section 5.4 times the weight sum of the triple is tested per density or vector, so each skipped triple changes each element by less than $\tau$, and every density, vector and atom gets the bits of a call of its own.
+
+**Reproducibility.** In the density form, the auxiliary shells are the tasks of phases of pre-built pairs, and each output element is summed over the pairs in a fixed order. In the coefficient form, each pair is one task that writes its block once. In the 2c form, each auxiliary shell is a task that owns its row, and pairs on two atoms are computed from both sides. Results are bit-identical for every thread count.
+
+**Error and cost.** See `docs/verification.md` and `docs/benchmarks.md` (sections "Per-atom contracted RI derivatives").
+
 ### 6. Task scheduling and bit-identical results
 
 **Problem.** Shell tuples differ in cost by orders of magnitude ($l$, primitives, contractions, screening). A static split leaves threads idle, especially on hybrid CPUs with fast and slow cores. A dynamic split must not change any result bit.

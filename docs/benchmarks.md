@@ -369,6 +369,34 @@ evaluated every charge for every pair, took 14.4 ms). A call for one atom visits
 the charges on that atom for pairs without a shell there, about 0.4 gradients per atom; batches of several atoms
 amortise the pair setup. No backlog row.
 
+### Per-atom contracted RI derivatives against the dense tensors (AKL007, 2026-12-23, BITE #51)
+
+The three forms of BITE #51 with all atoms in one call (`coulomb_3c_deriv_atoms_density` + `_coefficients` +
+`coulomb_2c_deriv_atoms`) against the dense route that DUSK used. That route computes `coulomb_3c_deriv_orb`,
+`coulomb_3c_deriv_aux` and `coulomb_2c_deriv` one after another and contracts each by OpenMP loops into the same
+three outputs. One process per run (peak RSS from `getrusage`), def2-SVP + def2-universal-jkfit, spherical, default
+screening, 8 threads (`OMP_PROC_BIND=close`), shared Slurm node AKL006 (16 cpus reserved). The order alternates over 10
+paired rounds. Each ratio is the geometric mean of new/old with a 95 % t-interval (program and raw data:
+`audit/w52/i51/` under the BITE root, `results-2927082.jsonl`, `summary.py`). The outputs agree to at most 9.0e-15
+relative.
+
+| System (n, naux, atoms) | densities = vectors | per-atom route (s) | dense route (s) (tensors alone) | ratio | ratio to the tensors alone | peak memory over set-up: per-atom / dense |
+|---|---|---|---|---|---|---|
+| alanine (119, 582, 13) | 1 | 0.089 | 0.191 (0.170) | 0.459 [0.442, 0.477] | 0.517 [0.498, 0.538] | 16 / 200 MiB |
+| alanine | 4 | 0.133 | 0.251 (0.174) | 0.529 [0.522, 0.536] | 0.764 [0.749, 0.778] | 31 / 214 MiB |
+| decane (250, 1146, 32) | 1 | 0.556 | 1.462 (1.289) | 0.377 [0.367, 0.388] | 0.428 [0.415, 0.441] | 67 / 1704 MiB |
+| decane | 4 | 0.927 | 1.975 (1.320) | 0.470 [0.464, 0.476] | 0.703 [0.691, 0.715] | 207 / 1850 MiB |
+
+The dense route never holds more than one tensor here; DUSK's assembly held a tensor and its half-transformed copy
+together. For the per-atom route, the memory is the output: `3 natom nbf^2` doubles per vector for the coefficient
+form (48 MB for decane), less for the others. Decane with one density takes 0.301 s for the density form, 0.245 s
+for the coefficient form and 0.009 s for the 2c form. Both 3c forms contract inside the Hermite kernel. The density
+form contracts the rows of the pair's Hermite-to-AO matrices with the densities once per pair, and the coefficient
+form contracts the ket intermediate with the vectors, so the per-triple products run over `ndens` or `nvec` instead of
+`nrows` or the auxiliary functions. A first version that contracted full blocks after the kernel took 1.5 to 1.6
+times as long on alanine (head node, 4 threads, indicative). The two 3c forms each evaluate the same R tensors and ket
+gathers. A combined call for one density and its fitted coefficients would share them (backlog row 30).
+
 ### ECP Hessian and per-atom ECP derivative matrices against the gradient (AKL007, 2026-12-11)
 
 `ecp_hessian` (full 3N x 3N) and `ecp_deriv_atoms` (all atoms in one call) against `ecp_gradient` (random
