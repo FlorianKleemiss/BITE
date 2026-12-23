@@ -10,12 +10,20 @@
 //   deriv 1:  chi | d/dx d/dy d/dz                  (4)
 //   deriv 2:  ... | dxx dxy dxz dyy dyz dzz         (10)
 //   deriv 3:  ... | dxxx dxxy dxxz dxyy dxyz dxzz dyyy dyyz dyzz dzzz   (20)
+//   deriv 4:  ... | dxxxx dxxxy dxxxz dxxyy dxxyz dxxzz dxyyy dxyyz dxyzz dxzzz
+//                   dyyyy dyyyz dyyzz dyzzz dzzzz                       (35)
 // Derivatives are with respect to the grid point r (the electron coordinate), NOT the centre; the
 // centre derivative is the negative. The Laplacian is dxx + dyy + dzz.
-// Each order appends its unique components (i <= j <= k, lexicographic: x before y before z) after those of
+// Each order appends its unique components (i <= j <= k <= l, lexicographic: x before y before z) after those of
 // the lower orders, so the output of order d is a prefix of that of order d + 1, bit for bit (components do not
-// depend on the order requested). Order 3 (third derivatives, for GGA XC Hessians; the component order of pyscf
-// eval_gto deriv 3) gives the gradient of the Laplacian as d/dx lap = dxxx + dxyy + dxzz etc.
+// depend on the order requested). Equivalently, the components of order n are those with nx + ny + nz = n
+// derivatives along x, y, z, nx descending, then ny descending (the cartesian order of a shell with l = n);
+// ao_comp(nx, ny, nz) gives the index. This is the component order of pyscf eval_gto (deriv 3 and 4).
+// Order 3 (third derivatives, for GGA XC Hessians) gives the gradient of the Laplacian as d/dx lap = dxxx + dxyy +
+// dxzz etc. Order 4 (fourth derivatives, for analytic Hessians of Laplacian meta-GGAs) gives the second derivatives
+// of the Laplacian as d/dx d/dy lap = dxxxy + dxyyy + dxyzz etc. (6 sums of 3 components); all 15 components are
+// written because a reduced grad-grad-Laplacian set would need nearly all cartesian fourth derivatives of the
+// angular part anyway and would save only output (26 instead of 35 components).
 //
 // Basis functions, their order and normalisation are exactly those of the integral drivers
 // (bite/basis.hpp): chi_mu(r) such that overlap(basis)[mu][nu] = int chi_mu chi_nu d^3r.
@@ -25,8 +33,8 @@
 // THREADS. The functions are serial and re-entrant: call them from your own parallel region, one
 // call per grid block. No shared mutable state; no allocation per call (two per-thread buffers grow
 // to their largest size once per thread and are freed by bite::release_memory(); the larger holds one
-// batch of 4 points (AVX2): 32 * ao_ncomp(deriv) * nbf bytes, 138 KB at deriv 2 and 276 KB at deriv 3 with
-// 432 functions).
+// batch of 4 points (AVX2): 32 * ao_ncomp(deriv) * nbf bytes, 138 KB at deriv 2, 276 KB at deriv 3 and 484 KB at
+// deriv 4 with 432 functions). deriv 4 with l > 6 keeps about 100 KB of stack per call (angular part).
 #pragma once
 
 #include <array>
@@ -38,14 +46,23 @@
 
 namespace bite {
 
-/// Number of components written for derivative order deriv (0, 1, 2, 3): 1, 4, 10, 20.
-constexpr int ao_ncomp(int deriv) { return deriv == 0 ? 1 : deriv == 1 ? 4 : deriv == 2 ? 10 : 20; }
+/// Number of components written for derivative order deriv (0, 1, 2, 3, 4): 1, 4, 10, 20, 35.
+constexpr int ao_ncomp(int deriv) {
+  return deriv == 0 ? 1 : deriv == 1 ? 4 : deriv == 2 ? 10 : deriv == 3 ? 20 : 35;
+}
+
+/// Output component of the derivative d^(nx+ny+nz) / dx^nx dy^ny dz^nz (nx, ny, nz >= 0, sum at most 4), e.g.
+/// ao_comp(0, 0, 0) = 0, ao_comp(1, 0, 0) = 1, ao_comp(0, 1, 1) = 8, ao_comp(2, 1, 1) = 24.
+constexpr int ao_comp(int nx, int ny, int nz) {
+  const int n = nx + ny + nz;
+  return (n == 0 ? 0 : ao_ncomp(n - 1)) + (n - nx) * (n - nx + 1) / 2 + nz;
+}
 
 /// Number of basis functions of a shell list (the column count of the subset form).
 std::size_t ao_nbf(const Basis& basis, std::span<const std::size_t> shells);
 
 /// points: 3 * npts doubles (x y z per point, bohr). out: ao_ncomp(deriv) * npts * basis.nbf().
-/// Throws std::invalid_argument for deriv outside 0..3.
+/// Throws std::invalid_argument for deriv outside 0..4.
 void ao_values(const Basis& basis, std::size_t npts, const double* points, int deriv, double* out);
 
 /// Only the listed shells (indices into basis, any order, repeats allowed).
@@ -54,12 +71,12 @@ void ao_values(const Basis& basis, std::span<const std::size_t> shells, std::siz
                int deriv, double* out);
 
 /// Radius R_i per shell such that |d^alpha chi(r)| < threshold for every function of shell i, every derivative
-/// of order <= deriv (0 to 3, the same orders as ao_values) at every point with |r - centre_i| > R_i
+/// of order <= deriv (0 to 4, the same orders as ao_values) at every point with |r - centre_i| > R_i
 /// (rigorous bound: r^l sum_p max_k |c_kp| exp(-a_p r^2) times the largest angular factor for the value, and
 /// the Leibniz / Hermite bound derived at ao_shell_radii in src/core/ao_grid.cpp for the derivatives). With
 /// deriv = 0 only the VALUE is bounded, as before: derivatives decay with the same Gaussians but carry factors
 /// of a and r, so pass the order you evaluate. A shell that is below threshold everywhere gets radius 0.
-/// Throws std::invalid_argument for deriv outside 0..3.
+/// Throws std::invalid_argument for deriv outside 0..4.
 std::vector<double> ao_shell_radii(const Basis& basis, double threshold, int deriv = 0);
 
 /// Shells whose cutoff spheres intersect the bounding box of the block, in basis order.
