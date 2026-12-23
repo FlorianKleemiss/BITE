@@ -275,6 +275,65 @@ TEST_CASE("linalg: trmm_right_upper equals the general product with the upper tr
   }
 }
 
+TEST_CASE("linalg: triangular and general products on larger sizes (blocked without BLAS)") {
+  // without BLAS: k chunks of 256, 128-row passes, 2048-column panels of op(B); the sizes cross each of them
+  for (int n : {131, 300, 769}) {
+    const std::size_t un = static_cast<std::size_t>(n);
+    Vec U = random_matrix(n, n, 31u + static_cast<unsigned>(n)), Uz = U;
+    for (std::size_t i = 0; i < un; ++i)
+      for (std::size_t j = 0; j < i; ++j) Uz[i * un + j] = 0.0;
+    for (int m : {1, 37, 300}) {
+      const std::size_t um = static_cast<std::size_t>(m);
+      const Vec B = random_matrix(m, n, 9u);
+      Vec ref(B.size()), full = B;
+      la::fallback::gemm(false, false, m, n, n, 1.0, B.data(), n, Uz.data(), n, 0.0, ref.data(), n);
+      la::trmm_right_upper(m, n, U.data(), full.data(), 1);
+      double d = 0.0;
+      for (std::size_t i = 0; i < ref.size(); ++i) d = std::max(d, std::fabs(full[i] - ref[i]));
+      CAPTURE(n);
+      CAPTURE(m);
+      CHECK(d <= 1e-13 * n);
+#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)
+      // the bits of a row depend neither on the other rows of the call, nor on the thread count, nor on the column
+      // range (B-tensor blocks: rows split by zero rows and batches, b_tensor_pairs with a column range)
+      for (int nt : {2, 3}) {
+        Vec t = B;
+        la::trmm_right_upper(m, n, U.data(), t.data(), nt);
+        CHECK(std::memcmp(t.data(), full.data(), t.size() * sizeof(double)) == 0);
+      }
+      Vec rows = B;
+      for (std::size_t r = 0; r < um; ++r) la::trmm_right_upper(1, n, U.data(), rows.data() + r * un, 1);
+      CHECK(std::memcmp(rows.data(), full.data(), rows.size() * sizeof(double)) == 0);
+      const int q0 = n / 3 + 1, q1 = n - n / 5;
+      Vec part = B;
+      la::trmm_right_upper_tiled_range(m, n, U.data(), part.data(), 256, q0, q1, 2);
+      bool same = true;
+      for (std::size_t r = 0; r < um; ++r)
+        same = same && std::memcmp(part.data() + r * un + q0, full.data() + r * un + q0,
+                                   static_cast<std::size_t>(q1 - q0) * sizeof(double)) == 0;
+      CHECK(same);
+#endif
+    }
+  }
+  // general product: k across the 256 chunks, n across the 2048-column panels, every transpose combination
+  const int m = 131, n = 2100, k = 300;
+  for (int ta = 0; ta < 2; ++ta)
+    for (int tb = 0; tb < 2; ++tb) {
+      const int lda = ta ? m + 1 : k + 3, ldb = tb ? k + 1 : n + 2, ldc = n + 3;
+      const Vec A = random_matrix(ta ? k : m, lda, 11u), B = random_matrix(tb ? n : k, ldb, 12u);
+      Vec C = random_matrix(m, ldc, 13u), C0 = C;
+      la::gemm(ta, tb, m, n, k, -0.6, A.data(), lda, B.data(), ldb, 0.4, C.data(), ldc, 1);
+      double e = 0.0;
+      for (int i = 0; i < m; i += 5)
+        for (int j = 0; j < n; j += 3)
+          e = std::max(e, std::fabs(C[static_cast<std::size_t>(i * ldc + j)] -
+                                    (-0.6 * naive(ta, tb, A, lda, B, ldb, i, j, k) + 0.4 * C0[static_cast<std::size_t>(i * ldc + j)])));
+      CAPTURE(ta);
+      CAPTURE(tb);
+      CHECK(e <= 1e-12);
+    }
+}
+
 TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and have the same bits for every thread count") {
   // 600 = two full 256 tiles and a ragged one (MKL); without BLAS 128 tiles of 32-column sub-tiles: 131 and 300 end
   // in ragged tiles of 3 and 44 rows
