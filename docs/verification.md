@@ -175,7 +175,8 @@ element unless said otherwise.
 Not covered by an independent reference inside `ref.test_ref_fitting`: `conserve_charge` and the `charges`
 argument of `solve`, the eigen path with dropped eigenvectors, a range-separated metric, Cartesian orbital
 bases. `ao_shell_radii` is tight, not generous: the largest reference value outside a reported radius was
-0.999998 of the threshold for values, 0.997 for first, 0.90-0.97 for second and 0.77-0.89 for third derivatives.
+0.999998 of the threshold for values, 0.997 for first, 0.90-0.97 for second, 0.77-0.89 for third and 0.61-0.84 for
+fourth derivatives.
 
 ### `ao_values` third derivatives (AKL007, 2026-12-12)
 
@@ -203,6 +204,38 @@ order 2. Checks (`properties.test_ao_grid`, `ref.test_ref_ao_values`, `unit.test
   (`cmp`).
 - `ao_shell_radii(deriv = 3)` (Hermite bound q_3 = 8 a^3 r^3 + 12 a^2 r): largest reference value outside the
   radius 0.77-0.89 of the threshold; radii for orders 0-2 unchanged.
+
+### `ao_values` fourth derivatives (AKL007, 2026-12-23, issue #48)
+
+Order 4 appends the fifteen unique fourth derivatives (xxxx xxxy xxxz xxyy xxyz xxzz xyyy xyyz xyzz xzzz yyyy yyyz
+yyzz yzzz zzzz) after the twenty components of order 3, for analytic Hessians of Laplacian meta-GGAs. Checks
+(`properties.test_ao_grid`, `ref.test_ref_ao_values`, `unit.test_capi`):
+
+- libcint-convention reference (as for order 3, the closed-form 1D derivatives extended to order 4: d^4/dx^4 x^i
+  exp(-a x^2) written out by hand), the same molecules and random shells l = 0..7, spherical and Cartesian, full and
+  shell-list form: at most 4.0e-13 of the column maximum (random Cartesian shells; molecules 2.1e-15 to 9.2e-15;
+  criterion 1e-12).
+- 5-point central differences of order 3, random shells l = 0..8 (l = 7, 8: runtime-l path), 1-3 primitives,
+  general contraction, spherical and Cartesian; points random around the centres and, for every shell, on its centre,
+  1e-3 and 0.3 bohr off it, and 4 and 7 bohr away. Every (third-derivative component, direction) pair, so each mixed
+  component is compared with the difference of each of its parents. Criterion 1e-8 of the largest analytic value of
+  the component over the functions of one l; measured, largest over l: 1.8e-11 / 6.3e-11 (spherical / Cartesian,
+  h = 1e-4), 3.2e-11 / 9.4e-11 (5e-5), 5.1e-11 / 2.4e-10 (2.5e-5), so round-off limited. With near points for only
+  five shells, the steps of the order-3 test (5e-4 .. 1e-4) left 1.4e-5 .. 2.2e-8 for a spherical l = 6 shell,
+  falling as h^4 (truncation), hence the shorter steps.
+- Closed forms for single primitives (Raw normalisation), spherical s / p / d and Cartesian s to g, all 35
+  components: 3.9e-15 of the component maximum (criterion 1e-13); s also against d_xxxx, d_xxyy, d_xxyz, d_yzzz of
+  exp(-a r^2) written out. `ao_comp` against the written-out component table (all 35).
+- Orders 0-3 are bit-identical prefixes of order 4 (memcmp), also in the shell-list form (with repeats). Blocks
+  evaluated from 1 and from 8 OpenMP threads equal the serial result bit for bit (memcmp, orders 0-4). Orders 0-3
+  against the library before the change (a442c42, `$B/wt/w52-base`), through the C API of both shared builds (one
+  dump program, `audit/w52/i48/aodump.cpp`): benzene def2-TZVP and cc-pVQZ, water cc-pV6Z, random shells l = 0..10,
+  spherical and Cartesian, 410 to 428 points (random, on and 1e-3 off every centre, four far points), full and
+  shell-list form, `ao_shell_radii` (1e-6, 1e-12) for each order: 586,288,288 bytes identical (`cmp`). Order 4 is
+  evaluated in its own translation unit (`src/core/ao_grid_d4.cpp`); orders 0-3 compile without its code
+  (`if constexpr`).
+- `ao_shell_radii(deriv = 4)` (Hermite bound q_4 = 16 a^4 r^4 + 48 a^3 r^2 + 12 a^2): largest reference value
+  outside the radius 0.61-0.84 of the threshold (water cc-pVTZ); radii for orders 0-3 unchanged (in the `cmp` above).
 
 PySCF's ECP code drops small blocks: in AuHCl it returns exactly 0 for three shell-pair blocks (H f with Cl p,
 H g with Cl s and with Cl p, about 6.8 bohr from Au) where BITE gives 5.6e-11 to 1.4e-10 and gradient

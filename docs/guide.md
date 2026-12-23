@@ -709,7 +709,7 @@ describe layouts, signs, screening and limits.
 
 | header | functions | computes |
 |---|---|---|
-| `grid.hpp` | `ao_values`, `ao_shell_radii`, `ao_shells_in_block`, `ao_ncomp`, `ao_nbf`, `AOShellPairBounds` | basis functions and their first, second and third derivatives at points (DFT, numerical integration; `deriv = 3` for GGA XC Hessians); `out[comp][point][mu]` with 1, 4, 10 or 20 components for `deriv` 0 to 3 (value; x y z; xx xy xz yy yz zz; xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz, the component order of pyscf `eval_gto`), the output of each order a bit-identical prefix of the next; shell selection and shell-pair product bounds on each grid block. Serial and re-entrant. |
+| `grid.hpp` | `ao_values`, `ao_shell_radii`, `ao_shells_in_block`, `ao_ncomp`, `ao_comp`, `ao_nbf`, `AOShellPairBounds` | basis functions and their first to fourth derivatives at points (DFT, numerical integration; `deriv = 3` for GGA XC Hessians, `deriv = 4` for Hessians of Laplacian meta-GGAs); `out[comp][point][mu]` with 1, 4, 10, 20 or 35 components for `deriv` 0 to 4 (value; x y z; xx xy xz yy yz zz; xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz; xxxx xxxy xxxz xxyy xxyz xxzz xyyy xyyz xyzz xzzz yyyy yyyz yyzz yzzz zzzz, the component order of pyscf `eval_gto`; `ao_comp(nx, ny, nz)` gives the index), the output of each order a bit-identical prefix of the next; shell selection and shell-pair product bounds on each grid block. Serial and re-entrant. |
 | `point_potential.hpp` | `point_potential`, `contract_point_potential` | `(mu nu \| 1/\|r - r_g\|)` for grid points `r_g`, as tensor or contracted with `F[g][nu]` (semi-numerical exchange, COSX); `omega` as for every Coulomb class |
 | `point_potential.hpp` | `point_potential_hessian` | Second derivatives with respect to the point coordinates. Output is `[point][xx,xy,xz,yy,yz,zz][mu][nu]`. Contract with the electronic density matrix for the electronic electric-field gradient. For Coulomb the trace is the contact term, -4π times the density at the point, not zero; subtract a third of it from the diagonal for the traceless tensor. The derivative evaluates every shell pair and supports the same `omega` values. |
 | `point_potential.hpp` | `contract_point_potential_hessian` | Electronic electric-field gradient for a single AO density. Output is `[point][xx,xy,xz,yy,yz,zz]`. Projects the density once per shell pair and contracts directly in the Hermite basis. |
@@ -724,6 +724,23 @@ describe layouts, signs, screening and limits.
 | `drivers.hpp` | `mo_eri` (C++) | four-centre MO integrals in `out[p][q][r][s]`, from up to four different `[AO][MO]` coefficient matrices, without a dense AO tensor. Pack a subset of columns in a coefficient matrix to compute a slice of the output. |
 | `drivers.hpp` | `mo_eri_half` (C++) | the out-of-core form of `mo_eri`: one integral pass that hands a callback, per bra shell in order, the block transformed over the second, third and fourth indices (`a_size * nmo2 * nmo3 * nmo4` doubles, buffer reused after the call). Write the blocks to disk and finish with `out = C1^T * blocks` in row batches; `mo_eri` gives the same result to round-off but uses the bra pair symmetry, which the shell-ordered stream cannot, so it computes each integral quartet about half as often (unless nmo1 is much larger than nmo2, see the header). The header gives the working memory as a formula in the largest shell size, `nbf`, the MO dimensions and the thread count. |
 | `fourier.hpp` | `fourier_overlap`, `contract_fourier_overlap`, `contract_fourier_overlap_adjoint` (C++) | products of real AOs integrated against `exp(+i k·r)`, as complex shell blocks or contracted structure factors. Pass wave vectors in inverse bohr, including any crystallographic factor of `2π`. The real adjoint maps complex weights back to a real symmetric AO matrix. |
+
+### Fourth derivatives of the basis functions (Laplacian meta-GGA Hessians)
+
+`ao_values(..., deriv = 4, ...)` writes 35 components: the 20 of `deriv = 3` (bit for bit the same values) and then
+the 15 unique fourth derivatives, ordered like every order before (axes sorted, x before y before z: xxxx xxxy xxxz
+xxyy xxyz xxzz xyyy xyyz xyzz xzzz yyyy yyyz yyzz yzzz zzzz; equivalently `nx` descending, then `ny` descending).
+`bite::ao_comp(nx, ny, nz)` gives the component of any derivative of order at most 4, for example
+`ao_comp(2, 1, 1) = 24` (xxyz). An analytic XC Hessian of a Laplacian meta-GGA (SCAN-L, r2SCAN-L, BR89) needs the
+second derivatives of the Laplacian of each function, d_i d_j lap chi = sum_k d_i d_j d_k d_k chi: three planes of
+the output per pair (i, j), for example xy: `ao_comp(3,1,0) + ao_comp(1,3,0) + ao_comp(1,1,2)` (xxxy + xyyy + xyzz),
+and its first-order response V_xc^x the gradient of the Laplacian from `deriv = 3`. All 15 components are written
+rather than the 6 grad-grad-Laplacian sums: the angular derivatives behind the sums are nearly all of them, so the
+reduced set would only save output (26 instead of 35 components) and the sums cost the caller 12 additions per
+element. Pass `deriv = 4` to `ao_shell_radii` as well, so the cutoff spheres bound the fourth derivatives. Cost:
+`docs/benchmarks.md` (`ao_d4 ... vs d3`); the per-thread batch buffer is `32 * 35 * nbf` bytes, and shells with l > 6
+use about 100 KB of stack per call at this order. The C ABI (`bite_ao_values`, `bite_ao_values_subset`,
+`bite_ao_shell_radii`) accepts `deriv` 0 to 4 with the same layout.
 
 ### Combining the COSX gradient contributions
 
