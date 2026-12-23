@@ -137,7 +137,7 @@ TEST_CASE("workspace_bytes: options default, argument checks, scaling with threa
   o4.nthreads = 4;
   const std::size_t e1 = workspace_bytes(Workload::BuildJK, s.orb, o1);
   CHECK(e1 > 0);
-  CHECK(workspace_bytes(Workload::BuildJK, s.orb, o4) == 4 * e1);
+  CHECK(workspace_bytes(Workload::BuildJK, s.orb, o4) == static_cast<std::size_t>(drv::resolve_threads(4)) * e1);
   CHECK_THROWS_AS(workspace_bytes(Workload::ThreeCenter, s.orb, o1), std::invalid_argument);  // aux required
   WorkspaceArgs a;
   a.deriv = 4;
@@ -214,8 +214,11 @@ TEST_CASE("workspace_bytes_max: capped runs are memcmp-identical and stay within
     CAPTURE(what);
     release_memory();
     const Vec ref = c.run(o);
+    ExecOptions o1 = o;
+    o1.nthreads = 1;
+    const std::size_t one = workspace_bytes(c.w, s.orb, o1, c.args);
     ExecOptions oc = o;
-    oc.workspace_bytes_max = workspace_bytes(c.w, s.orb, o, c.args) / 4;  // two threads
+    oc.workspace_bytes_max = std::max(workspace_bytes(c.w, s.orb, o, c.args) / 4, one);  // two threads (1 without OpenMP)
     release_memory();
     const Vec capped = c.run(oc);
     const Kept k = kept();
@@ -224,9 +227,7 @@ TEST_CASE("workspace_bytes_max: capped runs are memcmp-identical and stay within
     CHECK(k.states <= 2);
     CHECK(k.sum <= oc.workspace_bytes_max);
     // one thread's need is the smallest cap that runs
-    ExecOptions o1 = o;
-    o1.nthreads = 1;
-    oc.workspace_bytes_max = workspace_bytes(c.w, s.orb, o1, c.args);
+    oc.workspace_bytes_max = one;
     release_memory();
     CHECK(same(ref, c.run(oc)));
     CHECK(kept().sum <= oc.workspace_bytes_max);
@@ -255,7 +256,10 @@ TEST_CASE("workspace_bytes_max: DensityFitter keeps its budget around the nested
   fu.exec = fc.exec = o;
   WorkspaceArgs a;
   a.aux = &s.aux;
-  fc.exec.workspace_bytes_max = workspace_bytes(Workload::ThreeCenter, s.orb, o, a) / 4;
+  ExecOptions o1 = o;
+  o1.nthreads = 1;
+  fc.exec.workspace_bytes_max =
+      std::max(workspace_bytes(Workload::ThreeCenter, s.orb, o, a) / 4, workspace_bytes(Workload::ThreeCenter, s.orb, o1, a));
   const DensityFitter u(s.aux, fu, 1), c(s.aux, fc, 1);
   release_memory();
   const Vec ref = u.b_tensor_packed(s.orb);
@@ -282,8 +286,6 @@ TEST_CASE("workspace_bytes_max: DensityFitter keeps its budget around the nested
   CHECK_THROWS_AS(c.b_tensor_pairs(s.orb, pairs, q0, q1, sc.data()), workspace_limit_error);
   std::size_t d = 0;
   for (std::size_t i = 0; i < s.orb.nshell(); ++i) d = std::max<std::size_t>(d, s.orb.shell(i).nfunc);
-  ExecOptions o1 = o;
-  o1.nthreads = 1;
   FitOptions fq = fu;
   fq.exec.workspace_bytes_max =
       2 * (workspace_bytes(Workload::ThreeCenter, s.orb, o1, a) + 4 * sizeof(double) * ((1u << 17) + d * d * naux));
@@ -349,11 +351,13 @@ TEST_CASE("workspace_bytes_max: retained_bytes and the C ABI") {
   const std::size_t len = coulomb_3c(s.orb, s.aux, o).size();
   Vec ref(len), out(len);
   REQUIRE(bite_coulomb_3c(orb, aux, ref.data(), static_cast<int64_t>(len), &c) == BITE_OK);
-  c.workspace_bytes_max = est / 4;
+  ExecOptions o1 = o;
+  o1.nthreads = 1;
+  c.workspace_bytes_max = std::max<int64_t>(est / 4, static_cast<int64_t>(workspace_bytes(Workload::ThreeCenter, s.orb, o1, a)));
   release_memory();
   REQUIRE(bite_coulomb_3c(orb, aux, out.data(), static_cast<int64_t>(len), &c) == BITE_OK);
   CHECK(same(ref, out));
-  CHECK(retained_bytes() <= static_cast<std::size_t>(est / 4) + 512 * 1024 * 1024);  // + the pair-data pool
+  CHECK(kept().sum <= static_cast<std::size_t>(c.workspace_bytes_max));
   c.workspace_bytes_max = 64;
   CHECK(bite_coulomb_3c(orb, aux, out.data(), static_cast<int64_t>(len), &c) == BITE_ERR_OUT_OF_MEMORY);
   CHECK(std::string(bite_last_error()).find("workspace_bytes_max") != std::string::npos);
