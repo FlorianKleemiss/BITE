@@ -1,4 +1,5 @@
 // Cases for the quiet timing run ("night "): ECP screening on 12 CH3I, B tensor on sucrose, B tensor on eicosane at 32 threads.
+// Also the DensityFitter set-up on sucrose ("fitter_setup", not part of the night run; it uses the sucrose geometry).
 // Included by bench/suite_scf.hpp after the other case files (their helpers are visible).
 // Memory: scf_case holds two output buffers of the case size. sucrose packed: np*m doubles each (np = 93528 pairs of
 // 432 functions, m = aux functions printed at run time, about 2 GB per buffer); sucrose pairs: the significant-pair
@@ -117,6 +118,30 @@ H -5.0746 11.5474 9.1992
     std::string sym;
     double x, y, z;
     while (is >> sym >> x >> y >> z) sucrose.push_back({sym == "H" ? 1 : sym == "C" ? 6 : 8, {x * A, y * A, z * A}});
+  }
+
+  // DensityFitter set-up on sucrose/def2-universal-jkfit (issue #41: DUSK's ri_fitter section). "construct" is the
+  // constructor alone (metric, Cholesky, condition estimate; out[0] = the estimate), "inverse_root" adds X = L^-T.
+  // Meant for builds without BLAS as well (BITE_BLAS=NONE), where these are BITE's own loops.
+  if (wanted("fitter_setup construct sucrose") || wanted("fitter_setup inverse_root sucrose")) {
+    const Basis jk = load_basis(sucrose, "def2-universal-jkfit");
+    const std::size_t m = jk.nbf();
+    const double flops = static_cast<double>(m) * static_cast<double>(m) * static_cast<double>(m) / 3.0;
+    std::printf("[scf  ] fitter_setup sucrose/def2-universal-jkfit: %zu aux functions\n", m);
+    auto fo_nt = [](int nt) {
+      FitOptions fo;
+      fo.exec.nthreads = nt;
+      return fo;
+    };
+    scf_case(c, "fitter_setup construct sucrose/def2-universal-jkfit", 1, flops, "flop", {1, 4, 8},
+             [&](int nt, double* out) { out[0] = DensityFitter(jk, fo_nt(nt)).info().condition; }, {});
+    scf_case(c, "fitter_setup inverse_root sucrose/def2-universal-jkfit", m * m, 2.0 * flops, "flop", {1, 4, 8},
+             [&](int nt, double* out) {
+               const DensityFitter df(jk, fo_nt(nt));
+               const std::span<const double> X = df.inverse_root();
+               std::copy(X.begin(), X.end(), out);
+             },
+             {});
   }
 
   auto btensor = [&](const char* label, const std::vector<Atom>& atoms, std::initializer_list<int> nts, bool with_pairs) {
