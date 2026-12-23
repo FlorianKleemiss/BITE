@@ -116,6 +116,13 @@ void nuclear_deriv_all(const ShellView& a, const ShellView& b, std::span<const P
 /// The origin derivative is -(A + B) (translational invariance).
 void multipole_deriv(const ShellView& a, const ShellView& b, const double origin[3], int order, Angular ang,
                      Workspace& ws, double* out);
+/// Second derivatives of <a|(x-Ox)^i (y-Oy)^j (z-Oz)^k|b> w.r.t. A and B (the origin is fixed; Gauss-Hermite
+/// quadrature, one_body_gh.cpp), out[21][ncomp][a][b] (order 0..4):
+///   0..5 d2/dA_u dA_v, 6..11 d2/dB_u dB_v ((u, v) = xx, xy, xz, yy, yz, zz), 12..20 d2/dA_u dB_v (3 u + v).
+/// Every block is computed directly (the integral is not translationally invariant in A and B alone; the origin
+/// derivatives follow from dA + dB + dO = 0). l <= hess_max_l, else std::invalid_argument.
+void multipole_hess(const ShellView& a, const ShellView& b, const double origin[3], int order, Angular ang,
+                    Workspace& ws, double* out);
 /// d(a|b)                                   out[2][3][a][b]   (exactly: B = -A)
 void coulomb_2c_deriv(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws,
                       double* out);
