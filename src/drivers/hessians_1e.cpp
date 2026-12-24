@@ -118,15 +118,15 @@ void nuclear_hessian(const Basis& basis, std::span<const PointCharge> charges, c
       const bool diag = i == j;
       std::vector<double>& w = st.w;
       w.resize(di * dj);
-      double wmax = 0.0;
+      bool nz = false;  // any weight != 0 (a NaN counts: it must not be skipped)
       for (size_t x = 0; x < di; ++x)
         for (size_t y = 0; y < dj; ++y) {
           const size_t mu = a.offset + x, nu = b.offset + y;
           const double v = diag ? D[mu * n + nu] : D[mu * n + nu] + D[nu * n + mu];
           w[x * dj + y] = v;
-          wmax = std::max(wmax, std::abs(v));
+          nz |= v != 0.0;
         }
-      if (wmax == 0.0) continue;
+      if (!nz) continue;
       const bool full = a.atom != b.atom;
       st.blk.resize(15 * nq);
       double* ac = st.blk.data();

@@ -65,7 +65,11 @@ void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D
   drv::require_hessian_ptr(out, n3 * n3, what, "out");
   const Angular ang = orb.angular();
   const Screening& scr = opt.screening;
-  const double tau = (scr.enabled && scr.threshold > 0.0 && std::isfinite(scr.threshold)) ? scr.threshold : 0.0;
+  // a non-finite D or c switches the value screening off for this call (its maxima ignore a NaN; Q14 / R24)
+  const double tau = (scr.enabled && scr.threshold > 0.0 && std::isfinite(scr.threshold) &&
+                      drv::all_finite(D, n * n) && drv::all_finite(c, m))
+                         ? scr.threshold
+                         : 0.0;
   std::vector<ShellView> vo(no), vx(nx);
   for (size_t k = 0; k < no; ++k) vo[k] = orb.shell(k);
   for (size_t k = 0; k < nx; ++k) vx[k] = aux.shell(k);
