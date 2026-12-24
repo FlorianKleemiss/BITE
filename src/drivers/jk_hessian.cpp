@@ -105,12 +105,16 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
   const size_t n = O.nbf, n2 = n * n, n3 = 3 * static_cast<size_t>(natom);
   drv::require_hessian_ptr(out, n3 * n3, what, "out");
   if (count) *count = {};
-  std::fill(out, out + n3 * n3, 0.0);
-  if (nterm == 0 || n == 0 || n3 == 0 || (cj == nullptr && ck == nullptr)) return;
+  if (nterm == 0 || n == 0 || n3 == 0 || (cj == nullptr && ck == nullptr)) {
+    std::fill(out, out + n3 * n3, 0.0);
+    return;
+  }
   drv::require_hessian_ptr(Da, nterm * n2, what, "Da");
+  // the cap is checked before out is cleared: a refused call leaves out as it was
   const drv::WorkspaceBudget budget(opt, "bite::coulomb_4c_hessian",
                                     [&] { return drv::thread_need(Workload::Coulomb4cHessian, orb, opt, {}); });
   drv::require_hessian_ptr(Db, nterm * n2, what, "Db");
+  std::fill(out, out + n3 * n3, 0.0);
   const int nt = opt.nthreads;
   const double tau = drv::ctr::screen_threshold(opt);
   const bool scr = tau > 0.0;

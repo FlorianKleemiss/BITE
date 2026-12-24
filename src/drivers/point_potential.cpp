@@ -446,14 +446,19 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
     if (shell.l > kernel::deriv_max_l)
       throw std::invalid_argument("bite::contract_point_potential_gradient: shell angular momentum exceeds derivative limit");
   }
-  std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
-  std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
-  if (np == 0 || n == 0) return;
+  if (np == 0 || n == 0) {
+    std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
+    std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
+    return;
+  }
+  // the cap is checked before the outputs are cleared: a refused call leaves them as they were
   const drv::WorkspaceBudget budget(opt, "bite::contract_point_potential_gradient", [&] {
     WorkspaceArgs a;
     a.gradient = true;
     return drv::thread_need(Workload::PointPotential, basis, opt, a);
   });
+  std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
+  std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
 
   std::vector<ShellPair> pairs;
   const size_t chunk_cap = g_chunk_doubles.load(std::memory_order_relaxed);

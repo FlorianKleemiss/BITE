@@ -52,6 +52,8 @@ struct ThreadState {
   /// Doubles this thread may hold in a call under ExecOptions::workspace_bytes_max (0: no limit); set by
   /// parallel_tasks for the duration of one call only.
   std::size_t limit = 0;
+  /// Budget::id of the capped call this state was created for (0: none); BudgetedState replaces states of others.
+  std::uint64_t budget_id = 0;
 
   /// v.resize(n); under a limit the capacity grows to exactly n (no doubling), so that what is held stays what was
   /// needed. Without a limit exactly v.resize(n).
@@ -90,6 +92,7 @@ struct Budget {
   std::size_t arena_limit = 0;  ///< cap on the workspace capacity (per_thread minus the estimated rest)
   const char* where = "";
   std::size_t cap_bytes = 0;
+  std::uint64_t id = 0;  ///< unique per WorkspaceBudget (ThreadState::budget_id)
 };
 inline const Budget*& current_budget() noexcept {
   thread_local const Budget* b = nullptr;
@@ -203,10 +206,15 @@ class BudgetedState {
  public:
   BudgetedState(ThreadState& st, const Budget* b) : st_(st), b_(b) {
     if (!b) return;
-    if (st.retained() > b->per_thread) {
+    // every thread of a capped call starts from a fresh state shaped for the cap: a kept state from an uncapped
+    // call (or another budget) may hold less than the share but carry a doubled arena or vector capacities, so its
+    // buffers could pass the share once they grow to their real sizes (R10 review, mo_eri). Later parallel regions
+    // of the same call keep the state shaped here.
+    if (st.budget_id != b->id || st.retained() > b->per_thread) {
       const int tid = st.tid;
       st = ThreadState{};
       st.tid = tid;
+      st.budget_id = b->id;
     }
     st.limit = b->per_thread;
     st.ws.reserve(std::min(b->arena, b->arena_limit));
@@ -308,7 +316,6 @@ inline void release_thread_states() {
   }
 }
 
-/// Doubles held by the kept ThreadStates of all threads (states in use included; approximate while drivers run).
 /// Tests and measurements: peak tracking (kernel::Workspace::set_tracking) on or off for the arenas of the thread
 /// states kept now (states in use are skipped), so that ThreadState::peak() of the next calls is exact.
 inline void track_kept_states(bool on) {
@@ -325,6 +332,7 @@ inline void track_kept_states(bool on) {
   }
 }
 
+/// Doubles held by the kept ThreadStates of all threads (states in use are skipped; approximate while drivers run).
 inline std::size_t thread_states_held() {
   SlotRegistry& r = slot_registry();
   std::lock_guard<std::mutex> lk(r.m);
@@ -437,6 +445,8 @@ class WorkspaceBudget {
     b_.arena = n.arena;
     b_.where = where;
     b_.cap_bytes = opt.workspace_bytes_max;
+    static std::atomic<std::uint64_t> next_id{0};
+    b_.id = next_id.fetch_add(1, std::memory_order_relaxed) + 1;
     prev_ = detail::current_budget();
     detail::current_budget() = &b_;
     active_ = true;

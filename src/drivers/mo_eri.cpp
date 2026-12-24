@@ -215,9 +215,13 @@ void mo_eri(const Basis& orb, MOCoefficients c1, MOCoefficients c2, MOCoefficien
   if (out.size() != product(c1.nmo, n234))
     throw std::invalid_argument("bite::mo_eri: output size must equal the product of MO dimensions");
   if (out.empty()) return;
-  std::fill(out.begin(), out.end(), 0.0);
-  if (n == 0) return;
+  if (n == 0) {
+    std::fill(out.begin(), out.end(), 0.0);
+    return;
+  }
+  // the cap is checked before out is cleared: a refused call leaves out as it was
   const drv::WorkspaceBudget budget(opt, "bite::mo_eri", [&] { return mo_eri_need(orb, opt, c1, c2, c3, c4); });
+  std::fill(out.begin(), out.end(), 0.0);
 
   const size_t n134 = product(c1.nmo, n34);
   const int m1 = blas_size(c1.nmo), m2 = blas_size(c2.nmo), m34 = blas_size(n34), m234 = blas_size(n234);
