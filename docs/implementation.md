@@ -1349,9 +1349,9 @@ $$ 2\,(Q^d_{ab} Q_P + Q_{ab} Q^d_P)\ \sum_{r}|w_r|\ \sum_{f\in P}|c_f| < \tau, $
 
 with $w_r$ the symmetrised density of the pair block. Here $Q_{ab}$ and $Q^d_{ab}$ (from $\partial_A a$ only) are envelope bounds and $Q_P$, $Q^d_P$ exact. The factor 2 covers the centre $B$, which the kernel obtains as $-(A + C)$ (section 11), so $|g_A| + |g_B| + |g_C| \le 2(|g_A| + |g_C|)$.
 
-Source: `src/drivers/deriv_drivers.cpp` lines 866–879
+Source: `src/drivers/deriv_drivers.cpp` lines 878–891
 ```cpp
-      if (wmax == 0.0) continue;
+      if (!nz) continue;
       double wsum = 0.0;
       for (double x : w) wsum += std::fabs(x);
       // density-contracted derivative bra (once per pair), then one contracted kernel call per aux shell
