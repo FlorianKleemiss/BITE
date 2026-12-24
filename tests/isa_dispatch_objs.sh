@@ -8,9 +8,26 @@
 #     namespace avx2; a weak or global symbol with VEX code outside it could be picked by the linker for the baseline
 #     (COMDAT folding of inline functions / template instantiations). No static initialiser section.
 #     The copies together must contain FMA instructions (they really are the AVX2 + FMA code).
+#     Also, independent of VEX content (a newer compiler may vectorise what is scalar today): every weak / global /
+#     unique DEFINED symbol of a copy outside the namespace avx2 must match the allow-list below, else FAIL.
 #   * Dispatch on: exactly the expected copies exist (one <name>_avx2.cpp.o per source of BITE_AVX2_DISPATCH_SOURCES).
 # Usage: isa_dispatch_objs.sh <objdump> <0 | comma-separated source names of the copies> '<obj>|<obj>|...'
 set -u
+# Allow-list (extended regular expressions on the demangled symbol name) of the weak / global symbols an AVX2 copy may
+# define outside the namespace avx2. All of them are code or data that comes from headers (or the standard library)
+# included BEFORE the target region of cmake/isa_avx2_tu.cpp.in, i.e. baseline code that the linker may merge with the
+# identical copies in the baseline objects. Anything else (a new type, a template instantiation over a type declared in
+# a dispatched source or header such as bite::ecpk::AngKey, a free function) fails: give such things a distinct or
+# internal symbol (anonymous / avx2 namespace, extern template + one baseline instantiation) instead of listing them.
+#  1. C++ ABI helpers emitted per object.
+#  2. Inline members and function-local statics of the shared internal headers: namespaces kernel (workspace.hpp,
+#     kernels), drv (driver state, arena pool, thread state), la, detail, md (Gauss-Hermite tables, inline constexpr).
+#  3. Standard-library instantiations (vector, string, optional, unique_ptr, ...), unless they involve bite::ecpk
+#     (AngKey, see DENY). Their element types are baseline types; they carry no target attribute.
+ALLOW_ABI='^(DW\.ref\.__gxx_personality_v0|__clang_call_terminate)$'
+ALLOW_BITE='^(guard variable for )?bite::(kernel|drv|la|detail|md)::'
+ALLOW_STD='^(void |[^ (]+ )?(std|__gnu_cxx)::'
+DENY='bite::ecpk::'
 OBJDUMP=$1
 DISPATCH=$2
 OLDIFS=$IFS
@@ -34,7 +51,7 @@ for o in "$@"; do
     echo "FAIL $o: static initialiser section in an AVX2 copy"
     bad=1
   fi
-  out=$(awk -v kind=$kind -v obj="$o" '
+  out=$(awk -v kind=$kind -v obj="$o" -v aabi="$ALLOW_ABI" -v abite="$ALLOW_BITE" -v astd="$ALLOW_STD" -v deny="$DENY" '
     FNR == NR {  # symbol table: binding character at column 18, name after the size field
       if (match($0, /^[0-9a-f]+ /) && index($0, "\t") > 0) {
         b = substr($0, 18, 1)
@@ -42,6 +59,7 @@ for o in "$@"; do
         name = substr(rest, index(rest, " ") + 1)
         sub(/^\.(hidden|protected|internal) /, "", name)
         if (!(name in bind) || b != "l") bind[name] = b
+        if (substr($0, 1, index($0, "\t")) !~ /\*UND\*/ && b != "l") def[name] = 1
       }
       next
     }
@@ -63,6 +81,12 @@ for o in "$@"; do
           printf "FAIL %s: non-local function outside namespace avx2 with %d VEX instructions (binding %s): %s\n", obj, nv[fn], b, fn
         }
       }
+      if (kind == "avx2")
+        for (nm in def) {
+          if (index(nm, "::avx2::") > 0 || bind[nm] == "l") continue
+          if ((nm ~ aabi || nm ~ abite || nm ~ astd) && index(nm, deny) == 0) continue
+          printf "FAIL %s: weak/global symbol outside namespace avx2 not on the allow-list: %s\n", obj, substr(nm, 1, 160)
+        }
       printf "FMA %d\n", fma + 0
     }' "$tmp".sym "$tmp".dis)
   echo "$out" | grep '^FAIL' && bad=1

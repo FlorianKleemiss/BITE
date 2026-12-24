@@ -34,6 +34,21 @@
 #include "integrals/simd_exp.hpp"
 #include "math/simd.hpp"
 
+#ifndef BITE_ISA_AVX2_TU
+// the single, baseline instantiation of the angular-table cache (extern template in ecp_kernel.hpp for the AVX2 copy)
+template class std::unordered_map<bite::ecpk::AngKey, std::vector<double>, bite::ecpk::AngKeyHash>;
+
+namespace bite::ecpk {
+const std::vector<double>& ang_insert(Scratch& s, const AngKey& key, std::vector<double>&& t) {
+  return s.ang.emplace(key, std::move(t)).first->second;
+}
+const std::vector<double>* ang_find(const Scratch& s, const AngKey& key) {
+  const auto it = s.ang.find(key);
+  return it == s.ang.end() ? nullptr : &it->second;
+}
+}  // namespace bite::ecpk
+#endif
+
 namespace bite::ecpk {
 
 namespace {
@@ -413,9 +428,9 @@ const std::vector<double>& ang_table(Scratch& s, const Frame& F, int l, int D, i
     return t;
   };
   key.nw = n;
-  if (auto it = s.ang.find(key); it != s.ang.end()) {
+  if (const std::vector<double>* hit = ang_find(s, key)) {
     key.nw = 0;
-    return remember(it->second);
+    return remember(*hit);
   }
   const Tables& T = tables();
   const int np = D + 1;
@@ -435,7 +450,7 @@ const std::vector<double>& ang_table(Scratch& s, const Frame& F, int l, int D, i
     slot = nullptr;
   }
   s.ang_doubles += t.size();
-  const std::vector<double>& stored = s.ang.emplace(key, std::move(t)).first->second;
+  const std::vector<double>& stored = ang_insert(s, key, std::move(t));
   key.nw = 0;
   return remember(stored);
 }

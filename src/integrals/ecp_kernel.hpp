@@ -38,6 +38,15 @@ struct AngKeyHash {
   }
 };
 
+#ifdef BITE_ISA_AVX2_TU
+}  // namespace bite::ecpk (an explicit instantiation of a std template is made at global scope)
+// The AVX2 copy of ecp_kernel.cpp (core/isa.hpp) must not emit the weak std::unordered_map<AngKey, ...> functions: the
+// linker could keep them for the baseline too. extern template: no implicit instantiation is emitted; the one
+// instantiation (baseline code) is in ecp_kernel.cpp. Checked by tests/isa_dispatch_objs.sh.
+extern template class std::unordered_map<bite::ecpk::AngKey, std::vector<double>, bite::ecpk::AngKeyHash>;
+namespace bite::ecpk {
+#endif
+
 /// Per-thread work space. ang caches the angular tables of the semi-local projections (points and Y_lm values,
 /// a pure function of the key, so results do not depend on what is cached); it lives across kernel calls, i.e. is
 /// shared between the shell pairs of a row, the shells of one atom and the l+1 / l-1 calls of the gradient.
@@ -66,6 +75,12 @@ struct Scratch {
   Scratch(const Scratch&) = delete;  // ang_fast points into ang
   Scratch& operator=(const Scratch&) = delete;
 };
+
+/// s.ang.emplace(key, std::move(t)).first->second and s.ang.find(key), compiled once as baseline code (ecp_kernel.cpp): emplace is a member
+/// template that extern template does not cover, and its weak instantiation in the AVX2 copy would be a symbol the
+/// linker may keep for the baseline (SIGILL if a compiler ever vectorises it).
+const std::vector<double>& ang_insert(Scratch& s, const AngKey& key, std::vector<double>&& t);
+const std::vector<double>* ang_find(const Scratch& s, const AngKey& key);
 
 // The kernels below have AVX2 + FMA copies in portable builds (core/isa.hpp). The types above stay outside the avx2
 // namespace (shared by both copies); the wrapper cmake/isa_avx2_tu.cpp.in includes this header before its target
