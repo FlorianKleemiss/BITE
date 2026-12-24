@@ -2996,7 +2996,7 @@ to the base and 16 threads equal to 1 thread in all 40 cases.
 Step 2, deriv 4 separable form: shells of one primitive with 1 <= l <= 6 take components 20..34 from
 d^alpha (x^i y^j z^k e^(-a r^2)) = P_i^(ax)(x) P_j^(ay)(y) P_k^(az)(z) e^(-a r^2) (`shell_ang_d4sep`), so the Leibniz
 sum and the 35 radial derivatives per contraction drop out there. Deviation from the Leibniz form, relative to each
-component's maximum over the points: at most 4.7e-15 in `properties.test_ao_grid` (one-primitive shell against the
+component's maximum over the points: 4.7e-15 in `properties.test_ao_grid` in one run, which is not a bound (review R22 measured up to 9.1e-15 of the component maximum against the base; against a long double reference the new code deviates by 6.3e-15, the base by 9.6e-15; one-primitive shell against the
 same shell as two half primitives, l = 1..6, points down to 0.2 bohr from the centre; criterion 1e-14) and 3.8e-16 in
 a C API dump (benzene def2-TZVP / def2-QZVPPD / cc-pVQZ, water cc-pV6Z, random shells l <= 10, spherical and
 cartesian; 2.1e7 of 1.1e8 doubles differ); components 0..19 and orders 0 to 3 bit-identical. First look (n = 3, `bench/20261224-133027-q4-try2`, l >= 2 only): d4 at 1 thread 0.870 to 0.918; p
