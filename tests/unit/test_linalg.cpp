@@ -492,6 +492,93 @@ TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and hav
   CHECK(la::inverse_transpose_lower_fixed(2, Z.data(), XZ.data(), 2) == 2);
 }
 
+TEST_CASE("linalg: eigen-decomposition of larger matrices (divide and conquer without BLAS) is accurate and thread-identical") {
+  // without BLAS n > 64 takes the blocked reduction (32-column panels), divide and conquer (leaves of at most 32 rows)
+  // and the blocked back-transformation; 65, 200 and 517 end in ragged panels, leaves and blocks. Spectra: random,
+  // condition 1e12, three eigenvalues of multiplicity n/3, clusters of 8 within 1e-13, a diagonal matrix with repeated
+  // values (every merge deflates completely), a Wilkinson-type tridiagonal matrix with close pairs and zero couplings
+  for (int n : {65, 200, 517}) {
+    const std::size_t un = static_cast<std::size_t>(n);
+    Vec Q = random_matrix(n, n, 3u + static_cast<unsigned>(n)), wq(un);
+    for (std::size_t i = 0; i < un; ++i)
+      for (std::size_t j = 0; j < i; ++j) Q[j * un + i] = Q[i * un + j];
+    REQUIRE(la::fallback::eigh(n, Q.data(), wq.data()) == 0);
+    auto with_spectrum = [&](auto&& lam) {
+      Vec QL = Q, A(un * un);
+      for (std::size_t i = 0; i < un; ++i)
+        for (std::size_t k = 0; k < un; ++k) QL[i * un + k] *= lam(static_cast<int>(k));
+      la::fallback::gemm(false, true, n, n, n, 1.0, QL.data(), n, Q.data(), n, 0.0, A.data(), n);
+      for (std::size_t i = 0; i < un; ++i)
+        for (std::size_t j = 0; j < i; ++j) A[j * un + i] = A[i * un + j];
+      return A;
+    };
+    for (int kind = 0; kind < 6; ++kind) {
+      Vec A;
+      if (kind == 0) {
+        A = random_matrix(n, n, 50u + static_cast<unsigned>(n));
+        for (std::size_t i = 0; i < un; ++i)
+          for (std::size_t j = 0; j < i; ++j) A[j * un + i] = A[i * un + j];
+      } else if (kind == 1) {
+        A = spd(n, 1e12, 60u + static_cast<unsigned>(n));
+      } else if (kind == 2) {
+        A = with_spectrum([](int k) { return 1.0 + (k % 3); });
+      } else if (kind == 3) {
+        A = with_spectrum([](int k) { return (k / 8) + (k % 8) * 1e-13; });
+      } else {
+        A.assign(un * un, 0.0);
+        for (int i = 0; i < n; ++i) {
+          const std::size_t ui = static_cast<std::size_t>(i);
+          if (kind == 4) {
+            A[ui * un + ui] = (i * 7) % 13 - 6.0;
+          } else {
+            A[ui * un + ui] = std::fabs(i - n / 2);
+            if (i + 1 < n && i % 37 != 36) A[ui * un + ui + 1] = A[(ui + 1) * un + ui] = 1.0;
+          }
+        }
+      }
+      Vec V = A, w(un);
+      REQUIRE(la::eigh(n, V.data(), w.data(), 1) == 0);
+      double wmax = 0.0, res = 0.0, orth = 0.0;
+      for (double x : w) wmax = std::max(wmax, std::fabs(x));
+      for (std::size_t k = 1; k < un; ++k) CHECK(w[k - 1] <= w[k]);
+      for (std::size_t i = 0; i < un; ++i)
+        for (std::size_t k = 0; k < un; ++k) {
+          double s = 0.0, o = 0.0;
+          for (std::size_t j = 0; j < un; ++j) {
+            s += A[i * un + j] * V[j * un + k];
+            o += V[j * un + i] * V[j * un + k];
+          }
+          res = std::max(res, std::fabs(s - V[i * un + k] * w[k]));
+          orth = std::max(orth, std::fabs(o - (i == k ? 1.0 : 0.0)));
+        }
+      Vec Vf = A, wf(un);
+      REQUIRE(la::fallback::eigh(n, Vf.data(), wf.data()) == 0);
+      double dw = 0.0;
+      for (std::size_t k = 0; k < un; ++k) dw = std::max(dw, std::fabs(w[k] - wf[k]));
+      CAPTURE(n);
+      CAPTURE(kind);
+      INFO("residual " << res / wmax << " orthogonality " << orth << " eigenvalues vs tql2 " << dw / wmax);
+      CHECK(res <= 1e-15 * n * wmax);
+      CHECK(orth <= 1e-15 * n);
+      CHECK(dw <= 1e-15 * n * wmax);
+#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)
+      for (int nt : {2, 3, 8}) {
+        Vec Vt = A, wt(un);
+        REQUIRE(la::eigh(n, Vt.data(), wt.data(), nt) == 0);
+        CAPTURE(nt);
+        CHECK(std::memcmp(Vt.data(), V.data(), un * un * sizeof(double)) == 0);
+        CHECK(std::memcmp(wt.data(), w.data(), un * sizeof(double)) == 0);
+      }
+#endif
+    }
+  }
+#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)
+  Vec N = spd(200, 10.0, 9u), wn(200);
+  N[150 * 200 + 7] = N[7 * 200 + 150] = std::nan("");
+  CHECK(la::eigh(200, N.data(), wn.data(), 2) != 0);
+#endif
+}
+
 TEST_CASE("linalg: blas_int converts or throws, never wraps; ri_jk_gradient checks its BLAS sizes up front") {
   constexpr std::size_t imax = static_cast<std::size_t>(std::numeric_limits<int>::max());
   CHECK(la::blas_int(std::size_t{0}, "n") == 0);
