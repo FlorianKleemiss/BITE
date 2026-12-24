@@ -5,6 +5,9 @@
 //    case), general contraction, spherical and cartesian, points on shell centres included.
 //  * contract_point_potential == dense contraction of point_potential with F.
 //  * screened (default) vs Screening::off(): within the documented bounds (threshold, nbf * threshold).
+//  * contract_point_potential_gradient screening (issue #42): the derivative envelope bounds every derivative element
+//    (random shells l <= 4, one-hot factors); screened vs unscreened within the per-(pair, point) contract;
+//    threshold 0 bit-identical to Screening::off(); plan and thread counts bit-identical under screening.
 //  * nthreads 1 and 4 bit-identical.
 #include <doctest.h>
 
@@ -25,7 +28,9 @@
 #include "common/random_shells.hpp"
 #include "bite/grid.hpp"
 #include "bite/point_potential.hpp"
+#include "drivers/hessian_bounds.hpp"
 #include "drivers/parallel.hpp"
+#include "drivers/screening.hpp"
 
 using namespace bite;
 using namespace bite::testing;
@@ -212,6 +217,200 @@ TEST_CASE("point potentials are bit-identical for 1, 2, 3 and 8 threads") {
     for (int nt : {2, 3, 8}) {
       CHECK(bit_equal(G1, contract_point_potential(b, pts, F, with(omega, true, nt))));
       CHECK(bit_equal(A1, point_potential(b, few, with(omega, true, nt))));
+    }
+  }
+}
+
+// ---- contract_point_potential_gradient screening (issue #42) --------------------------------------------------
+
+namespace {
+
+/// basis_gradient (3 natom) followed by point_gradient (3 npts) of one call.
+Vec grad_call(const Basis& b, std::span<const double> pts, std::span<const double> L, std::span<const double> R,
+              std::size_t natom, const ExecOptions& o) {
+  Vec ga(3 * natom), gp(pts.size());
+  contract_point_potential_gradient(b, pts, L, R, ga, gp, o);
+  ga.insert(ga.end(), gp.begin(), gp.end());
+  return ga;
+}
+
+/// COSX-like factor X D: AO values at the points times a random density-like matrix (decays with the distance).
+Vec decaying_factor(const Basis& b, std::span<const double> pts, std::uint64_t seed) {
+  const std::size_t n = b.nbf(), np = pts.size() / 3;
+  Vec chi(np * n), F(np * n, 0.0);
+  ao_values(b, np, pts.data(), 0, chi.data());
+  const Vec D = random_density(b, seed);
+  for (std::size_t g = 0; g < np; ++g)
+    for (std::size_t nu = 0; nu < n; ++nu)
+      for (std::size_t mu = 0; mu < n; ++mu) F[g * n + mu] += chi[g * n + nu] * D[nu * n + mu];
+  return F;
+}
+
+/// The derivative envelopes of the library's rule, per packed pair i >= j.
+std::vector<drv::hbound::PointGradEnvelope> pair_grad_envelopes(const Basis& b) {
+  kernel::Workspace ws;
+  std::vector<drv::Envelope> e, ed;
+  for (std::size_t s = 0; s < b.nshell(); ++s) {
+    e.push_back(drv::shell_envelope(b.shell(s), b.angular()));
+    ed.push_back(drv::hbound::first_deriv_envelope(b.shell(s), b.angular(), ws));
+  }
+  std::vector<drv::hbound::PointGradEnvelope> g;
+  for (std::size_t i = 0; i < b.nshell(); ++i)
+    for (std::size_t j = 0; j <= i; ++j) g.push_back(drv::hbound::point_grad_envelope(e[i], ed[i], e[j], ed[j]));
+  return g;
+}
+
+}  // namespace
+
+TEST_CASE("point-potential gradient: the derivative envelope bounds every derivative element (random shells)") {
+  // Two shells on atoms 0 and 1; left = e_mu (mu in shell 0), right = e_nu (nu in shell 1) at one point: the call
+  // returns d(mu nu|w_g)/dA_x on atom 0 and d/dB_x on atom 1 (the diagonal pairs contribute zero).
+  std::mt19937_64 rng(4242);
+  double worst = 0.0;
+  std::size_t nel = 0;
+  for (Angular ang : {Angular::Spherical, Angular::Cartesian})
+    for (int t = 0; t < 10; ++t) {
+      Shell a = random_shell(rng, {t % 5, 1 + t % 3, t % 4 == 3 ? 2 : 1}, 1.5);
+      Shell c = random_shell(rng, {(3 * t + 1) % 5, 1 + (t + 1) % 3, 1}, 1.5);
+      a.atom = 0;
+      c.atom = 1;
+      if (t == 5) c.center = a.center;  // one centre, two atoms
+      const Basis b({a, c}, ang);
+      const PointPotentialPlan plan(b, /*with_gradient=*/true);
+      const auto env = pair_grad_envelopes(b);
+      const std::size_t n0 = static_cast<std::size_t>(b.shell(0).nfunc), n = b.nbf();
+      Vec pts;
+      for (int d = 0; d < 3; ++d) pts.push_back(a.center[static_cast<std::size_t>(d)]);
+      for (int d = 0; d < 3; ++d) pts.push_back(0.5 * (a.center[static_cast<std::size_t>(d)] + c.center[static_cast<std::size_t>(d)]));
+      bite::testing::uniform_real_distribution<double> u(-5.0, 5.0);
+      for (int k = 0; k < 3 * 5; ++k) pts.push_back(u(rng));
+      for (double omega : {0.0, 0.5, -0.5}) {
+        const ExecOptions o = with(omega, false, 1);
+        for (std::size_t g = 0; g < pts.size() / 3; ++g) {
+          const std::span<const double> p(pts.data() + 3 * g, 3);
+          const double bound = drv::hbound::point_grad_bound(env[1], p.data());  // pair (1, 0)
+          for (std::size_t mu = 0; mu < n0; ++mu)
+            for (std::size_t nu = n0; nu < n; ++nu) {
+              Vec L(n, 0.0), R(n, 0.0), ga(6), gp(3);
+              L[mu] = 1.0;
+              R[nu] = 1.0;
+              contract_point_potential_gradient(plan, p, L, R, ga, gp, o);
+              const double v = max_abs(ga);
+              CAPTURE(t);
+              CAPTURE(omega);
+              CAPTURE(g);
+              CHECK(v <= bound * (1.0 + 1e-12) + 1e-300);
+              if (bound > 0.0) worst = std::max(worst, v / bound);
+              ++nel;
+            }
+        }
+      }
+    }
+  MESSAGE("point-potential gradient bound: largest true/bound " << worst << " over " << nel << " (element, point)s");
+  CHECK(worst > 1e-6);  // the bound is not vacuous
+}
+
+TEST_CASE("point-potential gradient screening stays within the documented bound; threshold 0 is bit-identical") {
+  std::mt19937_64 rng(77);
+  struct Case {
+    const char* name;
+    Basis b;
+    std::size_t natom;
+  };
+  std::vector<Shell> sh;
+  const std::vector<ShellSpec> specs{{0, 3, 1}, {1, 2, 1}, {2, 1, 1}, {3, 2, 1}, {1, 3, 2}, {0, 1, 1}};
+  for (std::size_t k = 0; k < specs.size(); ++k) {
+    sh.push_back(random_shell(rng, specs[k], 3.0));
+    sh.back().atom = static_cast<int>(k % 3);
+  }
+  std::vector<Case> cases;
+  cases.push_back({"water_dimer_far/def2-SVP", load_basis(water_dimer_far(), "def2-svp"), water_dimer_far().size()});
+  cases.push_back({"random l <= 3", Basis(std::move(sh), Angular::Spherical), 3});
+  for (const Case& cs : cases) {
+    const Basis& b = cs.b;
+    const std::size_t n = b.nbf(), ns = b.nshell();
+    Vec pts;
+    bite::testing::uniform_real_distribution<double> u(-3.0, 3.0), far(-12.0, 12.0);
+    for (int rep = 0; rep < 6; ++rep)
+      for (std::size_t s = 0; s < ns; ++s)
+        for (int d = 0; d < 3; ++d) pts.push_back(b.shell(s).center[d] + u(rng));
+    for (int k = 0; k < 3 * 100; ++k) pts.push_back(far(rng));
+    const std::size_t np = pts.size() / 3;
+    const Vec R = decaying_factor(b, pts, 5);
+    Vec L = decaying_factor(b, pts, 6);
+    bite::testing::uniform_real_distribution<double> uw(0.01, 1.0);
+    for (std::size_t g = 0; g < np; ++g) {
+      const double w = uw(rng);
+      for (std::size_t mu = 0; mu < n; ++mu) L[g * n + mu] *= w;
+    }
+    const auto env = pair_grad_envelopes(b);
+    std::vector<int> atom(ns);
+    for (std::size_t s = 0; s < ns; ++s) atom[s] = b.shell(s).atom;
+    for (double omega : {0.0, -0.4}) {
+      const Vec ref = grad_call(b, pts, L, R, cs.natom, with(omega, false, 3));
+      // threshold 0 (enabled) is the unscreened path, bit for bit
+      ExecOptions zero = with(omega, true, 3);
+      zero.screening.threshold = 0.0;
+      CHECK(bit_equal(ref, grad_call(b, pts, L, R, cs.natom, zero)));
+      for (double tau : {1e-14, 1e-10, 1e-7}) {
+        ExecOptions scr = with(omega, true, 3);
+        scr.screening.threshold = tau;
+        const Vec got = grad_call(b, pts, L, R, cs.natom, scr);
+        // the documented contract, from the (pair, point)s the rule may skip (margin for the rounding at the edge)
+        Vec allow(ref.size(), 0.0);
+        std::size_t skipped = 0;
+        for (std::size_t g = 0; g < np; ++g)
+          for (std::size_t i = 0, k = 0; i < ns; ++i)
+            for (std::size_t j = 0; j <= i; ++j, ++k) {
+              const ShellView a = b.shell(i), c = b.shell(j);
+              double la = 0, ra = 0, lb = 0, rbm = 0;
+              for (int x = 0; x < a.nfunc; ++x) {
+                la = std::max(la, std::fabs(L[g * n + a.offset + x]));
+                ra = std::max(ra, std::fabs(R[g * n + a.offset + x]));
+              }
+              for (int x = 0; x < c.nfunc; ++x) {
+                lb = std::max(lb, std::fabs(L[g * n + c.offset + x]));
+                rbm = std::max(rbm, std::fabs(R[g * n + c.offset + x]));
+              }
+              const double lr = std::max(la * rbm, lb * ra);
+              if (lr * drv::hbound::point_grad_bound(env[k], &pts[3 * g]) >= tau * (1.0 + 1e-9)) continue;
+              ++skipped;
+              const double comp = (i == j ? 1.0 : 2.0) * a.nfunc * c.nfunc * tau * (1.0 + 1e-9);
+              for (std::size_t x = 0; x < 3; ++x) {
+                allow[3 * static_cast<std::size_t>(atom[i]) + x] += comp;
+                allow[3 * static_cast<std::size_t>(atom[j]) + x] += comp;
+                allow[3 * cs.natom + 3 * g + x] += 2.0 * comp;
+              }
+            }
+        const double slack = 1e-15 * max_abs(ref);  // rounding of the sums that keep fewer terms
+        double ratio = 0.0, dmax = 0.0;
+        bool ok = true;
+        for (std::size_t k = 0; k < ref.size(); ++k) {
+          const double d = std::fabs(got[k] - ref[k]);
+          dmax = std::max(dmax, d);
+          ok = ok && d <= allow[k] + slack;
+          if (k >= 3 * cs.natom) ok = ok && d <= 2.0 * n * n * tau + slack;
+          if (allow[k] > 0.0) ratio = std::max(ratio, d / allow[k]);
+        }
+        INFO(std::string(cs.name) << " omega " << omega << " tau " << tau << " skipped (pair, point)s " << skipped << " max|d| "
+                     << dmax << " max d / allowed " << ratio);
+        CHECK(ok);
+        CHECK(skipped > 0);
+        if (tau == 1e-7) CHECK(dmax > 0.0);
+        // plan and thread counts: the same bits
+        if (tau == 1e-10) {
+          const PointPotentialPlan plan(b, /*with_gradient=*/true);
+          Vec ga(3 * cs.natom), gp(3 * np);
+          contract_point_potential_gradient(plan, pts, L, R, ga, gp, scr);
+          ga.insert(ga.end(), gp.begin(), gp.end());
+          CHECK(bit_equal(got, ga));
+          for (int nt : {1, 2, 8}) {
+            ExecOptions o = scr;
+            o.nthreads = nt;
+            CHECK(bit_equal(got, grad_call(b, pts, L, R, cs.natom, o)));
+          }
+        }
+      }
     }
   }
 }

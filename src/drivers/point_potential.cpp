@@ -27,6 +27,7 @@
 
 #include "core/result_buffer.hpp"
 #include "drivers/contracted_detail.hpp"
+#include "drivers/hessian_bounds.hpp"
 #include "drivers/linalg.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
@@ -43,6 +44,7 @@ struct PointPotentialPlan::Impl {
   Basis basis;
   drv::ctr::Shells S;  // views into basis (Impl is never moved: it lives behind a unique_ptr)
   std::vector<drv::PairEnvelope> env;
+  std::vector<drv::hbound::PointGradEnvelope> genv;  // derivative envelopes per packed pair (with_gradient only)
   // The pair data of the first pd.size() packed pairs (all of them without a budget); the other pairs are built per
   // call like the calls without a plan. Storage: one arena per fixed chunk of pairs (value data, then gradient
   // data), starting in a slice of a block of slabs (no budget), or one workspace per pair (budget).
@@ -425,7 +427,33 @@ std::vector<double> contract_point_potential(const Basis& basis, std::span<const
 
 namespace {
 
-// plan (optional, built with_gradient): derivative pair data at the packed pair index (= the position in pairs).
+using GradEnv = drv::hbound::PointGradEnvelope;
+
+/// Derivative envelopes of every shell pair (packed index), see drivers/hessian_bounds.hpp point_grad_envelope.
+std::vector<GradEnv> grad_envelopes(const Shells& S, int nthreads) {
+  const size_t ns = S.size();
+  std::vector<drv::Envelope> e(ns), ed(ns);
+  drv::parallel_for(ns, nthreads, [&](size_t s, ThreadState& st) {
+    e[s] = drv::shell_envelope(S.v[s], S.ang);
+    ed[s] = drv::hbound::first_deriv_envelope(S.v[s], S.ang, st.ws);
+  });
+  std::vector<GradEnv> g(ns * (ns + 1) / 2);
+  for (size_t i = 0; i < ns; ++i)
+    for (size_t j = 0; j <= i; ++j) g[packed(i, j)] = drv::hbound::point_grad_envelope(e[i], ed[i], e[j], ed[j]);
+  return g;
+}
+
+// Screening rule of the gradient (bite/point_potential.hpp): term k of the bound (A or B derivative) at distance
+// dist from its centre is min(cap_k, S_k / dist); (pair, point) is skipped if lr * term_k < tau for both terms,
+// lr = max(max|left_a| max|right_b|, max|left_b| max|right_a|). Without the sqrt and the division (same rule):
+// lr min(cap, S/dist) < tau  <=>  lr cap < tau  or  (lr S)^2 < tau^2 dist^2.
+inline bool grad_term_small(const drv::PairEnvelope& p, double cap, double lr, double tau, const double* r) {
+  const double dx = p.P[0] - r[0], dy = p.P[1] - r[1], dz = p.P[2] - r[2];
+  const double ls = lr * p.S;
+  return lr * cap < tau || ls * ls < tau * tau * (dx * dx + dy * dy + dz * dz);
+}
+
+// plan (optional, built with_gradient): derivative pair data and envelopes at the packed pair index.
 void gradient_run(const Basis& basis, std::span<const double> points, std::span<const double> left,
                   std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
                   const ExecOptions& opt, const Plan* plan) {
@@ -447,12 +475,51 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
   std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
   if (np == 0 || n == 0) return;
 
+  const size_t ns = S.size(), nblocks = 1 + (np - 1) / kBlock;
+  // Screening data (tau > 0): per point block and shell max |left| and max |right| over the block's points and the
+  // shell's functions ([block][left, right][shell]), their maxima over all points, the pair envelopes.
+  const double tau = drv::ctr::screen_threshold(opt);
+  std::vector<double> bmax, gmax;
+  std::vector<GradEnv> own_env;
+  const GradEnv* genv = nullptr;
+  if (tau > 0.0) {
+    bmax.assign(nblocks * 2 * ns, 0.0);
+    drv::parallel_for(nblocks, opt.nthreads, [&](size_t blk, ThreadState&) {
+      double* lm = bmax.data() + blk * 2 * ns;
+      double* rm = lm + ns;
+      for (size_t g = blk * kBlock; g < std::min(np, (blk + 1) * kBlock); ++g)
+        for (size_t s = 0; s < ns; ++s)
+          for (size_t x = S.v[s].offset; x < S.v[s].offset + S.dim[s]; ++x) {
+            lm[s] = std::max(lm[s], std::fabs(left[g * n + x]));
+            rm[s] = std::max(rm[s], std::fabs(right[g * n + x]));
+          }
+    });
+    gmax.assign(2 * ns, 0.0);
+    for (size_t blk = 0; blk < nblocks; ++blk)
+      for (size_t k = 0; k < 2 * ns; ++k) gmax[k] = std::max(gmax[k], bmax[blk * 2 * ns + k]);
+    if (plan) {
+      genv = plan->genv.data();
+    } else {
+      own_env = grad_envelopes(S, opt.nthreads);
+      genv = own_env.data();
+    }
+  }
+  // lr of the rule (grad_term_small) from a [left, right][shell] table with stride ns
+  auto pair_lr = [ns](const double* lm, size_t i, size_t j) {
+    return std::max(lm[i] * lm[ns + j], lm[j] * lm[ns + i]);
+  };
+
   std::vector<ShellPair> pairs;
   const size_t chunk_cap = g_chunk_doubles.load(std::memory_order_relaxed);
   std::vector<size_t> chunks{0};
   size_t used = 0;
-  for (size_t i = 0; i < S.size(); ++i)
+  for (size_t i = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) {
+      // point-independent bound: the largest factors of any point at distance 0
+      if (tau > 0.0) {
+        const GradEnv& e = genv[packed(i, j)];
+        if (std::max(e.capa, e.capb) * pair_lr(gmax.data(), i, j) < tau) continue;
+      }
       const auto a = S.v[i], b = S.v[j];
       // Approximate storage for the base pair and combined derivative view.
       const size_t cost = detail::result_size(
@@ -465,8 +532,8 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
       pairs.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j)});
     }
   chunks.push_back(pairs.size());
+  if (pairs.empty()) return;
 
-  const size_t nblocks = 1 + (np - 1) / kBlock;
   const size_t partitions = std::min<size_t>(nblocks, 32);
   auto partial = detail::result_buffer({partitions, basis_gradient.size()});
   for (size_t chunk = 0; chunk + 1 < chunks.size(); ++chunk) {
@@ -476,7 +543,7 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
     if (plan) {
       nmiss = 0;
       for (size_t q = 0; q < count; ++q)
-        if (!(deriv[q] = plan->deriv_at(first + q))) ++nmiss;
+        if (!(deriv[q] = plan->deriv_at(packed(pairs[first + q].i, pairs[first + q].j)))) ++nmiss;
     }
     std::vector<drv::PooledArena> arena(nmiss ? static_cast<size_t>(drv::resolve_threads(opt.nthreads)) : 0);
     std::vector<kernel::ShellPairData> own(nmiss ? count : 0);
@@ -496,16 +563,93 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
       const size_t block_first = task * nblocks / partitions, block_end = (task + 1) * nblocks / partitions;
       for (size_t block = block_first; block < block_end; ++block) {
         Workspace::Scope block_scope(ws);
-        const size_t g0 = block * kBlock, m = std::min(kBlock, np - g0), ld = (m + 7) & ~size_t{7};
-        double* xyz = ws.alloc(3 * ld);
+        const size_t g0 = block * kBlock, mb = std::min(kBlock, np - g0), ldb = (mb + 7) & ~size_t{7};
+        double* xyzb = ws.alloc(3 * ldb);
         for (size_t axis = 0; axis < 3; ++axis)
-          for (size_t g = 0; g < ld; ++g)
-            xyz[axis * ld + g] = points[3 * (g0 + (g < m ? g : 0)) + axis];
+          for (size_t g = 0; g < ldb; ++g)
+            xyzb[axis * ldb + g] = points[3 * (g0 + (g < mb ? g : 0)) + axis];
+        // screening: per point and shell max |left|, max |right| ([left, right][shell][point]); the block's bounding
+        // sphere (centre of the bounding box, radius), block maxima for a test of the whole block first and block
+        // minima (over the points of the per-point maxima) for a test that keeps the whole block
+        double *pmax = nullptr, *pmin = nullptr;
+        const double* blm = tau > 0.0 ? bmax.data() + block * 2 * ns : nullptr;
+        double centre[3] = {0, 0, 0}, radius = 0.0;
+        if (tau > 0.0) {
+          pmax = ws.alloc(2 * ns * mb);
+          pmin = ws.alloc(2 * ns);
+          for (size_t s = 0; s < ns; ++s) {
+            double nl = std::numeric_limits<double>::infinity(), nr = nl;
+            for (size_t g = 0; g < mb; ++g) {
+              const double* l = left.data() + (g0 + g) * n + S.v[s].offset;
+              const double* r = right.data() + (g0 + g) * n + S.v[s].offset;
+              double ml = 0.0, mr = 0.0;
+              for (size_t x = 0; x < S.dim[s]; ++x) {
+                ml = std::max(ml, std::fabs(l[x]));
+                mr = std::max(mr, std::fabs(r[x]));
+              }
+              pmax[s * mb + g] = ml;
+              pmax[(ns + s) * mb + g] = mr;
+              nl = std::min(nl, ml);
+              nr = std::min(nr, mr);
+            }
+            pmin[s] = nl;
+            pmin[ns + s] = nr;
+          }
+          for (size_t axis = 0; axis < 3; ++axis) {
+            const double* c = xyzb + axis * ldb;
+            centre[axis] = 0.5 * (*std::min_element(c, c + mb) + *std::max_element(c, c + mb));
+          }
+          for (size_t g = 0; g < mb; ++g) {
+            const double dx = xyzb[g] - centre[0], dy = xyzb[ldb + g] - centre[1], dz = xyzb[2 * ldb + g] - centre[2];
+            radius = std::max(radius, std::sqrt(dx * dx + dy * dy + dz * dz));
+          }
+          radius *= 1.0 + 1e-12;  // the sphere holds every point despite the rounding of the distances
+        }
+        st.ibuf.resize(kBlock);
+        std::uint32_t* idx = st.ibuf.data();
         for (size_t q = 0; q < count; ++q) {
           const auto& d = *deriv[q];
           if (d.nprim == 0) continue;
           Workspace::Scope pair_scope(ws);
           const auto [i, j] = pairs[first + q];
+          // kept points: m of them, idx (only when m < mb) maps them to the block; xyz / ld their coordinates
+          size_t m = mb, ld = ldb;
+          const double* xyz = xyzb;
+          if (tau > 0.0) {
+            const GradEnv& e = genv[packed(i, j)];
+            // whole block: the bound at the smallest distance from the sphere times the block's largest factors
+            auto near = [&](const drv::PairEnvelope& p, double cap) {
+              const double dx = p.P[0] - centre[0], dy = p.P[1] - centre[1], dz = p.P[2] - centre[2];
+              const double dist = std::sqrt(dx * dx + dy * dy + dz * dz) - radius;
+              return dist > 0.0 && dist * cap > p.S ? p.S / dist : cap;
+            };
+            if (pair_lr(blm, i, j) * std::max(near(e.da, e.capa), near(e.db, e.capb)) < tau) continue;
+            // whole block kept: the bound at the largest distance times the block's smallest factors (every point's
+            // lr is at least that) passes; keeping a point the per-point rule would skip is always within the contract
+            auto far = [&](const drv::PairEnvelope& p, double cap) {
+              const double dx = p.P[0] - centre[0], dy = p.P[1] - centre[1], dz = p.P[2] - centre[2];
+              const double dist = std::sqrt(dx * dx + dy * dy + dz * dz) + radius;
+              return dist * cap > p.S ? p.S / dist : cap;
+            };
+            const bool keep_all = pair_lr(pmin, i, j) * std::max(far(e.da, e.capa), far(e.db, e.capb)) >= tau;
+            m = keep_all ? mb : 0;
+            if (!keep_all) for (size_t g = 0; g < mb; ++g) {
+              const double lr = std::max(pmax[i * mb + g] * pmax[(ns + j) * mb + g],
+                                         pmax[j * mb + g] * pmax[(ns + i) * mb + g]);
+              const double* r = points.data() + 3 * (g0 + g);
+              if (grad_term_small(e.da, e.capa, lr, tau, r) && grad_term_small(e.db, e.capb, lr, tau, r)) continue;
+              idx[m++] = static_cast<std::uint32_t>(g);
+            }
+            if (m == 0) continue;
+            if (m < mb) {  // gather the kept points; padding repeats the first one
+              ld = (m + 7) & ~size_t{7};
+              double* gx = ws.alloc(3 * ld);
+              for (size_t axis = 0; axis < 3; ++axis)
+                for (size_t g = 0; g < ld; ++g) gx[axis * ld + g] = points[3 * (g0 + idx[g < m ? g : 0]) + axis];
+              xyz = gx;
+            }
+          }
+          const bool all = m == mb;
           const auto a = S.v[i], b = S.v[j];
           const size_t da = S.dim[i], db = S.dim[j], rows = da * db;
           const size_t nk = sz(d.nprim) * sz(d.nherm);
@@ -519,10 +663,11 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
           double* block_deriv = ws.alloc(detail::result_size({m, sz(d.nrows)}));
           la::gemm(true, false, static_cast<int>(m), d.nrows, static_cast<int>(nk), 1.0, R, static_cast<int>(ld),
                    d.E, d.nrows_pad, 0.0, block_deriv, d.nrows, 1);
-          for (size_t g = 0; g < m; ++g) {
+          for (size_t k = 0; k < m; ++k) {
+            const size_t g = all ? k : idx[k];
             const double* l = left.data() + (g0 + g) * n;
             const double* r = right.data() + (g0 + g) * n;
-            const double* v = block_deriv + g * sz(d.nrows);
+            const double* v = block_deriv + k * sz(d.nrows);
             double grad[6]{};
             for (size_t x = 0; x < da; ++x)
               for (size_t y = 0; y < db; ++y) {
@@ -569,6 +714,7 @@ PointPotentialPlan::Impl::Impl(const Basis& b, bool with_gradient, const ExecOpt
   env.resize(np);
   for (size_t i = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) env[packed(i, j)] = drv::pair_envelope(e[i], e[j]);
+  if (with_gradient) genv = grad_envelopes(S, opt.nthreads);
   std::vector<std::uint32_t> row(np);  // shell i of packed pair k
   for (size_t i = 0, k = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) row[k++] = static_cast<std::uint32_t>(i);
@@ -725,7 +871,7 @@ std::size_t PointPotentialPlan::memory_bytes() const noexcept {
   if (!impl_) return 0;
   size_t d = 0;
   for (const auto& w : impl_->store) d += w.capacity();
-  return sizeof(double) * d + sizeof(drv::PairEnvelope) * impl_->env.size() +
+  return sizeof(double) * d + sizeof(drv::PairEnvelope) * impl_->env.size() + sizeof(GradEnv) * impl_->genv.size() +
          sizeof(kernel::ShellPairData) * (impl_->pd.size() + impl_->deriv.size());
 }
 

@@ -1,6 +1,6 @@
 // Envelope bounds of first and second centre derivatives of shells, for the rigorous screening of the Hessian
 // drivers (internal header; coulomb_3c_hessian, coulomb_4c_hessian; docs/implementation.md part 2, sections 5.5,
-// 5.6).
+// 5.6) and of contract_point_potential_gradient (first_deriv_envelope, point_grad_envelope).
 #pragma once
 
 #include <algorithm>
@@ -86,6 +86,59 @@ inline DerivEnv2 deriv_env2(const ShellView& s, Angular ang, kernel::Workspace& 
 
 inline double env_schwarz(const drv::Envelope& a, const drv::Envelope& b) {
   return drv::schwarz_envelope(drv::pair_envelope(a, b));
+}
+
+// One Gaussian envelope of the first centre derivative of every function of a shell, in every direction:
+//     |d/dA_x f(r)| <= rs (M+ e^{-a+ |r-A|^2} + l M- e^{-a- |r-A|^2}) <= M' e^{-a' |r-A|^2},
+//     M' = rs (M+ + l M-),  a' = min(a+, a-)
+// (p / m: the cartesian l+1 / l-1 shells of kernel::DerivShell, d/dA_x cart = p_{+x} - i m_{-x} with i <= l;
+// e^{-a r^2} <= e^{-a' r^2} for a' <= a). Used by the point-potential gradient screening, where one envelope per
+// differentiated shell keeps the per-point test at one distance per term.
+inline drv::Envelope first_deriv_envelope(const ShellView& s, Angular ang, kernel::Workspace& ws) {
+  kernel::Workspace::Scope sc(ws);
+  const kernel::DerivShell d = kernel::make_deriv_shell(s, ws);
+  drv::Envelope e = drv::shell_envelope(d.plus, Angular::Cartesian);
+  double M = e.M;
+  if (d.has_minus) {
+    const drv::Envelope m = drv::shell_envelope(d.minus, Angular::Cartesian);
+    M += static_cast<double>(s.l) * m.M;
+    if (m.M != 0.0) e.alpha = std::min(e.alpha, m.alpha);
+  }
+  e.M = cart2sph_rowsum(s.l, ang) * M;
+  e.l = s.l;
+  for (int k = 0; k < 3; ++k) e.C[k] = s.center[k];
+  return e;
+}
+
+// Point-potential gradient bound of a shell pair (a, b): with the pair envelopes
+//     da = pair_envelope(first_deriv_envelope(a), envelope(b)),  db = pair_envelope(envelope(a), first_deriv_envelope(b))
+// and 0 <= w(r) <= 1/r (1/r, erf, erfc), every centre derivative of (mu nu | w(|r - r_g|)), mu in a, nu in b,
+// satisfies (as the value bound of bite/point_potential.hpp, the potential of a positive Gaussian charge is at most
+// its total charge times min(2 sqrt(p/pi), 1/distance))
+//     |d/dA_x (mu nu|w_g)| <= da.S min(2 sqrt(da.p/pi), 1/|da.P - r_g|),  |d/dB_x (mu nu|w_g)| <= the same with db,
+// and the point derivative (= -(d/dA + d/dB), translational invariance) by the sum of the two.
+struct PointGradEnvelope {
+  drv::PairEnvelope da, db;
+  double capa = 0.0, capb = 0.0;  ///< da.S 2 sqrt(da.p/pi), db.S 2 sqrt(db.p/pi): the bounds at distance 0
+};
+inline PointGradEnvelope point_grad_envelope(const drv::Envelope& a, const drv::Envelope& da, const drv::Envelope& b,
+                                             const drv::Envelope& db) {
+  constexpr double kPi = 3.14159265358979323846;
+  PointGradEnvelope e;
+  e.da = drv::pair_envelope(da, b);
+  e.db = drv::pair_envelope(a, db);
+  e.capa = e.da.S * 2.0 * std::sqrt(e.da.p / kPi);
+  e.capb = e.db.S * 2.0 * std::sqrt(e.db.p / kPi);
+  return e;
+}
+/// max over the A and B derivative bounds of point_grad_envelope at point r (one bound for all six components).
+inline double point_grad_bound(const PointGradEnvelope& e, const double* r) {
+  auto one = [&](const drv::PairEnvelope& p, double cap) {
+    const double dx = p.P[0] - r[0], dy = p.P[1] - r[1], dz = p.P[2] - r[2];
+    const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return d * cap > p.S ? p.S / d : cap;
+  };
+  return std::max(one(e.da, e.capa), one(e.db, e.capb));
 }
 
 }  // namespace bite::drv::hbound

@@ -22,6 +22,14 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ## Not yet released (after 808ff6a)
 
+- **`contract_point_potential_gradient` (with and without a `PointPotentialPlan`) now honours
+  `ExecOptions::screening`** (issue #42; it was ignored and every shell pair was evaluated at every point). With the
+  default threshold (1e-14) results change within the per-term allowance documented in `bite/point_potential.hpp`
+  (every dropped term `left[g][mu] right[g][nu] d(mu nu|w_g)` below the threshold): benzene / def2-SVP, 18000
+  points, by up to 3.3e-12 at 1e-14 and 1.1e-9 at 1e-12, against a largest gradient component of 24. What to change
+  on your side: nothing, unless you need the old bits: pass `Screening::off()` or threshold 0, which give the
+  unscreened results bit for bit. DUSK (`src/cosx/cosx.cpp:477`) already passes its `integral_threshold` in these
+  options, which is what issue #42 asked for.
 - `Engine` and `DerivEngine` reject a hand-built `ShellView` (one not taken from a `Basis`) whose exponent is zero,
   negative, NaN or infinite, or whose centre has a non-finite coordinate, when it is a cached shell: `a` and `b` of
   `coulomb(a,b,c)`, `coulomb(a,b,c,d)` and `overlap_3c` (both engines) and `a` of `Engine::coulomb(a,b)`, except `a` and

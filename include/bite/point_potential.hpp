@@ -97,9 +97,26 @@ std::vector<double> contract_point_potential(const Basis& basis, std::span<const
 /// point_gradient[point][xyz] gives the operator response of each point, with the AOs fixed.
 /// Both outputs are overwritten and must be disjoint from one another and the inputs.
 /// All shell atom indices must be in [0, basis_gradient.size()/3), and shell l must be <= 9.
-/// Supports Coulomb, erf and erfc.
-/// The derivative evaluates all shell pairs with the usual primitive screening. Results are bit-identical
-/// across integral thread counts for the same inputs.
+/// Supports Coulomb, erf and erfc. Results are bit-identical across integral thread counts for the same inputs.
+///
+/// SCREENING (opt.screening, as contract_point_potential: default threshold 1e-14, Estimate treated as Rigorous;
+/// Screening::off() or threshold 0 evaluates every (pair, point), bit-identical to the unscreened code before
+/// issue #42). With the Gaussian envelopes of the shell values and of their first centre derivatives
+/// (|d/dA_x f(r)| <= M' exp(-a' |r - A|^2), from the l+1 / l-1 shells of the derivative; internal
+/// drivers/hessian_bounds.hpp), the pair envelopes Da (A derivative times b) and Db (a times B derivative), with
+/// heights S = W (pi/p)^{3/2}, bound every centre derivative of every element of the pair:
+///     |d/dA_x (mu nu|w_g)|, |d/dB_x (mu nu|w_g)| <= Bd_ab(r_g) = max over Da, Db of S min(2 sqrt(p/pi), 1/|P - r_g|).
+/// A (pair, point) is skipped if Bd_ab(r_g) * max(L_a R_b, L_b R_a) < threshold, with L_s / R_s the largest
+/// |left[g][mu]| / |right[g][mu]| over the functions of shell s, i.e. every dropped term
+/// |left[g][mu] right[g][nu] d(mu nu|w_g)| is below the threshold. Hence each skipped (pair, point) changes each of
+/// its gradient components by less than 2 n_a n_b threshold (n_a, n_b: functions of the shells), the basis
+/// gradient of an atom by at most twice that, and point_gradient[g] by less than 2 nbf^2 threshold in total (up
+/// to the rounding of the bound, ~1e-16 relative). A whole block of 128 points is tested first with its bounding
+/// sphere: skipped if the bound at the nearest distance times the block maxima of the factors is below the
+/// threshold, kept whole (no per-point test) if the bound at the farthest distance times the block minima of the
+/// per-point factors is not; a pair is dropped for all points if its bound at distance 0 times the maxima over all
+/// points is below the threshold. A (pair, point) the rule would skip may thus be kept, never the reverse. The
+/// plan overload uses the same rule (envelopes kept in the plan).
 void contract_point_potential_gradient(const Basis& basis, std::span<const double> points,
                                        std::span<const double> left, std::span<const double> right,
                                        std::span<double> basis_gradient, std::span<double> point_gradient,
