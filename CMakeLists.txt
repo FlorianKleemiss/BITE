@@ -120,6 +120,17 @@ if(BITE_WITH_LIBCINT_REF AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcintRe
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcintRef.cmake")
 endif()
 
+# ---- libFuzzer harness of the C API (tests/fuzz/fuzz_capi.cpp, docs/robustness.md) ----------------------
+# clang only; configure with -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined,fuzzer-no-link -fno-sanitize-recover=undefined"
+option(BITE_BUILD_FUZZ "Build bite_fuzz, the libFuzzer harness of the C API (clang -fsanitize=fuzzer)" OFF)
+if(BITE_BUILD_FUZZ)
+  add_executable(bite_fuzz tests/fuzz/fuzz_capi.cpp)
+  target_link_libraries(bite_fuzz PRIVATE bite::bite)
+  target_compile_options(bite_fuzz PRIVATE -fsanitize=fuzzer-no-link)
+  target_link_options(bite_fuzz PRIVATE -fsanitize=fuzzer)
+  bite_apply_options(bite_fuzz)
+endif()
+
 # ---- tests ---------------------------------------------------------------
 if(BITE_BUILD_TESTS)
   enable_testing()
