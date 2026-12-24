@@ -11,7 +11,10 @@ Version version() noexcept {
 
 const char* version_string() noexcept { return BITE_VERSION_STRING; }
 
-bool cpu_supported() noexcept { return bite_cpu_missing_features(bite_compiled_cpu_features) == 0; }
+bool cpu_supported() noexcept {
+  unsigned char miss[BITE_ISA_COUNT];
+  return bite_cpu_missing_isa(bite_compiled_isa, miss) == 0;
+}
 
 const char* build_info() noexcept {
   return "openmp=" BITE_OPENMP_KIND " blas=" BITE_BLAS_KIND " arch=" BITE_ARCH_KIND;

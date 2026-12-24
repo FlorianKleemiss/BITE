@@ -1,31 +1,28 @@
-/* CPU features that a build of BITE may be compiled for, as bit masks. Plain C, internal (not installed).
-   Shared by cpu_features.cpp (what the library was compiled for), cpu_guard.cpp (the load-time check) and version.cpp. */
+/* ISA extensions that a build of BITE may be compiled for. Plain C, internal (not installed).
+   The list is src/core/cpu_isa_table.txt (generated into core/cpu_isa_detect.inc by cmake/CpuIsa.cmake): one index per
+   extension, BITE_ISA_<NAME>. Shared by cpu_features.cpp (what the library was compiled for), cpu_guard.cpp (the
+   load-time check), isa.cpp and version.cpp. */
 #ifndef BITE_CPU_FEATURES_H
 #define BITE_CPU_FEATURES_H
 
 enum {
-  BITE_CPU_AVX = 1u << 0,
-  BITE_CPU_AVX2 = 1u << 1,
-  BITE_CPU_FMA = 1u << 2,
-  BITE_CPU_BMI1 = 1u << 3,
-  BITE_CPU_BMI2 = 1u << 4,
-  BITE_CPU_F16C = 1u << 5,
-  BITE_CPU_LZCNT = 1u << 6,
-  BITE_CPU_MOVBE = 1u << 7,
-  BITE_CPU_AVX512F = 1u << 8,
-  BITE_CPU_AVX512CD = 1u << 9,
-  BITE_CPU_AVX512BW = 1u << 10,
-  BITE_CPU_AVX512DQ = 1u << 11,
-  BITE_CPU_AVX512VL = 1u << 12
+#define BITE_ISA_DET(name, leaf, sub, reg, bit, xcr0) BITE_ISA_##name,
+#include "core/cpu_isa_detect.inc"
+#undef BITE_ISA_DET
+  BITE_ISA_COUNT
 };
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Feature mask the library was compiled for (cpu_features.cpp, normal flags of the build: data only, no code). */
-extern const unsigned bite_compiled_cpu_features;
-/* Features of `required` that this CPU / OS lacks (cpu_guard.cpp, compiled without AVX); 0 = all present. */
-unsigned bite_cpu_missing_features(unsigned required);
+/* bite_compiled_isa[i] = 1 if the library was compiled for extension i (cpu_features.cpp, normal flags of the build:
+   data only, no code). */
+extern const unsigned char bite_compiled_isa[BITE_ISA_COUNT];
+/* Name of extension i ("AVX2"), or "?" if out of range (cpu_guard.cpp). */
+const char* bite_isa_name(unsigned i);
+/* required[i] != 0 selects extensions; sets missing[i] = 1 for those this CPU / OS lacks (0 otherwise) and returns how
+   many are missing (cpu_guard.cpp, compiled without AVX). Both arrays have BITE_ISA_COUNT entries. */
+unsigned bite_cpu_missing_isa(const unsigned char* required, unsigned char* missing);
 /* Referenced from the main translation units so that a static libbite.a always pulls in cpu_guard.cpp. */
 extern const char bite_cpu_guard_anchor;
 #ifdef __cplusplus

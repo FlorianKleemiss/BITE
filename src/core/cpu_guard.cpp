@@ -1,7 +1,8 @@
-// Load-time check that the CPU has the instruction-set extensions this library was COMPILED for (AVX, AVX2, FMA, BMI,
-// F16C, LZCNT, MOVBE, AVX-512), whichever flag asked for them: BITE_ARCH=x86-64-v3 / native or a parent project's
-// -mavx2, -march=haswell, /arch:AVX2. On a mismatch it prints one line to stderr and abort()s, instead of the process
-// dying later with an anonymous SIGILL inside some kernel.
+// Load-time check that the CPU has the instruction-set extensions this library was COMPILED for (SSE4.x, POPCNT, AVX,
+// AVX2, FMA, BMI, F16C, LZCNT, MOVBE, AVX-512 and the other extensions of src/core/cpu_isa_table.txt), whichever flag
+// asked for them: BITE_ARCH=x86-64-v2/v3/v4/native or a parent project's -mavx2, -march=haswell, /arch:AVX2. On a
+// mismatch it prints one line to stderr (the missing features and the build's BITE_ARCH) and abort()s, instead of the
+// process dying later with an anonymous SIGILL inside some kernel.
 //
 // THIS FILE MUST CONTAIN NO AVX/BMI INSTRUCTION. CMake compiles it with the switches off (-mno-avx -mno-avx2 ...,
 // after the parent's flags) and tests/cpu_guard_isa.cmake disassembles the object and fails on any VEX, EVEX, BMI,
@@ -9,6 +10,7 @@
 // std::string, no iostream, no templates (inline COMDAT copies of those would be taken from AVX-compiled objects).
 // The constructor runs before main() and before any other initialiser of the library (priority 101), so it is the first
 // BITE code of a process whether the program is linked statically or loads libbite.so / bite.dll.
+#include "bite/config.hpp"
 #include "core/cpu_features.h"
 
 #include <stdio.h>
@@ -56,68 +58,98 @@ unsigned long long xcr0() {
 }
 #endif
 
-unsigned detect() {
-  unsigned a, b, c, d, f = 0;
+struct Isa {
+  const char* name;
+  unsigned leaf, sub;
+  unsigned char reg, bit, xcr0;
+};
+const Isa kIsa[BITE_ISA_COUNT] = {
+#define BITE_ISA_DET(name, leaf, sub, reg, bit, xcr0) {#name, leaf, sub, reg, bit, xcr0},
+#include "core/cpu_isa_detect.inc"
+#undef BITE_ISA_DET
+};
+
+// have[i] = 1 if extension i is usable: CPUID bit set and, for the AVX / AVX-512 / AMX families, the OS saves the state
+// (XCR0: ymm = bits 1-2, opmask + zmm = bits 5-7, tile = bits 17-18).
+void detect(unsigned char* have) {
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i) have[i] = 0;
+  unsigned a, b, c, d;
   const unsigned m0 = max_leaf(0);
-  if (m0 < 1) return 0;
+  if (m0 < 1) return;
   cpuid_count(1, 0, &a, &b, &c, &d);
   const bool osxsave = (c >> 27) & 1u;
   const unsigned long long x = osxsave ? xcr0() : 0ull;
-  const bool ymm = ((c >> 28) & 1u) && osxsave && (x & 6u) == 6u;      // AVX usable: CPU bit + OS saves ymm state
-  const bool zmm = ymm && (x & 0xE0u) == 0xE0u;                        // opmask + zmm_hi256 + hi16_zmm
-  if (ymm) f |= BITE_CPU_AVX;
-  if (ymm && ((c >> 12) & 1u)) f |= BITE_CPU_FMA;
-  if (ymm && ((c >> 29) & 1u)) f |= BITE_CPU_F16C;
-  if ((c >> 22) & 1u) f |= BITE_CPU_MOVBE;
+  const bool ymm = (x & 6u) == 6u;
+  const bool state[4] = {true, ymm, ymm && (x & 0xE0u) == 0xE0u, ymm && (x & 0x60000u) == 0x60000u};
+  const unsigned mext = max_leaf(0x80000000u);
+  unsigned sub7 = 0;  // highest subleaf of leaf 7
   if (m0 >= 7) {
     cpuid_count(7, 0, &a, &b, &c, &d);
-    if ((b >> 3) & 1u) f |= BITE_CPU_BMI1;
-    if ((b >> 8) & 1u) f |= BITE_CPU_BMI2;
-    if (ymm && ((b >> 5) & 1u)) f |= BITE_CPU_AVX2;
-    if (zmm && ((b >> 16) & 1u)) f |= BITE_CPU_AVX512F;
-    if (zmm && ((b >> 17) & 1u)) f |= BITE_CPU_AVX512DQ;
-    if (zmm && ((b >> 28) & 1u)) f |= BITE_CPU_AVX512CD;
-    if (zmm && ((b >> 30) & 1u)) f |= BITE_CPU_AVX512BW;
-    if (zmm && ((b >> 31) & 1u)) f |= BITE_CPU_AVX512VL;
+    sub7 = a;
   }
-  if (max_leaf(0x80000000u) >= 0x80000001u) {
-    cpuid_count(0x80000001u, 0, &a, &b, &c, &d);
-    if ((c >> 5) & 1u) f |= BITE_CPU_LZCNT;
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i) {
+    const Isa& e = kIsa[i];
+    if (!state[e.xcr0]) continue;
+    if ((e.leaf & 0x80000000u) ? e.leaf > mext : e.leaf > m0) continue;
+    if (e.leaf == 7 && e.sub > sub7) continue;
+    cpuid_count(e.leaf, e.sub, &a, &b, &c, &d);
+    const unsigned r[4] = {a, b, c, d};
+    have[i] = (unsigned char)((r[e.reg] >> e.bit) & 1u);
   }
-  return f;
 }
 
-const struct { unsigned bit; const char* name; } kNames[] = {
-    {BITE_CPU_AVX, "AVX"},         {BITE_CPU_AVX2, "AVX2"},         {BITE_CPU_FMA, "FMA"},
-    {BITE_CPU_BMI1, "BMI1"},       {BITE_CPU_BMI2, "BMI2"},         {BITE_CPU_F16C, "F16C"},
-    {BITE_CPU_LZCNT, "LZCNT"},     {BITE_CPU_MOVBE, "MOVBE"},       {BITE_CPU_AVX512F, "AVX512F"},
-    {BITE_CPU_AVX512CD, "AVX512CD"}, {BITE_CPU_AVX512BW, "AVX512BW"}, {BITE_CPU_AVX512DQ, "AVX512DQ"},
-    {BITE_CPU_AVX512VL, "AVX512VL"}};
-
-// Test hook (only compiled in with -DBITE_CPU_GUARD_TEST_HOOK, CMake option BITE_CPU_GUARD_TEST_HOOK): BITE_CPU_GUARD_TEST_HIDE=<hex mask> makes the guard behave as if the library were compiled for these
-// features and the CPU lacked them (used by tests/unit/test_cpu_guard.cpp in a child process).
+// Test hook, compiled in only with -DBITE_CPU_GUARD_TEST_HOOK. CMake sets that define only for the test build of a
+// standalone BITE checkout (BITE_BUILD_TESTS in the top-level project; install() of such a tree is refused), never
+// through the environment: a release library ignores BITE_CPU_GUARD_TEST_HIDE entirely.
+// BITE_CPU_GUARD_TEST_HIDE=<name,name,...> (e.g. "AVX2,FMA") makes the guard behave as if the library were compiled
+// for these features and the CPU lacked them (tests/unit/test_cpu_guard.cpp, in a child process).
 #ifdef BITE_CPU_GUARD_TEST_HOOK
-unsigned test_hide() {
+void test_hide(unsigned char* hide) {
   const char* h = getenv("BITE_CPU_GUARD_TEST_HIDE");
-  return h ? (unsigned)strtoul(h, nullptr, 16) : 0u;
+  if (!h) return;
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i) {
+    const size_t n = strlen(kIsa[i].name);
+    for (const char* p = h; (p = strstr(p, kIsa[i].name)) != nullptr; ++p)
+      if ((p == h || p[-1] == ',') && (p[n] == 0 || p[n] == ',')) hide[i] = 1;
+  }
 }
 #else
-unsigned test_hide() { return 0u; }  // production build: the environment variable is ignored
+void test_hide(unsigned char*) {}  // production build: the environment variable is ignored
 #endif
 
+// bounded append
+void put(char* msg, size_t cap, const char* s) {
+  const size_t n = strlen(msg);
+  if (n + 1 < cap) {
+    strncpy(msg + n, s, cap - n - 1);
+    msg[cap - 1] = 0;
+  }
+}
+
 void guard() {
-  const unsigned hide = test_hide();
-  const unsigned missing = bite_cpu_missing_features(bite_compiled_cpu_features | hide) | hide;
-  if (missing == 0) return;
-  char msg[512];
-  strcpy(msg, "bite: this CPU or OS lacks");
-  for (const auto& e : kNames)
-    if (missing & e.bit) {
-      strcat(msg, " ");
-      strcat(msg, e.name);
+  unsigned char req[BITE_ISA_COUNT], hide[BITE_ISA_COUNT], miss[BITE_ISA_COUNT];
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i) hide[i] = 0;
+  test_hide(hide);
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i) req[i] = (unsigned char)(bite_compiled_isa[i] | hide[i]);
+  unsigned n = bite_cpu_missing_isa(req, miss);
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i)
+    if (hide[i] && !miss[i]) {
+      miss[i] = 1;
+      ++n;
     }
-  strcat(msg, ", which this build of BITE was compiled for (BITE_ARCH=x86-64-v3/native or -mavx2/-march=... of the "
-              "build). Rebuild BITE with -DBITE_ARCH=portable and without those flags, or run on a newer CPU.\n");
+  if (n == 0) return;
+  char msg[1536];
+  msg[0] = 0;
+  put(msg, sizeof msg, "bite: this CPU or OS lacks");
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i)
+    if (miss[i]) {
+      put(msg, sizeof msg, " ");
+      put(msg, sizeof msg, kIsa[i].name);
+    }
+  put(msg, sizeof msg,
+      ", which this build of BITE (BITE_ARCH=" BITE_ARCH_KIND
+      ", and the compiler flags of the project that built it) was compiled for. Rebuild BITE with -DBITE_ARCH=portable "
+      "and without -march / -mavx2 style flags, or run on a newer CPU.\n");
   fputs(msg, stderr);
   fflush(stderr);
   abort();
@@ -130,25 +162,45 @@ extern "C" {
 
 const char bite_cpu_guard_anchor = 0;
 
-unsigned bite_cpu_missing_features(unsigned required) {
+const char* bite_isa_name(unsigned i) {
 #ifdef BITE_GUARD_X86
-  return required & ~detect();
+  return i < BITE_ISA_COUNT ? kIsa[i].name : "?";
+#else
+  (void)i;
+  return "?";
+#endif
+}
+
+unsigned bite_cpu_missing_isa(const unsigned char* required, unsigned char* missing) {
+  unsigned n = 0;
+#ifdef BITE_GUARD_X86
+  unsigned char have[BITE_ISA_COUNT];
+  detect(have);
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i) {
+    missing[i] = (unsigned char)(required[i] && !have[i]);
+    n += missing[i];
+  }
 #else
   (void)required;
-  return 0;
+  for (unsigned i = 0; i < BITE_ISA_COUNT; ++i) missing[i] = 0;
 #endif
+  return n;
 }
 }
 
 #ifdef BITE_GUARD_X86
 #if defined(_MSC_VER)
-// .CRT$XCT, not .CRT$XCU: the CRT runs the C++ initialisers section by section in alphabetical order, and ordinary C++
-// globals (a consumer's, in a static link) live in .CRT$XCU. XCT sorts before XCU, so the guard runs first. The /include
-// keeps the linker from dropping the pointer.
+// .CRT$XCAA, not .CRT$XCU: the CRT runs the C++ initialisers (.CRT$XCA ... .CRT$XCZ) in alphabetical order of the
+// section name. Ordinary C++ globals (a consumer's, in a static link) are in .CRT$XCU, `#pragma init_seg(compiler)` is
+// .CRT$XCC, init_seg(lib) .CRT$XCL, and .CRT$XCT sat between the library and user segments. XCAA is the first slot after
+// the start marker .CRT$XCA, so the guard runs before every one of them (only the C initialisers .CRT$XI* and the CRT's
+// own start-up precede it; the guard needs nothing but CPUID, XGETBV, stderr and abort). The /include keeps the linker
+// from dropping the pointer from a static library. For a DLL the section runs from the CRT's DLL entry point, i.e. at
+// load time, before DllMain.
 extern "C" {
 static void __cdecl bite_cpu_guard_init(void) { guard(); }
-#pragma section(".CRT$XCT", read)
-__declspec(allocate(".CRT$XCT")) void(__cdecl* bite_cpu_guard_init_p)(void) = bite_cpu_guard_init;
+#pragma section(".CRT$XCAA", read)
+__declspec(allocate(".CRT$XCAA")) void(__cdecl* bite_cpu_guard_init_p)(void) = bite_cpu_guard_init;
 }
 #pragma comment(linker, "/include:bite_cpu_guard_init_p")
 #else

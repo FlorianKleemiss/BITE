@@ -48,24 +48,34 @@ if(BITE_HAVE_OPENBLAS)
   target_include_directories(bite PRIVATE "${BITE_LAPACKE_INCLUDE_DIR}")
 endif()
 bite_apply_options(bite)
-# cpu_guard.cpp is the load-time check that the CPU has what the rest of the library is compiled for (x86-64-v3, native,
-# or a parent's -mavx2): it must itself contain no AVX/BMI instruction, so it is compiled with those switched off, AFTER
-# the target and parent flags (CMake appends source-file options last; tests/cpu_guard_isa.cmake checks the object).
+# cpu_guard.cpp is the load-time check that the CPU has what the rest of the library is compiled for (BITE_ARCH
+# x86-64-v2/v3/v4/native, or a parent's -mavx2 / -march=...): the extensions and their CPUID bits are the table
+# src/core/cpu_isa_table.txt, turned into include files here. The file must itself contain no AVX/BMI instruction, so it
+# is compiled with those switched off, AFTER the target and parent flags (CMake appends source-file options last;
+# tests/cpu_guard_isa.cmake checks the object).
+include(CpuIsa)
+bite_generate_cpu_isa("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_isa_table.txt" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+bite_warn_unchecked_isa("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_isa_table.txt" "${BITE_ARCH}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x64|x86|i[3-6]86)$")
   if(MSVC AND NOT BITE_CLANG_CL)
     set(_nofeat /arch:SSE2)
   else()
-    set(_nofeat -mno-avx512f -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-f16c -mno-lzcnt -mno-movbe)
+    # every extension of the table that has a -m switch, off again for this one file
+    set(_nofeat -mno-avx512f -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-f16c -mno-lzcnt -mno-movbe
+      -mno-sse3 -mno-popcnt)  # -mno-sse3 also drops SSSE3 / SSE4.x: the guard must run on any x86-64 CPU
   endif()
   set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_guard.cpp" PROPERTIES COMPILE_OPTIONS "${_nofeat}")
 endif()
-# forced-fail hook of the guard (env var BITE_CPU_GUARD_TEST_HIDE): compiled in only for standalone test builds
-option(BITE_CPU_GUARD_TEST_HOOK "Honour BITE_CPU_GUARD_TEST_HIDE in the load-time CPU guard (tests only)" OFF)
-if(BITE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
-  set(BITE_CPU_GUARD_TEST_HOOK ON CACHE BOOL "" FORCE)
-endif()
-if(BITE_CPU_GUARD_TEST_HOOK)
-  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_guard.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BITE_CPU_GUARD_TEST_HOOK)
+# The forced-fail hook of the guard (env var BITE_CPU_GUARD_TEST_HIDE) is compile-time only and is NOT part of libbite:
+# it exists in one extra copy of cpu_guard.cpp (generated wrapper that defines BITE_CPU_GUARD_TEST_HOOK), linked into the
+# unit-test executable alone (see bite_add_test_exe), so no library that is built, installed or used by a consumer reads
+# that variable, whatever the configuration.
+set(BITE_CPU_GUARD_HOOK_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/core/cpu_guard_hook.cpp")
+file(WRITE "${BITE_CPU_GUARD_HOOK_SOURCE}.tmp" "// Generated: the CPU guard with the test hook, for the unit-test executable only.\n#define BITE_CPU_GUARD_TEST_HOOK 1\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_guard.cpp\"\n")
+configure_file("${BITE_CPU_GUARD_HOOK_SOURCE}.tmp" "${BITE_CPU_GUARD_HOOK_SOURCE}" COPYONLY)
+file(REMOVE "${BITE_CPU_GUARD_HOOK_SOURCE}.tmp")
+if(_nofeat)
+  set_source_files_properties("${BITE_CPU_GUARD_HOOK_SOURCE}" PROPERTIES COMPILE_OPTIONS "${_nofeat}")
 endif()
 
 # ---- run-time AVX2 + FMA dispatch of the integral kernels (src/core/isa.hpp) ----
@@ -120,9 +130,6 @@ if(BITE_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests"
     "${CMAKE_CURRENT_SOURCE_DIR}/reference")
-  if(BITE_CPU_GUARD_TEST_HOOK)
-    target_compile_definitions(bite_test_common INTERFACE BITE_CPU_GUARD_TEST_HOOK)
-  endif()
   target_compile_definitions(bite_test_common INTERFACE
     BITE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT BITE_CLANG_CL)
@@ -135,6 +142,11 @@ if(BITE_BUILD_TESTS)
     file(GLOB _t CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${kind}/*.cpp")
     set(_name bite_tests_${kind})
     add_executable(${_name} "${CMAKE_CURRENT_SOURCE_DIR}/tests/main.cpp" ${_t})
+    if(kind STREQUAL "unit" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x64|x86|i[3-6]86)$")
+      # the guard with the test hook (tests/unit/test_cpu_guard.cpp); it replaces libbite's copy in this executable
+      target_sources(${_name} PRIVATE "${BITE_CPU_GUARD_HOOK_SOURCE}")
+      target_compile_definitions(${_name} PRIVATE BITE_CPU_GUARD_HOOK_LINKED)
+    endif()
     target_link_libraries(${_name} PRIVATE bite::bite bite_test_common ${ARGN})
     bite_apply_options(${_name})
     if(WIN32 AND BITE_OPENMP STREQUAL "IOMP")
@@ -179,8 +191,25 @@ if(BITE_BUILD_TESTS)
   else()
     set(_bite_lto OFF)
   endif()
-  if(UNIX AND NOT APPLE AND NOT _bite_lto AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-    find_program(BITE_OBJDUMP NAMES objdump llvm-objdump)
+  # the ISA table of the guard covers every ISA macro of the usual -march values and the generated masks are as expected
+  if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    add_test(NAME unit.cpu_isa_table COMMAND ${CMAKE_COMMAND} "-DCXX=${CMAKE_CXX_COMPILER}"
+      "-DTABLE=${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_isa_table.txt" "-DGEN=${CMAKE_CURRENT_BINARY_DIR}/generated"
+      "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cpu_isa_table_test" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_isa_table.cmake")
+    set_tests_properties(unit.cpu_isa_table PROPERTIES LABELS unit)
+  endif()
+  # configure matrix of BITE_AVX2 / BITE_AVX2_STRICT (each case configures a copy of the project in a scratch directory)
+  if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    add_test(NAME unit.avx2_option_matrix COMMAND ${CMAKE_COMMAND} "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}"
+      "-DCXX=${CMAKE_CXX_COMPILER}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/avx2_option_matrix"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/avx2_option_matrix.cmake")
+    set_tests_properties(unit.avx2_option_matrix PROPERTIES LABELS unit)
+  endif()
+  # Linux: objdump / llvm-objdump; Windows with clang-cl: llvm-objdump from the compiler's directory (reads COFF objects;
+  # verified on a clang-cl-compiled cpu_guard.obj from Linux). cl.exe objects are not covered (its /arch:SSE2 flag is).
+  if(((UNIX AND NOT APPLE) OR (WIN32 AND BITE_CLANG_CL)) AND NOT _bite_lto AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    get_filename_component(_bite_cxx_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(BITE_OBJDUMP NAMES objdump llvm-objdump HINTS "${_bite_cxx_dir}")
     if(BITE_OBJDUMP)
       add_test(NAME unit.cpu_guard_isa COMMAND ${CMAKE_COMMAND} -DOBJDUMP=${BITE_OBJDUMP}
         "-DOBJS=$<JOIN:$<TARGET_OBJECTS:bite>,|>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_guard_isa.cmake")
