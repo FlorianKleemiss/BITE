@@ -69,9 +69,9 @@ inline Vec random_density(const Basis& b, std::uint64_t seed, bool symmetric = t
   return D;
 }
 
-/// Closed-shell density 2 C_occ C_occ^T from the core Hamiltonian T + V in the Loewdin-orthogonalised
-/// basis (S^-1/2 H S^-1/2), nocc = (sum Z - charge) / 2.
-inline Vec core_density(const Basis& b, const std::vector<Atom>& atoms, int charge = 0) {
+/// Molecular orbitals of the core Hamiltonian T + V in the Loewdin-orthogonalised basis (S^-1/2 H S^-1/2): C[mu][k]
+/// n x n, columns in ascending energy; nocc = (sum Z - charge) / 2 (closed shell).
+inline Vec core_orbitals(const Basis& b, const std::vector<Atom>& atoms, std::size_t& nocc, int charge = 0) {
   const std::size_t n = b.nbf();
   const int ni = static_cast<int>(n);
   std::vector<PointCharge> q;
@@ -80,7 +80,7 @@ inline Vec core_density(const Basis& b, const std::vector<Atom>& atoms, int char
     q.push_back({static_cast<double>(a.Z), a.position});
     nel += a.Z;
   }
-  const std::size_t nocc = static_cast<std::size_t>(nel / 2);
+  nocc = static_cast<std::size_t>(nel / 2);
   Vec S = overlap(b), H = kinetic(b), V = nuclear(b, q);
   for (std::size_t i = 0; i < n * n; ++i) H[i] += V[i];
   Vec U = S, w(n);
@@ -98,6 +98,14 @@ inline Vec core_density(const Basis& b, const std::vector<Atom>& atoms, int char
   la::eigh(ni, Hp.data(), w.data());
   Vec C(n * n);
   la::gemm(false, false, ni, ni, ni, 1.0, X.data(), ni, Hp.data(), ni, 0.0, C.data(), ni);
+  return C;
+}
+
+/// Closed-shell density 2 C_occ C_occ^T from core_orbitals.
+inline Vec core_density(const Basis& b, const std::vector<Atom>& atoms, int charge = 0) {
+  const std::size_t n = b.nbf();
+  std::size_t nocc = 0;
+  const Vec C = core_orbitals(b, atoms, nocc, charge);
   Vec D(n * n, 0.0);
   for (std::size_t i = 0; i < n; ++i)
     for (std::size_t j = 0; j < n; ++j) {

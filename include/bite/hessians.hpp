@@ -182,6 +182,33 @@ void coulomb_3c_hessian_general(const Basis& orb, const Basis& aux, const Coulom
 std::vector<double> coulomb_3c_hessian_general(const Basis& orb, const Basis& aux, const Coulomb3cWeights& w,
                                                const ExecOptions& opt = {});
 
+/// Low-rank weights (BITE #50 follow-up):
+///   out[(3 A + x) * 3 natom + 3 B + y] = sum_{mn P} Gamma_mn^P d^2 (mn|P) / dR_{A,x} dR_{B,y},
+///   Gamma_mn^P = sum_{t < rank} a[m][t] b[n][t] c[P][t]
+/// with a, b: orb.nbf() x rank and c: aux.nbf() x rank, row-major (t fastest). It is the sum of `rank` factorised
+/// terms D_t (x) c_t with D_t = a_t b_t^T (what coulomb_3c_hessian takes), but costs less: for the RI-K term
+/// Gamma_mn^P = sum_ij C_mi C_nj d_ij^P (d_ij = d_ji) give one t per pair i <= j, a_t = C_i, b_t = C_j, c_t = d_ij
+/// (for i < j: 2 d_ij; the Hessian only sees D_t + D_t^T, so a_t b_t^T need not be symmetrised), rank = nocc
+/// (nocc + 1) / 2. Result as coulomb_3c_hessian_general of the dense Gamma (to rounding, <= 1e-13 relative); Gamma
+/// need not be symmetric (every ordered pair m, n counts), result [3 natom][3 natom] overwritten, exactly
+/// symmetric, bit-identical for every thread count. rank 0: zero result.
+/// Method, chosen from the rank (measured crossover; docs/benchmarks.md): rank 1: one coulomb_3c_hessian call;
+/// rank 2..9: the driver of
+/// coulomb_3c_hessian with the rank loop inside (per pair every rank's density is contracted into the bra, per
+/// auxiliary shell one kernel call shares the R evaluation of all ranks; memory per thread: `rank` contracted
+/// bras of one pair); larger rank: coulomb_3c_hessian_general with a callback that builds the pair block from the
+/// factors (no n^2 naux tensor). The route is a function of rank only, never of the data or the thread count.
+/// Screening (opt.screening; Estimate is treated as Rigorous): a triple is skipped when a rigorous bound of its
+/// contribution, below the threshold, so each skipped triple changes each element by less than the threshold
+/// (rank <= 9: the sum over t of the coulomb_3c_hessian bound; larger rank: that of coulomb_3c_hessian_general).
+/// Screening::off(), enabled = false or a threshold <= 0 (or not finite) computes every triple.
+void coulomb_3c_hessian_lowrank(const Basis& orb, const Basis& aux, const double* a, const double* b, const double* c,
+                                std::size_t rank, int natom, double* out, const ExecOptions& opt = {});
+/// a, b: orb.nbf() rank doubles, c: aux.nbf() rank doubles; natom as the other vector overloads.
+std::vector<double> coulomb_3c_hessian_lowrank(const Basis& orb, const Basis& aux, std::span<const double> a,
+                                               std::span<const double> b, std::span<const double> c, std::size_t rank,
+                                               const ExecOptions& opt = {});
+
 // ---- Coulomb classes (exact four-centre J/K terms) -----------------------------------------------------------
 
 /// Second derivative of the J- and K-type four-centre energies of coulomb_4c_gradient (bite/derivatives.hpp) at

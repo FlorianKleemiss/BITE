@@ -90,6 +90,14 @@ ContractedHessBra contract_hess_bra(const ShellPairData& base, const ShellView& 
 void coulomb_3c_hess_contracted(const ContractedHessBra& cb, const ShellPairData& c, const double* cvec, double omega,
                                 Workspace& ws, double aa[6], double ac[9], double cc[6]);
 
+/// Sum of nrank contracted terms with ONE R evaluation per bra primitive pair: adds
+/// sum_t sum_{r, f} w_t[r] cvecs[t][f] d^2 (ab|c)[r][f] for AA, AC, CC, where cbs[t] = contract_hess_bra(base, a, b,
+/// w_t, ...) of the SAME base (pair data) for every t and cvecs[t] is [ncontr x nf] of c. Ranks whose ket groups are
+/// all zero are skipped. Equals nrank coulomb_3c_hess_contracted calls up to the summation order (coulomb_3c_hessian_lowrank).
+void coulomb_3c_hess_contracted_multi(const ContractedHessBra* cbs, int nrank, const ShellPairData& c,
+                                      const double* const* cvecs, double omega, Workspace& ws, double aa[6],
+                                      double ac[9], double cc[6]);
+
 /// General-weight form (coulomb_3c_hessian_general, BITE #50): adds sum_{r, col} G[col][r] d^2 (ab|c)[r][col] for the
 /// centre pairs AA (aa[6]), AC (ac[3 x + y]) and CC (cc[6]) as coulomb_3c_hess_contracted, with a weight that need not
 /// factorise into a pair part and a ket part. ab: make_hess_pair with at least kHessNeedA | kHessNeedAA (and the base

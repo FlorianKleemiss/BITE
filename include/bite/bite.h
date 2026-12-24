@@ -491,6 +491,46 @@ BITE_API int bite_coulomb_3c_hessian_general(const bite_basis* orb, const int64_
                                              const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
                                              const double* Gamma, int64_t nGamma, double* out, int64_t nout,
                                              const bite_exec_options* opts);
+/* Low-rank weights (bite::coulomb_3c_hessian_lowrank): nuclear Hessian of sum_mnP Gamma_mn^P (mn|P) with
+ * Gamma_mn^P = sum_{t<rank} a[m][t] b[n][t] c[P][t]; a, b: nbf x rank (na = nb = nbf rank exactly), c: naux x rank
+ * (nc = naux rank exactly), row-major. The RI-K term: one t per pair i <= j of occupied orbitals (a = C_i, b = C_j,
+ * c = d_ij, doubled for i < j). Cheaper than the dense general form for small rank (rank <= 9: shared R evaluation;
+ * above that the callback route); the result agrees with it to 1e-13 relative. Everything else as
+ * bite_coulomb_3c_hessian_general. rank = 0: zero result. */
+BITE_API int bite_coulomb_3c_hessian_lowrank(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                             const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                             const double* a, int64_t na, const double* b, int64_t nb,
+                                             const double* c, int64_t nc, int64_t rank, double* out, int64_t nout,
+                                             const bite_exec_options* opts);
+/* Callback form of bite_coulomb_3c_hessian_general (bite::Coulomb3cWeights): the caller supplies Gamma_mn^P per
+ * orbital shell pair instead of the dense tensor (Gamma is never stored by bite).
+ *   block(user, ish, jsh, buf): write buf[x][y][P] = Gamma[offset(ish) + x][offset(jsh) + y][P] for every function x
+ *     of orbital shell ish, y of jsh and every auxiliary function P (nfunc(ish) nfunc(jsh) naux doubles, row-major,
+ *     NOT zeroed); return 0 on success, any non-zero value to abort: the call then returns BITE_ERR_INTERNAL with
+ *     "block callback returned <code>" in bite_last_error() and the result array is left UNCHANGED (it is written
+ *     only after every block / bound call has succeeded). The first failure stops new tasks, but threads that are
+ *     already working still call block / bound until their current task ends, so the callbacks must tolerate calls
+ *     after one of them has returned an error.
+ *   bound(user, ish, jsh, &B) (may be NULL): for ish >= jsh set B to an upper bound of |Gamma_mn^P| over m in ish,
+ *     n in jsh (both orders) and every P; with screening a pair whose rigorous bound is below the threshold is
+ *     skipped without calling block. Non-zero return aborts as for block. A bound that is too small breaks the
+ *     error guarantee.
+ *   symmetric: 0 = block is called for (ish, jsh) and (jsh, ish) and the pair enters as Gamma_mn + Gamma_nm (correct
+ *     for every Gamma); non-zero = the CALLER guarantees Gamma_mn^P = Gamma_nm^P for all m, n, P, block is called for
+ *     ish >= jsh only and an off-diagonal block counts twice (wrong results, not detected, otherwise).
+ * THREADING: block and bound are called CONCURRENTLY from several threads (opts->nthreads; for different pairs, the
+ * same pair is never requested twice at once) and must be thread-safe; user is passed through untouched and is
+ * shared by all threads. They run inside bite's parallel region on bite's threads and must not call back into bite
+ * handles of the same call, throw (C++ exceptions or longjmp across the call are undefined behaviour) or exit: report
+ * failure by the return code. Only block / bound are called, before the call returns. Everything else (shell atoms,
+ * natom, out, opts, screening, l <= 8) as bite_coulomb_3c_hessian_general. */
+typedef int (*bite_hessian_block_fn)(void* user, int64_t ish, int64_t jsh, double* buf);
+typedef int (*bite_hessian_bound_fn)(void* user, int64_t ish, int64_t jsh, double* bound);
+BITE_API int bite_coulomb_3c_hessian_general_cb(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                                const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                                bite_hessian_block_fn block, bite_hessian_bound_fn bound,
+                                                int symmetric, void* user, double* out, int64_t nout,
+                                                const bite_exec_options* opts);
 /* Nuclear Hessians of sum W_mn S_mn, sum D_mn T_mn and sum D_mn V_mn (bite/hessians.hpp): layout and symmetry
  * as bite_coulomb_2c_hessian (out[(3A+x)*3natom + 3B+y], nout >= 9*natom^2); shell_atom, natom, W / D and, for
  * the nuclear attraction, ncharge, charge, xyz and charge_atom (NULL: charge k on atom k; -1: fixed charge) as

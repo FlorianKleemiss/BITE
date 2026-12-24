@@ -424,6 +424,49 @@ int bite_coulomb_3c_hessian_general(const bite_basis* orb, const int64_t* orb_sh
     bite::coulomb_3c_hessian_general(*o.b, *x.b, Gamma, static_cast<int>(natom), out, op);
   });
 }
+int bite_coulomb_3c_hessian_lowrank(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                    const int64_t* aux_shell_atom, int64_t natom, const double* a, int64_t na,
+                                    const double* b, int64_t nb, const double* c, int64_t nc, int64_t rank,
+                                    double* out, int64_t nout, const bite_exec_options* opts) {
+  return guard([&] {
+    const AtomBasis o(B(orb, "orb"), orb_shell_atom, natom);
+    const AtomBasis x(B(aux, "aux"), aux_shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    require(rank >= 0, "rank must be >= 0");
+    const std::size_t r = static_cast<std::size_t>(rank);
+    check_in(a, na, mul(nbf_of(*o.b), r), "a");
+    check_in(b, nb, mul(nbf_of(*o.b), r), "b");
+    check_in(c, nc, mul(nbf_of(*x.b), r), "c");
+    natom_checked_hessian(natom, nout, out);
+    bite::coulomb_3c_hessian_lowrank(*o.b, *x.b, a, b, c, r, static_cast<int>(natom), out, op);
+  });
+}
+int bite_coulomb_3c_hessian_general_cb(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                       const int64_t* aux_shell_atom, int64_t natom, bite_hessian_block_fn block,
+                                       bite_hessian_bound_fn bound, int symmetric, void* user, double* out,
+                                       int64_t nout, const bite_exec_options* opts) {
+  return guard([&] {
+    const AtomBasis o(B(orb, "orb"), orb_shell_atom, natom);
+    const AtomBasis x(B(aux, "aux"), aux_shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    require(block != nullptr, "block callback is NULL");
+    natom_checked_hessian(natom, nout, out);
+    bite::Coulomb3cWeights w;
+    w.symmetric = symmetric != 0;
+    w.block = [block, user](std::size_t ish, std::size_t jsh, double* buf) {
+      const int rc = block(user, static_cast<int64_t>(ish), static_cast<int64_t>(jsh), buf);
+      if (rc != 0) fail(BITE_ERR_INTERNAL, "block callback returned " + std::to_string(rc));
+    };
+    if (bound)
+      w.bound = [bound, user](std::size_t ish, std::size_t jsh) {
+        double v = 0.0;
+        const int rc = bound(user, static_cast<int64_t>(ish), static_cast<int64_t>(jsh), &v);
+        if (rc != 0) fail(BITE_ERR_INTERNAL, "bound callback returned " + std::to_string(rc));
+        return v;
+      };
+    bite::coulomb_3c_hessian_general(*o.b, *x.b, w, static_cast<int>(natom), out, op);
+  });
+}
 int bite_overlap_hessian(const bite_basis* basis, const int64_t* shell_atom, int64_t natom, const double* W,
                          int64_t nW, double* out, int64_t nout, const bite_exec_options* opts) {
   return guard([&] {
