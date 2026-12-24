@@ -565,6 +565,25 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   With the dipole of a field perturbation the CPHF right-hand side needs `-F . out[k][x]` (sign of your
   perturbation term) next to the other derivative matrices; `multipole_hessian` is the second-derivative partner.
 
+  `pnucp_deriv_atoms(b, q, qatom, atoms)` and `pnucp_gradient(b, q, D, qatom)` (`relativistic.hpp`, BITE #45) are the
+  same two forms for the spin-free X2C-1e integral `W = sum_x <d_x mu| V |d_x nu>` of `pnucp`: the per-atom matrices
+  `out[k][x][mu][nu] = dW_{mu nu}/dR_{atoms[k], x}` with the arguments, layout, symmetry, list and batching rules of
+  `nuclear_deriv_atoms`, and the density-contracted `out[A][x] = sum D_{mu nu} dW_{mu nu}/dR_{A, x}` with those of
+  `nuclear_gradient` (charge `k` moves with atom `qatom[k]`, so the operator-centre term is included; `-1`: fixed).
+  The sign is that of every bite derivative, `dW/dA = - libcint int1e_ippnucp`. Shells `l <= 8` (the centre
+  derivative needs the `l + 1` shell); point charges only. `dW/dA` comes from the fused `pnucp` kernel's primitive
+  blocks of the shells `l + 1` and `l - 1`, the charge derivative from the same kernel on the Hermite table shifted
+  by one index, `dW/dB` from translational invariance; `pnucp_gradient` contracts `D` into one Hermite vector per
+  primitive pair and forms no block. Checked against 5-point differences of `pnucp` (5.2e-11 relative, l <= 8) and
+  libcint `int1e_ippnucp` plus `int1e_ipprinvp` per charge (1.5e-12; `docs/verification.md`); bit-identical for every
+  thread count. Cost (benzene/def2-TZVP, Slurm, `docs/benchmarks.md`): `pnucp_gradient` costs 3.5 `pnucp` calls
+  at 1 thread and 3.1 at 8, the matrices of all 12 atoms in one call 10.2 and 10.5 (def2-SVP: 3.2 / 2.8 and
+  8.5 / 8.4). Which form an X2C gradient needs: a code that differentiates the decoupling per perturbation, as
+  pyscf's `x2c/sfx2c1e_grad.py` does (DUSK's planned route, its `docs/x2c.md`), takes the per-atom matrices of the
+  decontracted basis (batch the atoms to bound memory, `3 natoms nbf^2` doubles); an adjoint formulation that folds
+  the X2C response into one matrix `G` takes `pnucp_gradient(b, q, G)`. C: `bite_pnucp_deriv_atoms`,
+  `bite_pnucp_gradient` (arguments and checks of `bite_nuclear_deriv_atoms` / `bite_nuclear_gradient`).
+
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:
 
@@ -750,6 +769,7 @@ describe layouts, signs, screening and limits.
 | `point_potential.hpp` | `contract_point_potential_gradient` | Analytic integral contribution to the COSX gradient for two grid-by-AO factors. Returns the basis-centre response by atom and the operator response by point. Screens by `opt.screening` like `contract_point_potential` (see below). |
 | `point_potential.hpp` | `PointPotentialPlan` | The shell-pair data of `point_potential`, `contract_point_potential` and `contract_point_potential_gradient`, built once per basis for many calls with few points each (see below). Overloads taking the plan instead of the basis give bit-identical results. |
 | `relativistic.hpp` | `pnucp` | `sum_x <d_x mu\| V_nuc \|d_x nu>` for spin-free X2C-1e (libcint's `int1e_pnucp`); `l <= 9` |
+| `relativistic.hpp` | `pnucp_deriv_atoms`, `pnucp_gradient` | first derivatives of `pnucp` with respect to atom positions (functions and charges of the atom move): per-atom matrices or contracted with a density (section 8); `l <= 8` |
 | `ecp.hpp`, `basis_io.hpp` | `ecp`, `ecp_gradient`; `load_gaussian94_ecp`, `make_ecp` | semi-local effective core potentials (Stuttgart-Cologne / def2 type, read from Gaussian94 files) and their nuclear gradient |
 | `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM |
 | `density_fitting.hpp` | `DensityFitter::b_tensor_packed`, `b_tensor_pairs` | `B = X (ab\|P)` with `X` the inverse square root of the metric, for RI-MP2 / RI-K style codes |

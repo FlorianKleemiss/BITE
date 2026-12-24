@@ -157,6 +157,7 @@ element unless said otherwise.
 | `multipole_hessian` (orders 0..4; spherical and Cartesian, l = 0..8) | 5-point central differences (h = 1e-3 bohr) of the gradient contracted from `multipole_deriv` (ip1, l+-1 method); row sums against the gradient of the order - 1 multipole (origin derivative); order 0 against `overlap_hessian`; dipole: libcint `int1e_ipipr`, `int1e_iprip` with the common origin, every block directly; see the section below | `properties.test_hessian_multipole`, `ref.test_ref_hessian_multipole` | FD: 5.3e-11; row sums 4.2e-14; libcint molecules 9.9e-14, l <= 8: 1.2e-10 |
 | `multipole_deriv_atoms` (orders 0..4) | 5-point central differences (h = 1e-3 bohr) of `multipole()`; `multipole_deriv` (ip1) + transpose; sum over atoms against `e_x(c) multipole(order - 1)`; `sum D out` against the `multipole_deriv` gradient | `properties.test_hessian_multipole` | FD: 3.5e-11; ip1 3.0e-14; origin term 7.3e-14 |
 | `nuclear_deriv_atoms` | 5-point central differences (h = 1e-3 bohr) of `nuclear()`, shells and charges moved with their atom; `sum D out` against `nuclear_gradient`; sum over atoms against 0 or `-DerivEngine::nuclear_all` of the fixed charges; all charges fixed against `nuclear_deriv` (ip1) + transpose; see the section below | `properties.test_deriv_atoms_nuclear` | FD: 2.4e-11; gradient 1.7e-14; invariance 2.5e-15; `nuclear_deriv` 1.6e-15 |
+| `pnucp_deriv_atoms`, `pnucp_gradient` (BITE #45) | 5-point central differences (h = 1e-3 bohr) of `pnucp()`, shells and charges moved with their atom (l <= 8, every pair la, lb <= 5, sph and cart, contracted); libcint `int1e_ippnucp` (function centres) and `int1e_ipprinvp` per charge (operator centres, by invariance of each charge's term); `sum D out` against `pnucp_gradient`; sum over atoms; see the section below | `properties.test_pnucp_deriv`, `ref.test_pnucp_deriv` | FD: 5.2e-11; libcint 1.5e-12 (la + lb <= 7), 3.0e-9 above (libcint-limited); gradient 1.3e-14; invariance 2.1e-14 |
 | `build_jk` (both overloads, several densities, non-symmetric density, J only / K only, erf, erfc, screening off / 1e-14 / 1e-9), `StoredJK` | libcint `int2e`, contracted in the test | `ref.test_ref_jk` | about 1e-13 |
 | `contract_3c_density`, `contract_3c_coefficients`, `DensityFitter::fit` / `solve`, `fit_density`, `coulomb_matrix`, `coulomb_matrix_ri` (Coulomb and overlap metric; solver Auto, Cholesky, Eigen) | libcint `int3c2e`, `int2c2e`, overlaps; long-double Gauss-Jordan in the test | `ref.test_ref_fitting` | contractions 2e-14; c 1.3e-9 (metric condition 5.5e7); J 1.8e-11 |
 | `inverse_root`, `apply_inverse_root`, `b_tensor_packed`, `b_tensor_pairs` (also a Q range) | the same; compared are X X^T with V^-1 and B B^T with (ab\|P) V^-1 (Q\|cd), since B is unique only up to a rotation | `ref.test_ref_fitting` | X X^T 2.4e-10; B B^T 3.2e-11 |
@@ -590,6 +591,40 @@ to 1e-13; a subset of atoms in another order with repeats and a shell-less atom 
 orders 1 and 2). Timing (skipped test case "timing:", Slurm node, decane/def2-SVP, 250 functions): `multipole_hessian`
 order 1 42 ms at 1 thread (6.2 ms at 8; `overlap_hessian` 5.1 / 1.0 ms, `multipole_deriv` order 1 22 / 4.0 ms), order
 2 84 / 12.7 ms; `multipole_deriv_atoms` for all 32 atoms (144 MB output) 318 / 89 ms. Single runs, not `ab.sh`.
+
+### `pnucp_deriv_atoms` and `pnucp_gradient` (AKL007, 2026-12-23, BITE #45)
+
+`out[A][x]` for every atom against the 5-point central difference of the matrix `pnucp()` when every shell and charge
+of atom `A` moves along `x` (h = 1e-3 bohr, criterion 1e-9 max |out|); `sum_mn D_mn out[A x]` against
+`pnucp_gradient` with a random non-symmetric `D` (criterion 1e-12 max |g|); `sum_A out[A x]` against zero (criterion
+1e-12 max |out|), with a fixed charge moved onto an extra atom for the cases that have one (the other atoms' matrices
+are then unchanged bit for bit). `properties.test_pnucp_deriv`:
+
+| System (charges) | FD of `pnucp()` | gradient | sum over atoms |
+|---|---|---|---|
+| water/cc-pVQZ sph / cart (nuclei) | 1.3e-11 / 3.3e-11 | 2.5e-15 / 4.3e-15 | 1.5e-14 / 2.1e-14 |
+| COFNH2/def2-SVP sph / cart (nuclei, one on a shell-less atom, one fixed) | 1.5e-11 / 1.7e-11 | 4.7e-15 / 1.3e-14 | 3.6e-15 / 7.0e-15 |
+| synthetic l <= 8 sph / cart (general contractions; 5 charges: two on one atom, one on a shell-less atom, one zero) | 4.4e-11 / 2.8e-11 | 1.4e-15 / 1.1e-14 | 1.8e-15 / 2.1e-15 |
+| every shell pair la, lb = 0..5, sph and cart (2 primitives, 2 contractions each; charges on both atoms, a shell-less atom, a fixed one) | 5.2e-11 (sph, la = 4, lb = 5) | 5.4e-15 | 1.4e-15 |
+| benzene/def2-TZVP sph (nuclei) | | 7.3e-15 | 1.9e-15 (gradient: 1.1e-14) |
+
+The finite differences are limited by their own truncation and rounding (about 1e-11 at this step).
+
+Independent reference (`ref.test_pnucp_deriv`): libcint `int1e_ippnucp` gives `<nabla p mu| V . p |nu>` (V of all
+charges, the electron gradient on the bra = minus the centre derivative) and `int1e_ipprinvp` with the rinv origin at
+charge `c` gives the same with `1/|r - C_c|`; the charge derivative of each charge's term follows from its own
+translational invariance, `dW^c/dC = -(dW^c/dA + dW^c/dB)`. Per atom `K`:
+`ref = -([mu on K] ip[mu nu] + [nu on K] ip[nu mu]) - sum_{c on K} q_c (iprv_c[mu nu] + iprv_c[nu mu])`. libcint takes
+`-|Z|` of every charge (g1e.c), so the charges there are positive integers. Largest deviation relative to max |ref|:
+water/def2-SVP and cc-pVTZ 8.3e-14, ammonia/def2-TZVP with a charge on a shell-less atom and a fixed one 2.3e-13
+(sph and cart); random contracted shells (up to 3 primitives, 2 contractions, exponents 0.08 to 60) for every la, lb
+<= 5, sph and cart: 1.5e-12 for la + lb <= 7 and 3.0e-9 above (cart la = 4, lb = 5). The latter is libcint's: its own
+translational sum of these reference matrices is up to 9.7e-10 there, ours 1e-15, and the 5-point difference of
+bite's `pnucp` agrees with bite at 5e-11 for the same shell pair classes. `pnucp_gradient` against the reference
+contracted with a random `D`: the same orders. 1, 3 and 8 threads give bit-identical results for both functions,
+and a subset of atoms in another order with repeats gives the same matrices bit for bit (benzene/def2-TZVP).
+`bite_pnucp_deriv_atoms` / `bite_pnucp_gradient` return the C++ results bit for bit (water/def2-SVP, with and without
+`charge_atom`) and reject what `bite_nuclear_deriv_atoms` / `bite_nuclear_gradient` reject.
 
 ### `ecp_hessian` and `ecp_deriv_atoms` (AKL007, 2026-12-11)
 

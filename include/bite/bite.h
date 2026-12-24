@@ -466,6 +466,20 @@ BITE_API int bite_multipole_deriv_atoms(const bite_basis* basis, const int64_t* 
                                             const double* origin, int order, const int64_t* atoms,
                                             int64_t natoms_list, double* out, int64_t nout,
                                             const bite_exec_options* opts);
+
+/* Derivatives of the spin-free X2C-1e integral W = sum_x <d_x mu | V_nuc | d_x nu> (bite_pnucp; bite/relativistic.hpp):
+ * bite_pnucp_deriv_atoms: out[k][x][mu][nu] = dW_mn/dR_{atoms[k],x}, arguments, layout, symmetry and checks of
+ * bite_nuclear_deriv_atoms. bite_pnucp_gradient: out[atom][xyz] = sum_mn D_mn dW_mn/dR_{atom,xyz}, arguments and
+ * checks of bite_nuclear_gradient. Functions and charges of an atom move together (charge_atom NULL: charge k on
+ * atom k; -1: fixed). omega is not used. Shells must have l <= 8. */
+BITE_API int bite_pnucp_deriv_atoms(const bite_basis* basis, const int64_t* shell_atom, int64_t natom,
+                                        int64_t ncharge, const double* charge, const double* xyz,
+                                        const int64_t* charge_atom, const int64_t* atoms, int64_t natoms_list,
+                                        double* out, int64_t nout, const bite_exec_options* opts);
+BITE_API int bite_pnucp_gradient(const bite_basis* basis, const int64_t* shell_atom, int64_t natom, int64_t ncharge,
+                                     const double* charge, const double* xyz, const int64_t* charge_atom,
+                                     const double* D, int64_t nD, double* out, int64_t nout,
+                                     const bite_exec_options* opts);
 /* Density-contracted gradient. Da and Db each hold nterm row-major nbf x nbf matrices.
  * cj and ck each hold nterm weights (or NULL with length zero for no contribution).
  * out[atom][xyz]; shell_atom[nshell] or NULL to use the basis's existing owners. */

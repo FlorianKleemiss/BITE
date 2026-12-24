@@ -30,6 +30,11 @@ How to find the commit you built against: the commit hash of the BITE checkout y
   on your side: nothing, unless you need the old bits: pass `Screening::off()` or threshold 0, which give the
   unscreened results bit for bit. DUSK (`src/cosx/cosx.cpp:477`) already passes its `integral_threshold` in these
   options, which is what issue #42 asked for.
+
+- New (BITE #45): `pnucp_deriv_atoms` and `pnucp_gradient` in `bite/relativistic.hpp` (C: `bite_pnucp_deriv_atoms`,
+  `bite_pnucp_gradient`), first derivatives of `pnucp` with the conventions of `nuclear_deriv_atoms` /
+  `nuclear_gradient`. Additions only; the code of `pnucp` itself is unchanged. What to change on your side: nothing.
+
 - `Engine` and `DerivEngine` reject a hand-built `ShellView` (one not taken from a `Basis`) whose exponent is zero,
   negative, NaN or infinite, or whose centre has a non-finite coordinate, when it is a cached shell: `a` and `b` of
   `coulomb(a,b,c)`, `coulomb(a,b,c,d)` and `overlap_3c` (both engines) and `a` of `Engine::coulomb(a,b)`, except `a` and
