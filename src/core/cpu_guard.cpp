@@ -94,12 +94,16 @@ const struct { unsigned bit; const char* name; } kNames[] = {
     {BITE_CPU_AVX512CD, "AVX512CD"}, {BITE_CPU_AVX512BW, "AVX512BW"}, {BITE_CPU_AVX512DQ, "AVX512DQ"},
     {BITE_CPU_AVX512VL, "AVX512VL"}};
 
-// Test hook: BITE_CPU_GUARD_TEST_HIDE=<hex mask> makes the guard behave as if the library were compiled for these
+// Test hook (only compiled in with -DBITE_CPU_GUARD_TEST_HOOK, CMake option BITE_CPU_GUARD_TEST_HOOK): BITE_CPU_GUARD_TEST_HIDE=<hex mask> makes the guard behave as if the library were compiled for these
 // features and the CPU lacked them (used by tests/unit/test_cpu_guard.cpp in a child process).
+#ifdef BITE_CPU_GUARD_TEST_HOOK
 unsigned test_hide() {
   const char* h = getenv("BITE_CPU_GUARD_TEST_HIDE");
   return h ? (unsigned)strtoul(h, nullptr, 16) : 0u;
 }
+#else
+unsigned test_hide() { return 0u; }  // production build: the environment variable is ignored
+#endif
 
 void guard() {
   const unsigned hide = test_hide();
@@ -138,11 +142,13 @@ unsigned bite_cpu_missing_features(unsigned required) {
 
 #ifdef BITE_GUARD_X86
 #if defined(_MSC_VER)
-// .CRT$XCU: the CRT calls it before main() / from the DLL entry; the /include keeps the linker from dropping it
+// .CRT$XCT, not .CRT$XCU: the CRT runs the C++ initialisers section by section in alphabetical order, and ordinary C++
+// globals (a consumer's, in a static link) live in .CRT$XCU. XCT sorts before XCU, so the guard runs first. The /include
+// keeps the linker from dropping the pointer.
 extern "C" {
 static void __cdecl bite_cpu_guard_init(void) { guard(); }
-#pragma section(".CRT$XCU", read)
-__declspec(allocate(".CRT$XCU")) void(__cdecl* bite_cpu_guard_init_p)(void) = bite_cpu_guard_init;
+#pragma section(".CRT$XCT", read)
+__declspec(allocate(".CRT$XCT")) void(__cdecl* bite_cpu_guard_init_p)(void) = bite_cpu_guard_init;
 }
 #pragma comment(linker, "/include:bite_cpu_guard_init_p")
 #else

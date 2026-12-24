@@ -35,7 +35,9 @@ How to find the commit you built against: the commit hash of the BITE checkout y
   `BITE_ARCH=x86-64-v3`/`native` or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) verifies CPU and OS support when it
   is loaded, before `main`, and on a mismatch prints one line to stderr (missing features, "rebuild with
   `-DBITE_ARCH=portable`") and `abort()`s, instead of dying with SIGILL somewhere later. There is no exception and no
-  status code: nothing of BITE can run before the check. Additions: `bite::cpu_supported()`, C `bite_cpu_supported()`.
+  status code. Every public-header entry point (`Basis`, `Engine`, `parse_gaussian94`, the C API, ...) pulls the guard
+  into a static link; internal-namespace functions (`bite::math::boys` ...) do not, so a program that links only
+  those without any public entry point is not checked (a shared library is always checked at load). Additions: `bite::cpu_supported()`, C `bite_cpu_supported()`.
 
 - `Engine` and `DerivEngine` reject a hand-built `ShellView` (one not taken from a `Basis`) whose exponent is zero,
   negative, NaN or infinite, or whose centre has a non-finite coordinate, when it is a cached shell: `a` and `b` of

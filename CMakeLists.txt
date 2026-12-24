@@ -59,6 +59,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x64|x86|i[3-6]86)$")
   endif()
   set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_guard.cpp" PROPERTIES COMPILE_OPTIONS "${_nofeat}")
 endif()
+# forced-fail hook of the guard (env var BITE_CPU_GUARD_TEST_HIDE): compiled in only for standalone test builds
+option(BITE_CPU_GUARD_TEST_HOOK "Honour BITE_CPU_GUARD_TEST_HIDE in the load-time CPU guard (tests only)" OFF)
+if(BITE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
+  set(BITE_CPU_GUARD_TEST_HOOK ON CACHE BOOL "" FORCE)
+endif()
+if(BITE_CPU_GUARD_TEST_HOOK)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_guard.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BITE_CPU_GUARD_TEST_HOOK)
+endif()
 
 # ---- optional libcint reference (another task provides this file) --------
 if(BITE_WITH_LIBCINT_REF AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcintRef.cmake")
@@ -75,6 +83,9 @@ if(BITE_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests"
     "${CMAKE_CURRENT_SOURCE_DIR}/reference")
+  if(BITE_CPU_GUARD_TEST_HOOK)
+    target_compile_definitions(bite_test_common INTERFACE BITE_CPU_GUARD_TEST_HOOK)
+  endif()
   target_compile_definitions(bite_test_common INTERFACE
     BITE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT BITE_CLANG_CL)

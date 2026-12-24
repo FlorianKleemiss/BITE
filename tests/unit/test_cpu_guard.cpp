@@ -23,7 +23,7 @@ TEST_CASE("cpu guard: this host has what the build was compiled for") {
   CHECK(bite_cpu_missing_features(0) == 0);
 }
 
-#if defined(__linux__)
+#if defined(__linux__) && defined(BITE_CPU_GUARD_TEST_HOOK)
 namespace {
 // runs this very executable with `--version` (the guard runs before main) and the hook environment; returns the wait
 // status and the combined output
