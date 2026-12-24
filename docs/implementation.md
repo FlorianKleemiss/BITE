@@ -108,7 +108,7 @@ $$n_\kappa = \Big[\sum_{p,q} c_{\kappa p} c_{\kappa q} \Big(\tfrac{2\sqrt{a_p a_
 
 the inverse norm of the contraction of normalised primitives. `Normalization::Raw` sets $N = n_\kappa = 1$.
 
-Source: `src/core/basis.cpp` lines 73–95
+Source: `src/core/basis.cpp` lines 77–99
 ```cpp
     // primitive normalisation
     std::vector<double> nprm(nprim, 1.0);
