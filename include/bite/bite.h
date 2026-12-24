@@ -135,7 +135,11 @@ typedef struct bite_exec_options {
   int64_t buffer_bytes; /* bite_build_jk: cap (bytes, >= 0) on the per-chunk accumulation buffers alive at a
                            time; at least one is always allowed; bite_coulomb_4c_hessian: cap on its derivative
                            pair views (built in phases over blocks of ket tiles if all do not fit; one tile and
-                           one bra pair always allowed); results do not depend on it */
+                           one bra pair always allowed); results do not depend on it;
+                           bite_coulomb_3c_deriv_atoms_mo / _half: cap on the work buffers (not the RSS: one atom's
+                           output block, <= 256 MiB of pair data and scratch come on top; a cap below one block is
+                           exceeded by it); results depend on it at rounding level (~1e-14), bit-identical only
+                           across thread counts; 2 GiB recommended there */
 } bite_exec_options;
 
 /* nthreads = 0, omega = 0, screening = BITE_SCREEN_RIGOROUS, threshold = 1e-14,

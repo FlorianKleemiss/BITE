@@ -570,8 +570,10 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   `b^{pi,x}_P = (pi|P)^x` (its first `nocc` rows of p are `(ij|P)^x`); unrestricted: one call per spin. One atom's
   block is large (all MOs x occupied: 282 MB for decane def2-SVP + jkfit), so an overload streams the blocks to a
   callback, one list entry at a time and in list order, on the calling thread. `ExecOptions::buffer_bytes` caps the
-  intermediate blocks and the atoms held per batch (default 4 GiB; the per-thread workspace cap of BITE #44 does not
-  cover these functions). Atom lists, omega, screening (rigorous: element bound times the coefficient weights of the
+  intermediate blocks and the atoms held per batch (default 4 GiB, which these functions fill; 2 GiB is the
+  recommended setting: decane 0.83 of the dense route's time at 1870 MiB; the cap bounds the work buffers, not the
+  RSS, and changes results at the rounding level only; the per-thread workspace cap of BITE #44 does not cover these
+  functions). Atom lists, omega, screening (rigorous: element bound times the coefficient weights of the
   shells) and the bit-identical results over thread counts follow the forms above. For all atoms of decane, the
   streamed call takes 0.78 of the time of the dense route (dense tensors, DUSK's transformations and per-atom
   assembly) at the default cap, which it fills (4.0 GiB peak against 3.6 GiB); with `buffer_bytes` = 512 MiB it takes

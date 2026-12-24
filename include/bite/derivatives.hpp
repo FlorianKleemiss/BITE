@@ -311,8 +311,11 @@ std::vector<double> coulomb_2c_deriv_atoms(const Basis& aux, std::span<const dou
 // Memory beyond out: R, Y and their products for a block of auxiliary shells (opt.buffer_bytes for the pointer form,
 // buffer_bytes / 2 plus the batch's output blocks for the streamed form; at least one auxiliary shell), the pair data
 // in phases of at most about 256 MiB, per-thread kernel scratch. The per-thread workspace cap of BITE #44
-// (workspace_bytes_max) does not cover these functions. Results are bit-identical for every thread count; buffer_bytes, the atom list and the
-// form change only the rounding (blocking of the products).
+// (workspace_bytes_max) does not cover these functions. buffer_bytes caps these work buffers, not the RSS (decane
+// def2-SVP + jkfit, all MOs x occupied: about 430 MiB at the smallest cap; a cap below one atom's output block is
+// exceeded by that block); the default 4 GiB is filled, 2 GiB is the recommended setting (decane: 0.83 of the dense
+// route's time at 1870 MiB, against 0.80 at 4044 MiB). Results are bit-identical for every thread count;
+// buffer_bytes, the atom list and the form change only the rounding (about 1e-14, blocking of the products).
 // Screening (opt.screening; Estimate is treated as Rigorous): a triple is dropped when the element bound of
 // coulomb_3c_deriv_bounds times a1[i] a2[j] + a1[j] a2[i] (i == j: a1[i] a2[i]) is below the threshold, with
 // a[s] = max_p sum_{mu in shell s} |c[mu][p]| (identity: 1); so each dropped triple changes each element by less than

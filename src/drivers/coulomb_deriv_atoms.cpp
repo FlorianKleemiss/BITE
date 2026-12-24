@@ -1088,6 +1088,9 @@ void coulomb_3c_deriv_atoms_mo(const Basis& orb, const Basis& aux, MOCoefficient
 }
 std::vector<double> coulomb_3c_deriv_atoms_mo(const Basis& orb, const Basis& aux, MOCoefficients c1,
                                               MOCoefficients c2, std::span<const int> atoms, const ExecOptions& opt) {
+  static constexpr const char* where = "bite::coulomb_3c_deriv_atoms_mo";
+  (void)side_of(c1, orb.nbf(), where, "c1");  // invalid_argument for a wrong nmo before the output is allocated
+  (void)side_of(c2, orb.nbf(), where, "c2");
   auto r = detail::result_buffer({atoms.size(), 3, c1.nmo, c2.nmo, aux.nbf()});
   coulomb_3c_deriv_atoms_mo(orb, aux, c1, c2, atoms, r.data(), opt);
   return r;
@@ -1107,6 +1110,7 @@ void coulomb_3c_deriv_atoms_half(const Basis& orb, const Basis& aux, MOCoefficie
 }
 std::vector<double> coulomb_3c_deriv_atoms_half(const Basis& orb, const Basis& aux, MOCoefficients c2,
                                                 std::span<const int> atoms, const ExecOptions& opt) {
+  (void)side_of(c2, orb.nbf(), "bite::coulomb_3c_deriv_atoms_half", "c2");  // before the output is allocated
   auto r = detail::result_buffer({atoms.size(), 3, orb.nbf(), c2.nmo, aux.nbf()});
   coulomb_3c_deriv_atoms_half(orb, aux, c2, atoms, r.data(), opt);
   return r;

@@ -438,6 +438,11 @@ TEST_CASE("coulomb_3c_deriv_atoms_mo: empty dimensions and argument errors") {
   CHECK(coulomb_3c_deriv_atoms_mo(o, x, mo(c1, 3), mo(c2, 2), std::vector<int>{}).empty());
   CHECK_THROWS_AS(coulomb_3c_deriv_atoms_mo(o, x, mo(c1, 4), mo(c2, 2), all), std::invalid_argument);
   CHECK_THROWS_AS(coulomb_3c_deriv_atoms_half(o, x, mo(c2, 3), all), std::invalid_argument);
+  // an absurd nmo is an argument error, not an allocation failure of the vector overloads
+  const std::size_t huge = std::size_t{1} << 62;
+  CHECK_THROWS_AS(coulomb_3c_deriv_atoms_mo(o, x, MOCoefficients{huge, c1}, mo(c2, 2), all), std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_deriv_atoms_mo(o, x, mo(c1, 3), MOCoefficients{huge, c2}, all), std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_deriv_atoms_half(o, x, MOCoefficients{huge, c2}, all), std::invalid_argument);
   CHECK_THROWS_AS(coulomb_3c_deriv_atoms_mo(o, xc, mo(c1, 3), mo(c2, 2), all), std::invalid_argument);
   CHECK_THROWS_AS(coulomb_3c_deriv_atoms_mo(o, x, mo(c1, 3), mo(c2, 2), std::vector<int>{0, -1}), std::invalid_argument);
   CHECK_THROWS_AS(coulomb_3c_deriv_atoms_mo(o, x, mo(c1, 3), mo(c2, 2), all,
