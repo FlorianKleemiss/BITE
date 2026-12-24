@@ -68,6 +68,43 @@ if(BITE_CPU_GUARD_TEST_HOOK)
   set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_guard.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BITE_CPU_GUARD_TEST_HOOK)
 endif()
 
+# ---- run-time AVX2 + FMA dispatch of the integral kernels (src/core/isa.hpp) ----
+# A portable x86-64 build compiles these kernel sources a second time as AVX2 + FMA copies (generated wrappers from
+# cmake/isa_avx2_tu.cpp.in: the source inside a target("avx2,fma") region, its functions in the inline namespace avx2)
+# and runs the copies on CPUs with AVX2 + FMA. Needs clang (the region is a `#pragma clang attribute`). Off for
+# x86-64-v3 / native and for a parent's -mavx2 -mfma (the kernels are AVX2 code already), MSVC / clang-cl and GCC.
+option(BITE_AVX2_DISPATCH "Portable x86-64 builds (clang): add AVX2 + FMA copies of the hot integral kernels, chosen at run time" ON)
+set(BITE_AVX2_DISPATCH_SOURCES
+  math/boys.cpp math/boys_simd.cpp math/boys_erfc.cpp
+  md/hermite_batch.cpp md/hermite_box.cpp md/hermite_scaled_batch.cpp
+  integrals/coulomb_2c3c.cpp integrals/coulomb_3c_batch.cpp integrals/coulomb_4c.cpp integrals/overlap_3c.cpp
+  integrals/deriv_fast_coulomb.cpp integrals/one_body_gh.cpp)
+set(BITE_AVX2_DISPATCH_ACTIVE OFF)
+set(_bite_portable_sse OFF)  # portable x86-64 build whose own flags give no AVX2 + FMA
+if(BITE_ARCH STREQUAL "portable" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$" AND NOT MSVC)
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("#if defined(__AVX2__) && defined(__FMA__)
+#error the build flags give AVX2 + FMA already
+#endif
+int main() { return 0; }" BITE_BASELINE_WITHOUT_AVX2)
+  if(BITE_BASELINE_WITHOUT_AVX2)
+    set(_bite_portable_sse ON)
+  endif()
+endif()
+if(BITE_AVX2_DISPATCH AND _bite_portable_sse AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set(BITE_AVX2_DISPATCH_ACTIVE ON)
+  foreach(_s IN LISTS BITE_AVX2_DISPATCH_SOURCES)
+    string(REGEX REPLACE "^.*/([^/]+)\\.cpp$" "\\1_avx2.cpp" _n "${_s}")
+    set(BITE_ISA_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/${_s}")
+    set(_g "${CMAKE_CURRENT_BINARY_DIR}/generated/isa_avx2/${_n}")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/isa_avx2_tu.cpp.in" "${_g}" @ONLY)
+    target_sources(bite PRIVATE "${_g}")
+    set_property(SOURCE "${_g}" APPEND PROPERTY COMPILE_DEFINITIONS BITE_ISA_AVX2_TU)
+  endforeach()
+  target_compile_definitions(bite PRIVATE BITE_AVX2_DISPATCH_ENABLED)
+  message(STATUS "BITE: run-time AVX2 + FMA dispatch of the integral kernels on (BITE_AVX2_DISPATCH)")
+endif()
+
 # ---- optional libcint reference (another task provides this file) --------
 if(BITE_WITH_LIBCINT_REF AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcintRef.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibcintRef.cmake")
@@ -130,13 +167,35 @@ if(BITE_BUILD_TESTS)
   endfunction()
 
   bite_add_test_exe(unit)
-  # the load-time CPU guard object must be free of AVX/BMI/AVX-512 code (disassembly check)
-  if(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  # the load-time CPU guard object must be free of AVX/BMI/AVX-512 code (disassembly check). Not under LTO / IPO:
+  # the objects are then LLVM bitcode or GIMPLE, which objdump cannot disassemble (the machine code exists only in
+  # the linked binary), so both checks below would fail without testing anything.
+  get_target_property(_bite_ipo bite INTERPROCEDURAL_OPTIMIZATION)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _bite_bt)
+  get_target_property(_bite_ipo_cfg bite INTERPROCEDURAL_OPTIMIZATION_${_bite_bt})
+  if(_bite_ipo OR _bite_ipo_cfg OR "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_bite_bt}}" MATCHES "-flto")
+    set(_bite_lto ON)
+    message(STATUS "BITE: LTO / IPO build: unit.cpu_guard_isa and unit.isa_dispatch_objs not registered (objdump cannot read bitcode objects)")
+  else()
+    set(_bite_lto OFF)
+  endif()
+  if(UNIX AND NOT APPLE AND NOT _bite_lto AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     find_program(BITE_OBJDUMP NAMES objdump llvm-objdump)
     if(BITE_OBJDUMP)
       add_test(NAME unit.cpu_guard_isa COMMAND ${CMAKE_COMMAND} -DOBJDUMP=${BITE_OBJDUMP}
         "-DOBJS=$<JOIN:$<TARGET_OBJECTS:bite>,|>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_guard_isa.cmake")
       set_tests_properties(unit.cpu_guard_isa PROPERTIES LABELS unit)
+      # portable builds: no VEX code outside the AVX2 copies of the dispatched kernels (src/core/isa.hpp)
+      if(_bite_portable_sse)
+        if(BITE_AVX2_DISPATCH_ACTIVE)
+          set(_disp 1)
+        else()
+          set(_disp 0)
+        endif()
+        add_test(NAME unit.isa_dispatch_objs COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/isa_dispatch_objs.sh"
+          ${BITE_OBJDUMP} ${_disp} "$<JOIN:$<TARGET_OBJECTS:bite>,|>")
+        set_tests_properties(unit.isa_dispatch_objs PROPERTIES LABELS unit)
+      endif()
     endif()
   endif()
   bite_add_test_exe(properties)

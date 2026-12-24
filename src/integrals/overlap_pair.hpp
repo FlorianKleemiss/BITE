@@ -23,6 +23,7 @@
 #include <cstddef>
 
 #include "bite/basis.hpp"
+#include "core/isa.hpp"
 #include "integrals/workspace.hpp"
 #include "md/gauss_hermite.hpp"
 
@@ -57,8 +58,10 @@ OverlapPairData make_overlap_pair_data(const ShellView& a, const ShellView& b, A
 /// (u, v) = xx, xy, xz, yy, yz, zz (kernel::overlap_hess / kinetic_hess). Kind 6: second derivatives of the
 /// multipoles (order 0..4, origin), out[21][ncomp][a][b]: AA (6, as kind 4), BB (6), AB (9, 3 u + v with u on A,
 /// v on B) (kernel::multipole_hess).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void one_body_gh(int kind, const ShellView& a, const ShellView& b, const double* origin, int order, Angular ang,
                  Workspace& ws, double* out);
+BITE_ISA_END
 
 namespace gh {
 

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "core/isa.hpp"
 #include "math/boys.hpp"
 #include "math/boys_erfc.hpp"
 #include "math/boys_simd.hpp"
@@ -205,8 +206,21 @@ void batch_store(int L, std::size_t n, double omega, double* R, std::size_t ldr,
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void hermite_r_batch(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
+                     const double* PCz, double omega, double* R, std::size_t ldr, double* scratch) noexcept;
+void hermite_r_batch_common_alpha(int L, std::size_t n, double alpha, const double* PCx, const double* PCy,
+                                  const double* PCz, double omega, double* R, std::size_t ldr,
+                                  double* scratch) noexcept;
+void hermite_r_batch_sum(int L, double alpha, const double* P, std::size_t n, const double* Cx, const double* Cy,
+                         const double* Cz, const double* w, double omega, double* Rsum, double* scratch) noexcept;
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void hermite_r_batch(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
                      const double* PCz, double omega, double* R, std::size_t ldr, double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_batch(L, n, alpha, PCx, PCy, PCz, omega, R, ldr, scratch));
   batch_store(L, n, omega, R, ldr, scratch, [&](BlockIn& in, std::size_t i0, int r) noexcept {
     for (int l = 0; l < kLanes; ++l) {
       const bool ok = l < r;
@@ -221,6 +235,7 @@ void hermite_r_batch(int L, std::size_t n, const double* alpha, const double* PC
 void hermite_r_batch_common_alpha(int L, std::size_t n, double alpha, const double* PCx, const double* PCy,
                                   const double* PCz, double omega, double* R, std::size_t ldr,
                                   double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_batch_common_alpha(L, n, alpha, PCx, PCy, PCz, omega, R, ldr, scratch));
   batch_store(L, n, omega, R, ldr, scratch, [&](BlockIn& in, std::size_t i0, int r) noexcept {
     for (int l = 0; l < kLanes; ++l) {
       const bool ok = l < r;
@@ -234,6 +249,7 @@ void hermite_r_batch_common_alpha(int L, std::size_t n, double alpha, const doub
 
 void hermite_r_batch_sum(int L, double alpha, const double* P, std::size_t n, const double* Cx, const double* Cy,
                          const double* Cz, const double* w, double omega, double* Rsum, double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_batch_sum(L, alpha, P, n, Cx, Cy, Cz, w, omega, Rsum, scratch));
   const int nh = nherm(L);
   double* buf0 = scratch;
   double* buf1 = scratch + sz(nh) * kLanes;
@@ -273,4 +289,5 @@ void hermite_r_batch_sum(int L, double alpha, const double* P, std::size_t n, co
   }
 }
 
+BITE_ISA_END
 }  // namespace bite::md

@@ -41,6 +41,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "core/isa.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/overlap_pair.hpp"
 #include "integrals/simd_exp.hpp"
@@ -194,7 +195,15 @@ constexpr std::array<Pass2Fn, 45> kPass2 = pass2_table(std::make_integer_sequenc
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies (core/isa.hpp)
+void overlap_3c(const OverlapPairData& ab, const ShellView& c, Workspace& ws, double* out);
+void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, Workspace& ws, double* out);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void overlap_3c(const OverlapPairData& ab, const ShellView& c, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(overlap_3c(ab, c, ws, out));
   check_l(c);
   const int la = ab.la, lb = ab.lb, lc = c.l;
   const bool sph = ab.ang == Angular::Spherical;
@@ -474,6 +483,7 @@ void overlap_3c(const OverlapPairData& ab, const ShellView& c, Workspace& ws, do
 }
 
 void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(overlap_3c(ab, cs, ws, out));
   const bool sph = ab.ang == Angular::Spherical;
   const std::size_t dab = sz(ab.ncontr_a * (sph ? nsph(ab.la) : ncart(ab.la))) *
                           sz(ab.ncontr_b * (sph ? nsph(ab.lb) : ncart(ab.lb)));
@@ -483,6 +493,7 @@ void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, Worksp
   }
 }
 
+BITE_ISA_END
 namespace {
 
 bool small_ket(const ShellView& c) noexcept { return c.l >= 0 && c.l <= 1 && c.nprim == 1 && c.ncontr == 1; }
@@ -539,7 +550,16 @@ void overlap_small_batch(const OverlapPairData& ab, std::span<const ShellView> c
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, std::size_t ld, Workspace& ws, double* out);
+void overlap_3c(const ShellView& a, const ShellView& b, const ShellView& c, Angular ang, Workspace& ws,
+                double* out);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, std::size_t ld, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(overlap_3c(ab, cs, ld, ws, out));
   const bool sph = ab.ang == Angular::Spherical;
   const auto rows = sz(ab.ncontr_a * (sph ? nsph(ab.la) : ncart(ab.la))) *
                     sz(ab.ncontr_b * (sph ? nsph(ab.lb) : ncart(ab.lb)));
@@ -575,10 +595,12 @@ void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, std::s
 
 void overlap_3c(const ShellView& a, const ShellView& b, const ShellView& c, Angular ang, Workspace& ws,
                 double* out) {
+  BITE_ISA_TRY_AVX2(overlap_3c(a, b, c, ang, ws, out));
   check_l(c);
   Workspace::Scope scope(ws);
   const OverlapPairData ab = make_overlap_pair_data(a, b, ang, ws);
   overlap_3c(ab, c, ws, out);
 }
 
+BITE_ISA_END
 }  // namespace bite::kernel

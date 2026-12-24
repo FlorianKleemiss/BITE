@@ -44,6 +44,12 @@ How to find the commit you built against: the commit hash of the BITE checkout y
   must pass `-DBITE_ARCH=x86-64-v3` or build with `-mavx2 -mfma` (the latter measured 0.98x, i.e. no loss); NoSpherA2
   already forces `portable`; standalone builds, CI scripts and benchmarks that rely on the default pass
   `-DBITE_ARCH=x86-64-v3` (verify and `ab.sh` already do). Results can differ in the last digits between the settings.
+  Since the AVX2 dispatch (issue #52 follow-up i52b, `BITE_AVX2_DISPATCH`, default `ON`) a portable build with clang
+  on x86-64 runs the hot integral kernels as AVX2 + FMA copies where the CPU has them: measured 0.992 of the
+  `x86-64-v3` time on the issue #52 cases (0.67 of a portable build without the copies; build_jk 0.99, derivative
+  suite 1.00), with the bits of an `x86-64-v3` build. The advice above still holds for GCC and MSVC builds, which get no copies,
+  and the environment variable `BITE_ISA=baseline` or `sse2` (new; an unknown value warns and selects them too)
+  selects the SSE2 kernels.
 - **Load-time CPU check.** A library compiled for AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE or AVX-512 (from
   `BITE_ARCH=x86-64-v3`/`native` or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) verifies CPU and OS support when it
   is loaded, before `main`, and on a mismatch prints one line to stderr (missing features, "rebuild with

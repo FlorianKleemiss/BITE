@@ -56,12 +56,15 @@
 
 #include <cstddef>
 
+#include "core/isa.hpp"
+
 namespace bite::math {
 
 /// Row stride of the 4-argument form: n rounded up to a multiple of 8.
 constexpr std::size_t boys_simd_padded(std::size_t n) noexcept { return (n + 7) & ~std::size_t{7}; }
 
 /// Compiled SIMD width (doubles per vector): 4 (AVX2), 2 (SSE2/NEON) or 1 (scalar build).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 int boys_simd_width() noexcept;
 
 /// F[m*boys_simd_padded(n) + i] = F_m(T[i]).
@@ -77,5 +80,6 @@ void boys_batch_simd_range(int mmin, int mmax, const double* T, std::size_t n, d
 /// above, identical except where the vector exp differs from std::exp by an ulp AND that changes
 /// a rounding in the upward recursion (not observed in the tests; the effect is <= 1 ulp).
 void boys_batch_simd_exact(int mmax, const double* T, std::size_t n, double* F, std::size_t ldf) noexcept;
+BITE_ISA_END
 
 }  // namespace bite::math

@@ -22,6 +22,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "core/isa.hpp"
 #include "integrals/deriv_kernels.hpp"
 #include "integrals/erfc_seeds.hpp"
 #include "math/boys.hpp"
@@ -665,17 +666,43 @@ void require(bool ok, const char* what) {
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void coulomb_2c_deriv(const ShellPairData& a, const ShellPairData& b, double omega, Workspace& ws, double* out);
+void coulomb_2c_deriv(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws, double* out);
+void coulomb_3c_deriv(const DerivPair& ab, const ShellPairData& c, double omega, unsigned mask, Workspace& ws,
+                      double* out);
+void coulomb_3c_deriv(const DerivPair& ab, const ShellView& c, double omega, unsigned mask, Workspace& ws,
+                      double* out);
+void coulomb_3c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, double omega, Angular ang,
+                      unsigned mask, Workspace& ws, double* out);
+void coulomb_4c_deriv(const DerivPair& ab, const DerivPair& cd, double omega, unsigned mask, Workspace& ws,
+                      double* out);
+void coulomb_4c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
+                      Angular ang, unsigned mask, Workspace& ws, double* out);
+ContractedBra contract_deriv_bra(const DerivPair& ab, const double* w, Workspace& ws);
+void coulomb_3c_deriv_contracted(const ContractedBra& cb, const ShellPairData& c, const double* cvec, double omega,
+                                 Workspace& ws, double g[3][3]);
+void nuclear_deriv_contracted(const ContractedBra& cb, std::span<const PointCharge> q, Workspace& ws,
+                              double gAB[2][3], double* gq);
+void nuclear_deriv_groups(const DerivPair& ab, std::span<const PointCharge> q, const int* group, int ngroup,
+                          bool with_all, Workspace& ws, double* dA, double* dC);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 // =================================================================================================
 // (a|b)
 // =================================================================================================
 
 void coulomb_2c_deriv(const ShellPairData& a, const ShellPairData& b, double omega, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_2c_deriv(a, b, omega, ws, out));
   const std::size_t blk = sz(a.ncontr_a) * sz(a.nfa) * sz(b.ncontr_a) * sz(b.nfa);
   core2(a, b, omega, ws, out);
   for (std::size_t e = 0; e < 3 * blk; ++e) out[3 * blk + e] = -out[e];
 }
 
 void coulomb_2c_deriv(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_2c_deriv(a, b, omega, ang, ws, out));
   if (a.l > deriv_max_l || b.l > deriv_max_l || a.l < 0 || b.l < 0)
     throw std::invalid_argument("bite::kernel::coulomb_2c_deriv: shell l outside [0, deriv_max_l]");
   Workspace::Scope scope(ws);
@@ -691,6 +718,7 @@ void coulomb_2c_deriv(const ShellView& a, const ShellView& b, double omega, Angu
 BITE_HOT_ALIGN
 void coulomb_3c_deriv(const DerivPair& ab, const ShellPairData& c, double omega, unsigned mask, Workspace& ws,
                       double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_deriv(ab, c, omega, mask, ws, out));
   mask &= 7u;
   if (!mask) return;
   // the C derivative is a Hermite shift of the bra index (no l+1 auxiliary), but the documented limit for
@@ -743,6 +771,7 @@ void coulomb_3c_deriv(const DerivPair& ab, const ShellPairData& c, double omega,
 
 void coulomb_3c_deriv(const DerivPair& ab, const ShellView& c, double omega, unsigned mask, Workspace& ws,
                       double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_deriv(ab, c, omega, mask, ws, out));
   // single-use entry: the auxiliary's one-centre data are built per call (DerivEngine::coulomb caches them per shell
   // since i71, backlog row 24); the seeds (Boys) and the Hermite -> AO products are per call in both
   Workspace::Scope scope(ws);
@@ -752,6 +781,7 @@ void coulomb_3c_deriv(const DerivPair& ab, const ShellView& c, double omega, uns
 
 void coulomb_3c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, double omega, Angular ang,
                       unsigned mask, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_deriv(a, b, c, omega, ang, mask, ws, out));
   mask &= 7u;
   unsigned need = 0;
   if (mask & kDerivA)
@@ -776,6 +806,7 @@ void coulomb_3c_deriv(const ShellView& a, const ShellView& b, const ShellView& c
 
 void coulomb_4c_deriv(const DerivPair& ab, const DerivPair& cd, double omega, unsigned mask, Workspace& ws,
                       double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_4c_deriv(ab, cd, omega, mask, ws, out));
   if (ab.ang != cd.ang) throw std::invalid_argument("bite::kernel: derivative pairs built for different Angular types");
   mask &= 15u;
   if (!mask) return;
@@ -854,6 +885,7 @@ void coulomb_4c_deriv(const DerivPair& ab, const DerivPair& cd, double omega, un
 
 void coulomb_4c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
                       Angular ang, unsigned mask, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_4c_deriv(a, b, c, d, omega, ang, mask, ws, out));
   mask &= 15u;
   const unsigned nab = (mask & kDerivA ? kPairNeedA : 0u) | (mask & kDerivB ? kPairNeedB : 0u);
   const unsigned ncd = (mask & kDerivC ? kPairNeedA : 0u) | (mask & kDerivD ? kPairNeedB : 0u);
@@ -1033,6 +1065,7 @@ void coulomb_3c_deriv_ket_contracted(const DerivPair& ab, const ShellPairData& c
 // =================================================================================================
 
 ContractedBra contract_deriv_bra(const DerivPair& ab, const double* w, Workspace& ws) {
+  BITE_ISA_TRY_AVX2(contract_deriv_bra(ab, w, ws));
   const ShellPairData* v = ab.da.E ? &ab.da : ab.dab.E ? &ab.dab : nullptr;
   require(v != nullptr, "bite::kernel::contract_deriv_bra: pair lacks the A derivative");
   const ShellPairData& B = ab.base;
@@ -1061,6 +1094,7 @@ ContractedBra contract_deriv_bra(const DerivPair& ab, const double* w, Workspace
 
 void coulomb_3c_deriv_contracted(const ContractedBra& cb, const ShellPairData& c, const double* cvec, double omega,
                                  Workspace& ws, double g[3][3]) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_deriv_contracted(cb, c, cvec, omega, ws, g));
   const ShellPairData& base = cb.pair->base;
   if (base.one_centre || !c.one_centre)
     throw std::invalid_argument("bite::kernel::coulomb_3c_deriv_contracted: expects a pair and a one-centre shell");
@@ -1157,6 +1191,7 @@ void coulomb_3c_deriv_contracted(const ContractedBra& cb, const ShellPairData& c
 //   dA:  E -> E^A (box(L+1));   dC_x: R_h -> -R_{h+e_x};   dB = -(dA + sum_C dC)   (A + B + all C = 0)
 void nuclear_deriv_contracted(const ContractedBra& cb, std::span<const PointCharge> q, Workspace& ws,
                               double gAB[2][3], double* gq) {
+  BITE_ISA_TRY_AVX2(nuclear_deriv_contracted(cb, q, ws, gAB, gq));
   const ShellPairData& base = cb.pair->base;
   const int npp = base.nprim, Lb = base.L, L1 = Lb + 1, nhb = base.nherm, nh1 = md::nherm(L1);
   if (npp == 0 || q.empty()) return;
@@ -1212,6 +1247,7 @@ void nuclear_deriv_contracted(const ContractedBra& cb, std::span<const PointChar
 //   other columns are, so a block does not depend on the grouping of the other charges.
 void nuclear_deriv_groups(const DerivPair& ab, std::span<const PointCharge> q, const int* group, int ngroup,
                           bool with_all, Workspace& ws, double* dA, double* dC) {
+  BITE_ISA_TRY_AVX2(nuclear_deriv_groups(ab, q, group, ngroup, with_all, ws, dA, dC));
   const ShellPairData& base = ab.base;
   const ShellPairData& d = ab.da;
   if (d.E == nullptr || base.E == nullptr)
@@ -1271,4 +1307,5 @@ void nuclear_deriv_groups(const DerivPair& ab, std::span<const PointCharge> q, c
     }
 }
 
+BITE_ISA_END
 }  // namespace bite::kernel

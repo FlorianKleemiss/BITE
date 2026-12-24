@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/isa.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/pair_data.hpp"
 #include "math/simd.hpp"
@@ -1558,8 +1559,35 @@ void jpot_run(const ShellPairData& ab, std::size_t nd, const double* coef, std::
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void coulomb_3c(const ShellPairData& ab, std::span<const ShellPairData* const> cs, const std::size_t* col_off,
+                std::size_t ldo, double omega, Workspace& ws, double* out);
+void hermite_density(const ShellPairData& ab, std::size_t nd, const double* Dp, std::size_t ldh, double* Dh);
+void hermite_apply(const ShellPairData& ab, std::size_t nd, const double* Vh, std::size_t ldh, double* Jrow);
+void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh, std::size_t ldh, const double* Dp,
+                      std::span<const ShellPairData* const> cs, const std::size_t* col_off, std::size_t ldg, double omega,
+                      Workspace& ws, double* gamma);
+JAuxSet make_jaux_set(std::span<const ShellPairData* const> cs, std::span<const std::size_t> col_off);
+void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh, std::size_t ldh, const double* Dp,
+                      const JAuxSet& set, std::span<const std::uint32_t> sel, std::size_t ldg, double omega,
+                      Workspace& ws, double* gamma);
+void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc, const JAuxSet& set,
+                     std::span<const std::uint32_t> sel, double omega, Workspace& ws, double* Vh, std::size_t ldh,
+                     double* Jrow);
+JCoefFold fold_jcoef(const JAuxSet& set, std::size_t nd, const double* coef, std::size_t ldc);
+void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc, const JAuxSet& set,
+                     const JCoefFold& fold, std::span<const std::uint32_t> sel, double omega, Workspace& ws, double* Vh,
+                     std::size_t ldh, double* Jrow);
+void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc,
+                     std::span<const ShellPairData* const> cs, const std::size_t* col_off, double omega, Workspace& ws,
+                     double* Vh, std::size_t ldh, double* Jrow);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void coulomb_3c(const ShellPairData& ab, std::span<const ShellPairData* const> cs, const std::size_t* col_off,
                 std::size_t ldo, double omega, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_3c(ab, cs, col_off, ldo, omega, ws, out));
   const int n = static_cast<int>(cs.size());
   if (n == 0) return;
   if (ab.one_centre)
@@ -1636,6 +1664,7 @@ void coulomb_3c(const ShellPairData& ab, std::span<const ShellPairData* const> c
 // =================================================================================================
 
 void hermite_density(const ShellPairData& ab, std::size_t nd, const double* Dp, std::size_t ldh, double* Dh) {
+  BITE_ISA_TRY_AVX2(hermite_density(ab, nd, Dp, ldh, Dh));
   const int nrows = ab.nrows, nrp = ab.nrows_pad, nk = ab.nprim * ab.nherm;
   for (std::size_t d = 0; d < nd; ++d) {
     const double* __restrict dp = Dp + d * sz(nrows);
@@ -1657,6 +1686,7 @@ void hermite_density(const ShellPairData& ab, std::size_t nd, const double* Dp, 
 }
 
 void hermite_apply(const ShellPairData& ab, std::size_t nd, const double* Vh, std::size_t ldh, double* Jrow) {
+  BITE_ISA_TRY_AVX2(hermite_apply(ab, nd, Vh, ldh, Jrow));
   const int nrows = ab.nrows, nrp = ab.nrows_pad, nk = ab.nprim * ab.nherm;
   for (std::size_t d = 0; d < nd; ++d) {
     const double* __restrict vh = Vh + d * ldh;
@@ -1673,6 +1703,7 @@ void hermite_apply(const ShellPairData& ab, std::size_t nd, const double* Vh, st
 void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh, std::size_t ldh, const double* Dp,
                       std::span<const ShellPairData* const> cs, const std::size_t* col_off, std::size_t ldg, double omega,
                       Workspace& ws, double* gamma) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_jdens(ab, nd, Dh, ldh, Dp, cs, col_off, ldg, omega, ws, gamma));
   if (cs.empty() || nd == 0) return;
   if (ab.one_centre)
     throw std::invalid_argument("bite::kernel::coulomb_3c_jdens: expects a two-centre pair and one-centre shells");
@@ -1683,6 +1714,7 @@ void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh,
 }
 
 JAuxSet make_jaux_set(std::span<const ShellPairData* const> cs, std::span<const std::size_t> col_off) {
+  BITE_ISA_TRY_AVX2(make_jaux_set(cs, col_off));
   if (col_off.size() != cs.size()) throw std::invalid_argument("bite::kernel::make_jaux_set: one offset per shell");
   JAuxSet s;
   const std::size_t n = cs.size();
@@ -1707,6 +1739,7 @@ JAuxSet make_jaux_set(std::span<const ShellPairData* const> cs, std::span<const 
 void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh, std::size_t ldh, const double* Dp,
                       const JAuxSet& set, std::span<const std::uint32_t> sel, std::size_t ldg, double omega,
                       Workspace& ws, double* gamma) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_jdens(ab, nd, Dh, ldh, Dp, set, sel, ldg, omega, ws, gamma));
   if (sel.empty() || nd == 0) return;
   if (ab.one_centre)
     throw std::invalid_argument("bite::kernel::coulomb_3c_jdens: expects a two-centre pair and one-centre shells");
@@ -1718,6 +1751,7 @@ void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh,
 void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc, const JAuxSet& set,
                      std::span<const std::uint32_t> sel, double omega, Workspace& ws, double* Vh, std::size_t ldh,
                      double* Jrow) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_jpot(ab, nd, coef, ldc, set, sel, omega, ws, Vh, ldh, Jrow));
   if (sel.empty() || nd == 0) return;
   if (ab.one_centre)
     throw std::invalid_argument("bite::kernel::coulomb_3c_jpot: expects a two-centre pair and one-centre shells");
@@ -1727,6 +1761,7 @@ void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef
 }
 
 JCoefFold fold_jcoef(const JAuxSet& set, std::size_t nd, const double* coef, std::size_t ldc) {
+  BITE_ISA_TRY_AVX2(fold_jcoef(set, nd, coef, ldc));
   JCoefFold F;
   const std::size_t n = set.size();
   F.nd = nd;
@@ -1757,6 +1792,7 @@ JCoefFold fold_jcoef(const JAuxSet& set, std::size_t nd, const double* coef, std
 void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc, const JAuxSet& set,
                      const JCoefFold& fold, std::span<const std::uint32_t> sel, double omega, Workspace& ws, double* Vh,
                      std::size_t ldh, double* Jrow) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_jpot(ab, nd, coef, ldc, set, fold, sel, omega, ws, Vh, ldh, Jrow));
   if (sel.empty() || nd == 0) return;
   if (ab.one_centre)
     throw std::invalid_argument("bite::kernel::coulomb_3c_jpot: expects a two-centre pair and one-centre shells");
@@ -1770,6 +1806,7 @@ void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef
 void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc,
                      std::span<const ShellPairData* const> cs, const std::size_t* col_off, double omega, Workspace& ws,
                      double* Vh, std::size_t ldh, double* Jrow) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_jpot(ab, nd, coef, ldc, cs, col_off, omega, ws, Vh, ldh, Jrow));
   if (cs.empty() || nd == 0) return;
   if (ab.one_centre)
     throw std::invalid_argument("bite::kernel::coulomb_3c_jpot: expects a two-centre pair and one-centre shells");
@@ -1779,4 +1816,5 @@ void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef
   jpot_run(ab, nd, coef, ldc, v, iota_sel(cs.size(), ws), cs.size(), omega, ws, Vh, ldh, Jrow);
 }
 
+BITE_ISA_END
 }  // namespace bite::kernel

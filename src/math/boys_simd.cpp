@@ -1,6 +1,7 @@
 ﻿// SIMD Boys function; see boys_simd.hpp for the contract and the algorithm.
 #include "math/boys_simd.hpp"
 
+#include "core/isa.hpp"
 #include "math/boys.hpp"
 #include "math/simd.hpp"
 
@@ -347,12 +348,27 @@ void run(int mmin, int mmax, const double* T, std::size_t n, double* F, std::siz
 
 }  // namespace
 
-int boys_simd_width() noexcept { return W; }
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+int boys_simd_width() noexcept;
+void boys_batch_simd(int mmax, const double* T, std::size_t n, double* F) noexcept;
+void boys_batch_simd(int mmax, const double* T, std::size_t n, double* F, std::size_t ldf) noexcept;
+void boys_batch_simd_range(int mmin, int mmax, const double* T, std::size_t n, double* F, std::size_t ldf) noexcept;
+void boys_batch_simd_exact(int mmax, const double* T, std::size_t n, double* F, std::size_t ldf) noexcept;
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
+int boys_simd_width() noexcept {
+  BITE_ISA_TRY_AVX2(boys_simd_width());
+  return W;
+}
 
 void boys_batch_simd(int mmax, const double* T, std::size_t n, double* F) noexcept {
+  BITE_ISA_TRY_AVX2(boys_batch_simd(mmax, T, n, F));
   boys_batch_simd(mmax, T, n, F, boys_simd_padded(n));
 }
 void boys_batch_simd(int mmax, const double* T, std::size_t n, double* F, std::size_t ldf) noexcept {
+  BITE_ISA_TRY_AVX2(boys_batch_simd(mmax, T, n, F, ldf));
 #if defined(__GNUC__) && !defined(__clang__) && BITE_SIMD_AVX2_GATHER
   // GCC's four-vector path costs more than a single vector for the short Taylor expansions.
   if (mmax <= 4) {
@@ -363,6 +379,7 @@ void boys_batch_simd(int mmax, const double* T, std::size_t n, double* F, std::s
   run<true>(0, mmax, T, n, F, ldf);
 }
 void boys_batch_simd_range(int mmin, int mmax, const double* T, std::size_t n, double* F, std::size_t ldf) noexcept {
+  BITE_ISA_TRY_AVX2(boys_batch_simd_range(mmin, mmax, T, n, F, ldf));
 #if defined(__GNUC__) && !defined(__clang__) && BITE_SIMD_AVX2_GATHER
   if (mmax <= 4) {
     run<true, 1>(mmin, mmax, T, n, F, ldf);
@@ -372,7 +389,9 @@ void boys_batch_simd_range(int mmin, int mmax, const double* T, std::size_t n, d
   run<true>(mmin, mmax, T, n, F, ldf);
 }
 void boys_batch_simd_exact(int mmax, const double* T, std::size_t n, double* F, std::size_t ldf) noexcept {
+  BITE_ISA_TRY_AVX2(boys_batch_simd_exact(mmax, T, n, F, ldf));
   run<false>(0, mmax, T, n, F, ldf);
 }
 
+BITE_ISA_END
 }  // namespace bite::math

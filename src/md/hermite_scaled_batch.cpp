@@ -8,6 +8,7 @@
 #include <cstring>
 #include <utility>
 
+#include "core/isa.hpp"
 #include "math/boys.hpp"
 #include "math/boys_simd.hpp"
 #include "math/simd.hpp"
@@ -252,22 +253,40 @@ void r_batch_scaled(int L, int m0, std::size_t n, const double* alpha, const dou
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void hermite_r_batch_scaled(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
+                            const double* PCz, const double* scale, double* R, std::size_t ldr,
+                            double* scratch) noexcept;
+void hermite_r_batch_scaled_sorted(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
+                                   const double* PCz, const double* scale, double* R, std::size_t ldr,
+                                   double* scratch) noexcept;
+void hermite_r_batch_scaled_sorted_m0(int L, int m0, std::size_t n, const double* alpha, const double* PCx,
+                                      const double* PCy, const double* PCz, const double* scale, double* R,
+                                      std::size_t ldr, double* scratch) noexcept;
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void hermite_r_batch_scaled(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
                             const double* PCz, const double* scale, double* R, std::size_t ldr,
                             double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_batch_scaled(L, n, alpha, PCx, PCy, PCz, scale, R, ldr, scratch));
   r_batch_scaled(L, 0, n, alpha, PCx, PCy, PCz, scale, R, ldr, scratch, false);
 }
 
 void hermite_r_batch_scaled_sorted(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
                                    const double* PCz, const double* scale, double* R, std::size_t ldr,
                                    double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_batch_scaled_sorted(L, n, alpha, PCx, PCy, PCz, scale, R, ldr, scratch));
   r_batch_scaled(L, 0, n, alpha, PCx, PCy, PCz, scale, R, ldr, scratch, true);
 }
 
 void hermite_r_batch_scaled_sorted_m0(int L, int m0, std::size_t n, const double* alpha, const double* PCx,
                                       const double* PCy, const double* PCz, const double* scale, double* R,
                                       std::size_t ldr, double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_batch_scaled_sorted_m0(L, m0, n, alpha, PCx, PCy, PCz, scale, R, ldr, scratch));
   r_batch_scaled(L, m0, n, alpha, PCx, PCy, PCz, scale, R, ldr, scratch, true);
 }
 
+BITE_ISA_END
 }  // namespace bite::md

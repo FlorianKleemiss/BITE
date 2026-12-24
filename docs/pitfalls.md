@@ -504,7 +504,12 @@ shells l ≤ 9 (an exception, not silent).
 Driver results are bit-identical across thread counts. This includes the density-fitting B tensor and
 fit coefficients on the Cholesky path (`properties.test_b_tensor` compares 1, 2, 3 and 8 threads with
 `memcmp`); on the eigen path of an ill-conditioned metric hold the metric thread count at one. Use a
-numerical tolerance when comparing builds or BLAS backends.
+numerical tolerance when comparing builds or BLAS backends. A portable clang build on x86-64 (the default
+`BITE_ARCH`) runs AVX2 + FMA copies of the integral kernels when the CPU has them (`BITE_AVX2_DISPATCH`): the
+same binary gives the bits of an `x86-64-v3` build on such a CPU and other last digits on a CPU without AVX2
+(Hessians up to about 5e-15, density-fitted gradients up to about 2e-12 relative to the largest element: the metric
+amplifies any rounding change). Set `BITE_ISA=baseline` (or `sse2`; an unknown value warns and also selects the
+baseline) to get the SSE2 results everywhere; the choice never changes within a process.
 
 ### R2. Threads and engines
 **From source.**

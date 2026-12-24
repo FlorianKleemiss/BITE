@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "core/isa.hpp"
 #include "integrals/erfc_seeds.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/pair_data.hpp"
@@ -67,7 +68,7 @@ inline void v4_store(double* p, v4d v) noexcept { std::memcpy(p, &v, sizeof v); 
 inline v4d v4_set1(double x) noexcept { return v4d{x, x, x, x}; }
 inline v4d v4_fma(v4d a, v4d b, v4d c) noexcept {
 #if defined(__clang__) && defined(__has_builtin)
-#if __has_builtin(__builtin_elementwise_fma) && (defined(__FMA__) || defined(__aarch64__))
+#if __has_builtin(__builtin_elementwise_fma) && (BITE_ISA_HW_FMA || defined(__aarch64__))
   return __builtin_elementwise_fma(a, b, c);
 #else
   return a * b + c;
@@ -613,9 +614,21 @@ void coulomb_sss(const ShellView& a, const ShellView& b, const ShellView& c, Ang
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void coulomb_2c(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws, double* out);
+void coulomb_2c(const ShellPairData& a, const ShellPairData& b, double omega, Workspace& ws, double* out);
+void coulomb_3c(const ShellView& a, const ShellView& b, const ShellView& c, double omega, Angular ang,
+                Workspace& ws, double* out);
+void coulomb_3c(const ShellPairData& ab, const ShellView& c, double omega, Workspace& ws, double* out);
+void coulomb_3c(const ShellPairData& ab, const ShellPairData& c, double omega, Workspace& ws, double* out);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 // ---- public entry points ------------------------------------------------------------------------
 
 void coulomb_2c(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_2c(a, b, omega, ang, ws, out));
   Workspace::Scope scope(ws);
   const ShellPairData da = make_one_centre_data(a, ang, ws);
   const ShellPairData db = make_one_centre_data(b, ang, ws);
@@ -623,12 +636,14 @@ void coulomb_2c(const ShellView& a, const ShellView& b, double omega, Angular an
 }
 
 void coulomb_2c(const ShellPairData& a, const ShellPairData& b, double omega, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_2c(a, b, omega, ws, out));
   coulomb_2c_core(a, b, omega, ws, out);
 }
 
 
 void coulomb_3c(const ShellView& a, const ShellView& b, const ShellView& c, double omega, Angular ang,
                 Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_3c(a, b, c, omega, ang, ws, out));
   if (a.l == 0 && b.l == 0 && c.l == 0 && a.ncontr == 1 && b.ncontr == 1 && c.ncontr == 1 && omega == 0.0) {
     coulomb_sss(a, b, c, ang, out);
     return;
@@ -685,13 +700,16 @@ void coulomb_3c(const ShellView& a, const ShellView& b, const ShellView& c, doub
 }
 
 void coulomb_3c(const ShellPairData& ab, const ShellView& c, double omega, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_3c(ab, c, omega, ws, out));
   Workspace::Scope scope(ws);
   const ShellPairData dc = make_one_centre_data(c, ab.ang, ws);
   coulomb_3c_core(ab, dc, omega, ws, out);
 }
 
 void coulomb_3c(const ShellPairData& ab, const ShellPairData& c, double omega, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_3c(ab, c, omega, ws, out));
   coulomb_3c_core(ab, c, omega, ws, out);
 }
 
+BITE_ISA_END
 }  // namespace bite::kernel

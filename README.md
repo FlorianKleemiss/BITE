@@ -158,6 +158,7 @@ used by the Windows and Linux MKL builds and has been verified on those systems.
 | `BITE_BLAS` | `NONE` `MKL` `ACCELERATE` `OPENBLAS` (Windows `MKL`, Linux `NONE`, macOS `ACCELERATE`; as a subproject `MKL` if the parent found MKL) | linear algebra of the density fitter; MKL is linked statically |
 | `BITE_ARCH` | `portable` `x86-64-v3` `native` (`portable` everywhere) | `portable`: no `-march`, BITE uses the flags of your build or parent project. `x86-64-v3` (opt-in, faster standalone) needs AVX2 + FMA; a library compiled with AVX2/FMA/AVX-512 from any source (this option, a parent's `-mavx2`, `-march=native`) checks the CPU when it is loaded (before `main`) and aborts with one clear message instead of SIGILL later |
 | `BITE_AVX512_DISPATCH` | `ON` | x86-64: AVX-512 copy of the `StoredJK` contraction kernels, chosen at run time (same results) |
+| `BITE_AVX2_DISPATCH` | `ON` | x86-64, clang, `portable`: AVX2 + FMA copies of the hot integral kernels, chosen at run time, so a portable build runs them at x86-64-v3 speed (and with its bits) where the CPU has AVX2 + FMA; `BITE_ISA=baseline` (or `sse2`) forces the SSE2 kernels |
 | `BITE_BUILD_SHARED` | `OFF` | shared library (`bite.dll`, `libbite.so`) |
 | `BITE_BUILD_TESTS` | `ON` (`OFF` as a subproject) | test suite |
 | `BITE_WITH_LIBCINT_REF` | `ON` on Windows, `OFF` elsewhere and as a subproject | comparison tests against libcint (test only) |

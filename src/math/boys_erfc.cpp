@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "core/isa.hpp"
 #include "integrals/simd_exp.hpp"
 #include "math/boys.hpp"
 #include "math/boys_simd.hpp"
@@ -213,18 +214,32 @@ void erfc_batch(int mmax, const double* T, const double* u, const double* w, dou
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void boys_erfc_batch(int mmax, const double* T, const double* u, const double* w, std::size_t n, double* G,
+                     std::size_t ldg) noexcept;
+void boys_erfc_batch_fixed(int mmax, const double* T, double u, double w, std::size_t n, double* G,
+                           std::size_t ldg) noexcept;
+void boys_erfc(int mmax, double T, double u, double w, double* G) noexcept;
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void boys_erfc_batch(int mmax, const double* T, const double* u, const double* w, std::size_t n, double* G,
                      std::size_t ldg) noexcept {
+  BITE_ISA_TRY_AVX2(boys_erfc_batch(mmax, T, u, w, n, G, ldg));
   erfc_batch<false>(mmax, T, u, w, 0.0, 0.0, n, G, ldg);
 }
 
 void boys_erfc_batch_fixed(int mmax, const double* T, double u, double w, std::size_t n, double* G,
                            std::size_t ldg) noexcept {
+  BITE_ISA_TRY_AVX2(boys_erfc_batch_fixed(mmax, T, u, w, n, G, ldg));
   erfc_batch<true>(mmax, T, nullptr, nullptr, u, w, n, G, ldg);
 }
 
 void boys_erfc(int mmax, double T, double u, double w, double* G) noexcept {
+  BITE_ISA_TRY_AVX2(boys_erfc(mmax, T, u, w, G));
   boys_erfc_batch(mmax, &T, &u, &w, 1, G, 1);
 }
 
+BITE_ISA_END
 }  // namespace bite::math

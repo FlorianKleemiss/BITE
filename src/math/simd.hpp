@@ -5,6 +5,9 @@
 //   build used in tests); otherwise: 4 with AVX/AVX2 (x86-64-v3), 2 with SSE2 or NEON
 //   (x86-64 baseline, ARM64), 1 elsewhere and with compilers lacking GNU vector extensions.
 //   AVX-512 is deliberately not used (width 8 only when forced; lowered to 2 x 256-bit).
+//   The AVX2 + FMA copies of the dispatched kernels (BITE_ISA_AVX2_TU, core/isa.hpp) are compiled with
+//   a target attribute instead of -mavx2 -mfma, which defines no __AVX__ / __FMA__: they get width 4,
+//   hardware FMA and the AVX2 gathers from that macro, i.e. the code of an x86-64-v3 build.
 //
 // Types: vd = W doubles, vi = W int64 lanes, vmask = comparison result (all-ones / zero lanes).
 // For W = 1 they are plain double / int64 / bool, so every routine written against this header
@@ -26,7 +29,9 @@
 #include <cstring>
 
 #if !defined(BITE_SIMD_WIDTH)
-#if !(defined(__clang__) || defined(__GNUC__))
+#if defined(BITE_ISA_AVX2_TU)
+#define BITE_SIMD_WIDTH 4
+#elif !(defined(__clang__) || defined(__GNUC__))
 #define BITE_SIMD_WIDTH 1
 #elif defined(__AVX__)
 #define BITE_SIMD_WIDTH 4
@@ -44,13 +49,14 @@
 #error "BITE_SIMD_WIDTH > 1 needs GNU vector extensions (clang or GCC)"
 #endif
 
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__aarch64__) || defined(_M_ARM64)
+#if defined(BITE_ISA_AVX2_TU) || defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__aarch64__) || \
+    defined(_M_ARM64)
 #define BITE_SIMD_HW_FMA 1
 #else
 #define BITE_SIMD_HW_FMA 0
 #endif
 
-#if BITE_SIMD_WIDTH == 4 && defined(__AVX2__)
+#if BITE_SIMD_WIDTH == 4 && (defined(__AVX2__) || defined(BITE_ISA_AVX2_TU))
 #include <immintrin.h>
 #define BITE_SIMD_AVX2_GATHER 1
 #else
