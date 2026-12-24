@@ -2877,6 +2877,27 @@ One Slurm job, three builds of the same tree (899a0d7 + this change; MKL + Intel
 - Code: `libbite.a` text 6.66 MB (pnd) -> 7.89 MB (pd), +1.22 MB (+18 %); v3 5.90 MB. The x86-64-v3 objects of the
   twelve sources are instruction for instruction those of #52 (no dispatch code in AVX2 builds).
 
+## AKL002 / AKL006, 2026-12-24: `coulomb_4c_hessian` with one fused, density-contracted kernel call per quartet (W52 Q13, backlog row 29 c)
+
+DUSK-like cases `scf/hess4c dusk coulomb_4c_hessian <system> <n>t` (`bench/scf_cases_hess4c.hpp`: one term, Da = Db =
+core-Hamiltonian density, cj = 1/2, ck = -0.05 as DUSK's RKS B3LYP exact-K Hessian, default options), `ab.sh
+w52-q13-4c-hess-base w52-q13-4c-hess scf --threads 16 --n 10 --quick`, exclusive nodes AKL002G (heptane) and AKL006 (decane), both Xeon Platinum 8160,
+`bench/20261224-193227-q13-heptane`, `bench/20261224-194809-q13-decane`. New / old, minimum time per round, geometric mean with
+95 % t-interval; old = 709ee3f plus the bench cases.
+
+| system | 1 thread | 16 threads | old time 1 / 16 threads |
+|---|---|---|---|
+| heptane def2-SVP (178 functions) | 0.920 [0.905, 0.935] | 0.894 [0.888, 0.900] | 46.8 s / 3.52 s |
+| decane def2-SVP (250 functions) | 0.900 [0.895, 0.905] | 0.887 [0.883, 0.892] | 130.5 s / 9.82 s |
+
+Profile before (gperftools, heptane, 1 thread, Slurm): the GEMM tiles of the three `coulomb_4c_core` calls per
+quartet (`fma_exact` / `set1` inlined there 28 %, `gemm1_tile` 13 % and more, `gemm_tile` 8.5 %), `reduce_deriv_block*`
+9.3 %, `coulomb_4c_core` itself 6.8 %; Boys / R about 2 %. 16 threads run 13.3 times faster than 1 (old code, times
+above), so the work distribution was left alone. The fused call has about a third of the
+flops (estimate over the propane quartets: 8.2 against 24.5 GFMA), but small classes are set-up bound, so the gain
+is 8-11 %. Output: largest deviation from the old code 5.6e-13 absolute (1.7e-14 of the largest element, heptane;
+decane 4.7e-13, 9.0e-15), identical for 1 and 16 threads (memcmp, one density per process). Screening unchanged.
+
 ## AKL002, 2026-12-24: `multipole_hessian` work distribution (BITE #43 follow-up, backlog row 38)
 
 `bench/scf_cases_mphess.hpp` (new), origin (0.3, -0.2, 0.1), `ab.sh w52-q5-base w52-q5-multipole-par scf --filter mphess

@@ -78,7 +78,7 @@ set(BITE_AVX2_DISPATCH_SOURCES
   math/boys.cpp math/boys_simd.cpp math/boys_erfc.cpp
   md/hermite_batch.cpp md/hermite_box.cpp md/hermite_scaled_batch.cpp
   integrals/coulomb_2c3c.cpp integrals/coulomb_3c_batch.cpp integrals/coulomb_4c.cpp integrals/overlap_3c.cpp
-  integrals/deriv_fast_coulomb.cpp integrals/one_body_gh.cpp)
+  integrals/deriv_fast_coulomb.cpp integrals/one_body_gh.cpp integrals/hess_4c_contract.cpp)
 set(BITE_AVX2_DISPATCH_ACTIVE OFF)
 set(_bite_portable_sse OFF)  # portable x86-64 build whose own flags give no AVX2 + FMA
 if(BITE_ARCH STREQUAL "portable" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$" AND NOT MSVC)

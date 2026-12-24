@@ -233,6 +233,82 @@ Run run(const Basis& b, const Terms& t, const ExecOptions& o) {
 
 }  // namespace
 
+TEST_CASE("contract_coulomb_4c_hess equals contract_coulomb_4c_deriv / deriv2 on the same views (every quartet)") {
+  // synthetic l <= 3 (general contractions, two atoms at one point), every ordered shell quartet, random weights,
+  // the blocks of the driver: generic (d2|base) (d1|da) (base|daa), bra on one atom (base|d2), ket (d2|base)
+  for (const Angular ang : {Angular::Spherical, Angular::Cartesian}) {
+    const Basis b = synthetic(ang, 3);
+    const std::size_t ns = b.nshell();
+    kernel::Workspace ws, pws;
+    constexpr unsigned need = kernel::kHessNeedA | kernel::kHessNeedAA | kernel::kHessNeedD1 | kernel::kHessNeedD2;
+    std::vector<kernel::HessPair> hp(ns * ns), hm(ns * ns);  // views [comp][row] and component-minor
+    for (std::size_t i = 0; i < ns; ++i)
+      for (std::size_t j = 0; j < ns; ++j) {
+        hp[i * ns + j] = kernel::make_hess_pair(b.shell(i), b.shell(j), ang, need, pws);
+        hm[i * ns + j] = kernel::make_hess_pair(b.shell(i), b.shell(j), ang, need | kernel::kHessCompMinor, pws);
+      }
+    for (const double omega : {0.0, 0.3, -0.3}) {
+      double worst = 0.0;
+      std::size_t nq = 0;
+      unsigned seed = 7;
+      for (std::size_t P = 0; P < ns * ns; ++P)
+        for (std::size_t Q = 0; Q < ns * ns; ++Q) {
+          const kernel::HessPair &ab = hp[P], &cd = hp[Q], &am = hm[P], &cm = hm[Q];
+          const std::size_t nw = static_cast<std::size_t>(ab.base.nrows) * static_cast<std::size_t>(cd.base.nrows);
+          const Vec w = random_vector(nw, seed++);
+          kernel::Workspace::Scope sc(ws);
+          double r21[21], r18[18], r6[6], k21[21], n21[21], n18[18], n6[6], m21[21], c21[21], c18[18], c6[6], q21[21];
+          kernel::contract_coulomb_4c_deriv(ab.d2, cd.base, omega, ws, w.data(), 21, true, r21);
+          kernel::contract_coulomb_4c_deriv2(ab.d1, cd.da, omega, ws, w.data(), 6, 3, r18);
+          kernel::contract_coulomb_4c_deriv(ab.base, cd.daa, omega, ws, w.data(), 6, false, r6);
+          kernel::contract_coulomb_4c_deriv(ab.base, cd.d2, omega, ws, w.data(), 21, false, k21);
+          const kernel::Hess4cBlock g[3] = {
+              {&ab.d2, 21, &cd.base, 1, n21}, {&ab.d1, 6, &cd.da, 3, n18}, {&ab.base, 1, &cd.daa, 6, n6}};
+          kernel::contract_coulomb_4c_hess(ab.base, cd.base, omega, ws, w.data(), g, 3);
+          const kernel::Hess4cBlock k1{&ab.base, 1, &cd.d2, 21, m21};
+          kernel::contract_coulomb_4c_hess(ab.base, cd.base, omega, ws, w.data(), &k1, 1);
+          // component-minor views (the driver's layout)
+          const kernel::Hess4cBlock gm[3] = {{&am.d2, 21, &cm.base, 1, c21, true, true},
+                                             {&am.d1, 6, &cm.da, 3, c18, true, true},
+                                             {&am.base, 1, &cm.daa, 6, c6, true, true}};
+          kernel::contract_coulomb_4c_hess(am.base, cm.base, omega, ws, w.data(), gm, 3);
+          const kernel::Hess4cBlock km{&am.base, 1, &cm.d2, 21, q21, true, true};
+          kernel::contract_coulomb_4c_hess(am.base, cm.base, omega, ws, w.data(), &km, 1);
+          double scale = 0.0, dev = 0.0;
+          auto cmp = [&](const double* x, const double* y, int n) {
+            for (int e = 0; e < n; ++e) {
+              scale = std::max(scale, std::fabs(y[e]));
+              dev = std::max(dev, std::fabs(x[e] - y[e]));
+            }
+          };
+          cmp(n21, r21, 21);
+          cmp(n18, r18, 18);
+          cmp(n6, r6, 6);
+          cmp(m21, k21, 21);
+          cmp(c21, r21, 21);
+          cmp(c18, r18, 18);
+          cmp(c6, r6, 6);
+          cmp(q21, k21, 21);
+          // the ket block alone equals the same block of the three-block call (one block or several: same values)
+          double a21[21];
+          const kernel::Hess4cBlock a1{&ab.d2, 21, &cd.base, 1, a21};
+          kernel::contract_coulomb_4c_hess(ab.base, cd.base, omega, ws, w.data(), &a1, 1);
+          CHECK(std::memcmp(a21, n21, sizeof a21) == 0);
+          if (scale > 0.0) worst = std::max(worst, dev / scale);
+          ++nq;
+        }
+      MESSAGE(tag(ang) << " omega " << omega << ": " << nq << " quartets, max |new - old| / max |old| per quartet = "
+                       << worst);
+      CHECK(worst <= 1e-12);
+    }
+    // a view whose rows do not match its plain pair is refused
+    double o[21];
+    const kernel::Hess4cBlock bad{&hp[0].d2, 20, &hp[0].base, 1, o};
+    CHECK_THROWS_AS(kernel::contract_coulomb_4c_hess(hp[0].base, hp[0].base, 0.0, ws, o, &bad, 1),
+                    std::invalid_argument);
+  }
+}
+
 TEST_CASE("coulomb_4c_hessian vs 5-point FD of coulomb_4c_gradient: water def2-SVP, J / K / J+K, omega 0 / +-0.3") {
   const auto atoms = water();
   for (const Angular ang : {Angular::Spherical, Angular::Cartesian}) {

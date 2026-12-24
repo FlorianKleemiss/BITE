@@ -217,8 +217,9 @@ void weights_to_cart(Angular ang, int la, int lb, const double* w, std::size_t w
 }
 
 // Block view of set s: E[k][h][comp * nr + row], h in box(L + order), rows padded to round4(ncomp nr).
+// cm: component-minor rows (row r of component e at r * ncomp + e; kHessCompMinor)
 ShellPairData build_view(const ShellPairData& B, const ShellView& a, const ShellView& b, Angular ang, SetId s,
-                         Workspace& ws) {
+                         Workspace& ws, bool cm = false) {
   const CompSet& cs = kSets[s];
   const int la = a.l, lb = b.l, Lo = la + lb + cs.order, nh = md::nherm(Lo);
   const int nr = B.nrows, nrp = round4(cs.n * nr), npp = B.nprim;
@@ -295,9 +296,14 @@ ShellPairData build_view(const ShellPairData& B, const ShellView& a, const Shell
           for (int kb = 0; kb < kcb; ++kb) {
             const double w = wa * b.coefs[sz(kb) * sz(b.nprim) + sz(ib)];
             for (int fa = 0; fa < nfa; ++fa) {
-              double* d = row + sz(e) * sz(nr) + ((sz(ka) * sz(nfa) + sz(fa)) * sz(kcb) + sz(kb)) * sz(nfb);
+              const std::size_t r0 = ((sz(ka) * sz(nfa) + sz(fa)) * sz(kcb) + sz(kb)) * sz(nfb);
               const double* sr = src + sz(fa) * sz(nfb);
-              for (int fb = 0; fb < nfb; ++fb) d[fb] = w * sr[fb];
+              if (cm) {
+                for (int fb = 0; fb < nfb; ++fb) row[(r0 + sz(fb)) * sz(cs.n) + sz(e)] = w * sr[fb];
+              } else {
+                double* d = row + sz(e) * sz(nr) + r0;
+                for (int fb = 0; fb < nfb; ++fb) d[fb] = w * sr[fb];
+              }
             }
           }
         }
@@ -318,13 +324,15 @@ HessPair make_hess_pair(const ShellView& a, const ShellView& b, Angular ang, uns
   p.b = b;
   p.base = make_shell_pair_data(a, b, ang, ws);
   p.built = need & (kHessNeedAll | kHessNeedD1 | kHessNeedD2);
-  if (need & kHessNeedA) p.da = build_view(p.base, a, b, ang, kSetA, ws);
-  if (need & kHessNeedB) p.db = build_view(p.base, a, b, ang, kSetB, ws);
-  if (need & kHessNeedAA) p.daa = build_view(p.base, a, b, ang, kSetAA, ws);
-  if (need & kHessNeedAB) p.dab = build_view(p.base, a, b, ang, kSetAB, ws);
-  if (need & kHessNeedBB) p.dbb = build_view(p.base, a, b, ang, kSetBB, ws);
-  if (need & kHessNeedD1) p.d1 = build_view(p.base, a, b, ang, kSetD1, ws);
-  if (need & kHessNeedD2) p.d2 = build_view(p.base, a, b, ang, kSetD2, ws);
+  const bool cm = (need & kHessCompMinor) != 0;
+  p.comp_minor = cm;
+  if (need & kHessNeedA) p.da = build_view(p.base, a, b, ang, kSetA, ws, cm);
+  if (need & kHessNeedB) p.db = build_view(p.base, a, b, ang, kSetB, ws, cm);
+  if (need & kHessNeedAA) p.daa = build_view(p.base, a, b, ang, kSetAA, ws, cm);
+  if (need & kHessNeedAB) p.dab = build_view(p.base, a, b, ang, kSetAB, ws, cm);
+  if (need & kHessNeedBB) p.dbb = build_view(p.base, a, b, ang, kSetBB, ws, cm);
+  if (need & kHessNeedD1) p.d1 = build_view(p.base, a, b, ang, kSetD1, ws, cm);
+  if (need & kHessNeedD2) p.d2 = build_view(p.base, a, b, ang, kSetD2, ws, cm);
   return p;
 }
 

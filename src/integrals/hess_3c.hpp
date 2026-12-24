@@ -46,7 +46,10 @@ enum : unsigned {
   kHessNeedBB = 16u, ///< dbb: L + 2, 6 components as daa
   kHessNeedAll = 31u,  ///< the five views above (coulomb_3c_hess)
   kHessNeedD1 = 32u,   ///< d1: L + 1, rows [A x, y, z | B x, y, z][row] (6; four-centre class, hess_4c.hpp)
-  kHessNeedD2 = 64u    ///< d2: L + 2, rows [AA (6, kHessComp) | AB (9, 3 x + y) | BB (6)][row] (21; hess_4c.hpp)
+  kHessNeedD2 = 64u,   ///< d2: L + 2, rows [AA (6, kHessComp) | AB (9, 3 x + y) | BB (6)][row] (21; hess_4c.hpp)
+  /// layout flag, not a view: every derivative view with component-minor rows [row][comp] instead of
+  /// [comp][row] (HessPair::comp_minor; read only by contract_coulomb_4c_hess, which is told per view)
+  kHessCompMinor = 128u
 };
 
 /// Second-derivative pair: ordinary pair data (with E) and the requested derivative views (Eu / wc / E1 null).
@@ -57,6 +60,7 @@ struct HessPair {
   ShellPairData da{}, db{}, daa{}, dab{}, dbb{};
   ShellPairData d1{}, d2{};
   ShellView a{}, b{};
+  bool comp_minor = false;  ///< derivative views built with kHessCompMinor (rows [row][comp])
 };
 /// Arrays live in ws (lifetime rules of ShellPairData). Both shells must have l <= hess_max_l
 /// (std::invalid_argument otherwise). Memory per view: nprim x nherm(L + order) x round4(ncomp x nrows) doubles

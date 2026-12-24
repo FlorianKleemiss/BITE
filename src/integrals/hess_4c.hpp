@@ -10,11 +10,13 @@
 // limits are those of the views (hess_3c.hpp; shells l <= hess_max_l) and of coulomb_4c (la + lb + lc + ld + 2 <= 40,
 // always true for l <= 8).
 //
-// The density-contracted driver (coulomb_4c_hessian, src/drivers/jk_hessian.cpp) uses the same calls through
-// contract_coulomb_4c_deriv / contract_coulomb_4c_deriv2 (kernels.hpp) with ket views da / daa where one ket centre
-// is enough, and translational invariance for the fourth centre.
+// The density-contracted driver (coulomb_4c_hessian, src/drivers/jk_hessian.cpp) uses the same blocks with ket views
+// da / daa where one ket centre is enough, and translational invariance for the fourth centre, through
+// contract_coulomb_4c_hess (hess_4c_contract.cpp): all blocks of a quartet in one call, one R evaluation per
+// primitive quartet, the weights taken into one pair's Hermite expansion before the other (no integral block formed).
 #pragma once
 
+#include "core/isa.hpp"
 #include "integrals/hess_3c.hpp"
 #include "integrals/pair_data.hpp"
 #include "integrals/workspace.hpp"
@@ -43,5 +45,30 @@ inline constexpr int kHess4cOff[4][4] = {
 /// Every block of d^2 (ab|cd) computed directly (no translational invariance): reference / block form. Both pairs
 /// need the views kHessNeedD1 | kHessNeedD2 (std::logic_error otherwise), same Angular. out[78][a][b][c][d].
 void coulomb_4c_hess(const HessPair& ab, const HessPair& cd, double omega, Workspace& ws, double* out);
+
+/// One block of contract_coulomb_4c_hess: component views bra (nb components, rows [cb][ab], or [ab][cb] if bra_cm)
+/// of the pair ab and ket (nk components, rows [ck][cd], or [cd][ck] if ket_cm) of cd, both built from the plain pair
+/// data passed with them (same primitive pairs, make_hess_pair; *_cm: kHessCompMinor), and out[nb * nk].
+/// Component-minor views are the fast layout (register-tiled accumulation).
+struct Hess4cBlock {
+  const ShellPairData* bra = nullptr;
+  int nb = 1;
+  const ShellPairData* ket = nullptr;
+  int nk = 1;
+  double* out = nullptr;
+  bool bra_cm = false, ket_cm = false;
+};
+inline constexpr int kMaxHess4cBlocks = 4;
+
+/// Density-contracted second-derivative blocks of one quartet: for every block
+///   out[cb * nk + ck] = sum_{ab, cd} w[ab][cd] (ab|cd)[cb ab][ck cd]
+/// (the values of contract_coulomb_4c_deriv2 / contract_coulomb_4c_deriv on the same views up to rounding; no
+/// primitive-quartet screening). ab, cd: the plain pair data (rows ab, cd of w); 0 <= nblk <= kMaxHess4cBlocks.
+/// std::invalid_argument if a view does not match its plain pair (rows, primitive pairs) or the total L of a block
+/// exceeds 40. The result depends only on the arguments (not on the thread or the workspace state).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
+void contract_coulomb_4c_hess(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
+                              const double* w, const Hess4cBlock* blk, int nblk);
+BITE_ISA_END
 
 }  // namespace bite::kernel
