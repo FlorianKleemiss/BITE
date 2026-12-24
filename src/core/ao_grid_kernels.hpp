@@ -39,6 +39,7 @@ struct Work {
     T* data() const noexcept { return p; }
   };
   Ptr<simd::vd> radial, obuf, ecache;
+  Ptr<const ShellView> views;  // the shells of the list, in list order
   Ptr<const int> eplan;
   Ptr<const unsigned char> sreuse;
   std::size_t nslot;
@@ -549,10 +550,11 @@ BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, 
   const std::size_t plane = npts * nbf_out;
   auto& radial = work.radial;  // R0, R1, R2 (R3, R4) per contraction
   auto& obuf = work.obuf;      // [comp][column] of one batch
+  const ShellView* const views = work.views.data();
   const int* const eplan = work.eplan.data();
   const unsigned char* const sreuse = work.sreuse.data();
   vd* const ecache = work.ecache.data();
-  const vd zero = simd::set1(0.0);
+  const vd zero = simd::set1(0.0), ezero = simd::set1(kernel::kExpNegZero);
 
   for (std::size_t g0 = 0; g0 < npts; g0 += W) {
     const int nv = static_cast<int>(std::min<std::size_t>(W, npts - g0));
@@ -573,17 +575,20 @@ BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, 
     std::size_t col = 0;
     const int* ep = eplan;  // reuse plan of the primitives of shell s
     for (std::size_t s = 0; s < nsh; ++s) {
-      const ShellView sh = basis.shell(shells ? shells[s] : s);
+      const ShellView& sh = views[s];
       const vd x = X - simd::set1(sh.center[0]), y = Y - simd::set1(sh.center[1]), z = Z - simd::set1(sh.center[2]);
       const vd r2 = x * x + y * y + z * z;
 
       // radial sums; exp_of(p, a) gives exp(-a r^2) of primitive p, computed or taken from ecache
       vd* R = radial.data();
       std::fill(R, R + kNr<D> * sh.ncontr, zero);
+      // exp_of(p, arg, e) returns false when exp(-arg) is +0 in every lane (kExpNegZero): the primitive then adds +0 or
+      // -0 to the sums, which never changes them (they start at +0 and cannot become -0), so it is skipped
       const auto radial_sums = [&](auto exp_of) BITE_LAMBDA_INLINE {
         for (int p = 0; p < sh.nprim; ++p) {
           const double a = sh.exps[p];
-          const vd e = exp_of(p, a);
+          vd e;
+          if (!exp_of(p, simd::set1(a) * r2, e)) continue;
           if constexpr (D == 0) {
             for (int k = 0; k < sh.ncontr; ++k) R[3 * k] += simd::set1(sh.coefs[k * sh.nprim + p]) * e;
           } else if constexpr (D >= 4) {  // R0 .. R3 as for deriv 3, R4 = sum c (16 a^4) e
@@ -620,15 +625,26 @@ BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, 
       };
       // shells without repeated primitives keep the plain loop (no per-primitive branch)
       if (Reuse && sreuse[s]) {
-        radial_sums([&](int p, double a) BITE_LAMBDA_INLINE {
+        radial_sums([&](int p, vd arg, vd& e) BITE_LAMBDA_INLINE {
           const int code = ep[p];
-          if (code & 1) return ecache[(code >> 1) - 1];
-          const vd e = kernel::exp_neg(simd::set1(a) * r2);
+          if (code & 1) {
+            e = ecache[(code >> 1) - 1];
+            return true;
+          }
+          if (simd::all(simd::gt(arg, ezero))) {
+            if (code != 0) ecache[(code >> 1) - 1] = zero;
+            return false;
+          }
+          e = kernel::exp_neg(arg);
           if (code != 0) ecache[(code >> 1) - 1] = e;
-          return e;
+          return true;
         });
       } else {
-        radial_sums([&](int, double a) BITE_LAMBDA_INLINE { return kernel::exp_neg(simd::set1(a) * r2); });
+        radial_sums([&](int, vd arg, vd& e) BITE_LAMBDA_INLINE {
+          if (simd::all(simd::gt(arg, ezero))) return false;
+          e = kernel::exp_neg(arg);
+          return true;
+        });
       }
 
       // angular polynomial, its derivatives, cart->sph and the output of every contraction

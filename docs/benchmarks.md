@@ -2840,3 +2840,19 @@ of 8 and 64 points, 4000-point contract, dD 1.020); a rerun of every `contract` 
 (n = 12, `bench/20261224-051516-i46-contract`) found 39 of 40 no difference, the one flagged an untouched StoredJK
 case (1.010 [1.000, 1.020]), so the AKL002G picture is not reproduced. Not measured on DUSK's own grids and
 factors.
+
+## AKL007, 2026-12-24: `ao_values` speed pass (W52 Q4)
+
+New bench cases `ao_q4 <sys> <sph|cart> d<n> @<N>t` (suite `scf`): `ao_values` on 128-point blocks with shell lists
+from `ao_shell_radii(1e-10, deriv)`, benzene def2-TZVP and def2-QZVPPD (g on C), spherical and cartesian, deriv 0 to
+4, 1 and 16 threads; each case prints a hash of its output bytes and a memcmp of 16 against 1 thread. Profile of the
+code before (gperftools, 1 thread, def2-QZVPPD spherical; shares of the case's samples): d0 exponentials 44 %, stores
+11 %, `Basis::shell` 5 %; d1 (def2-TZVP) exponentials 38 %, stores 20 %; d2 stores 36 %, exponentials 16 %,
+`shell_out` 20 %; d4 stores 31 %, the Leibniz terms of components 20..34 about 20 %, `d3_out` about 10 %, exponentials 4 %.
+
+Step 1, exact zeros: a primitive whose `a r^2` exceeds `kernel::kExpNegZero` = 746 in all four lanes has an
+exponential of exactly +0 and is skipped with its radial-sum updates (bit-identical, see `ao_grid.cpp`); the shell
+views are taken once per call. First look (`ab.sh`, n = 3, shared AKL002G, `bench/20261224-125919-q4-try1`): d0 0.905
+to 0.92, d1 0.94 to 0.96 where outside the interval, 12 faster / 0 slower / 28 no difference; every output hash equal
+to the base and 16 threads equal to 1 thread in all 40 cases.
+

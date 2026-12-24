@@ -33,6 +33,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -2153,4 +2155,23 @@ TEST_CASE("exp_neg (SIMD exp(-x)) vs std::exp: <= 3 ulp on [0, 708], exact under
   for (int l = 0; l < W; ++l) z[l] = 0.0;
   simd::store(o, kernel::exp_neg(simd::load(z)));
   for (int l = 0; l < W; ++l) CHECK(o[l] == 1.0);
+}
+
+TEST_CASE("exp_neg: exactly +0 for every x > kExpNegZero (ao_values skips such exponentials)") {
+  // ao_values (src/core/ao_grid_kernels.hpp) skips a primitive when every lane has a r^2 > kExpNegZero; that is
+  // bit-identical only if exp_neg gives +0 there. Dense scan from kExpNegZero to beyond the clamp at 1400, plus the
+  // next double above kExpNegZero, the clamp itself, huge values and infinity.
+  constexpr int W = simd::width;
+  std::vector<double> xs = {std::nextafter(kernel::kExpNegZero, 1e300), 1399.9999999999998, 1400.0, 1400.0000000000002,
+                            1e6, 1e300, std::numeric_limits<double>::max(), std::numeric_limits<double>::infinity()};
+  for (int k = 1; k <= 200000; ++k) xs.push_back(kernel::kExpNegZero + 0.004 * k);  // up to 1546
+  const double pz = 0.0;
+  long bad = 0;
+  for (std::size_t i = 0; i < xs.size(); i += W) {
+    double x[W], o[W];
+    for (int l = 0; l < W; ++l) x[l] = xs[std::min(xs.size() - 1, i + static_cast<std::size_t>(l))];
+    simd::store(o, kernel::exp_neg(simd::load(x)));
+    for (int l = 0; l < W; ++l) bad += std::memcmp(&o[l], &pz, sizeof pz) != 0 ? 1 : 0;
+  }
+  CHECK(bad == 0);
 }
