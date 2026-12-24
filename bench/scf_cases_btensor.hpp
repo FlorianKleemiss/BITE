@@ -68,7 +68,7 @@ void b_tensor_trmm_timing(Ctx& c) {
 }
 // Diagnostic for docs/optimization-backlog.md rows 4/6 (-Filter "b_tensor_breakdown [system]"): where the time of
 // b_tensor_packed goes (three-index integrals, zero-row scan, transformation alone with its GFLOP/s, one parallel
-// copy of the tensor as the memory-traffic reference) at 1 / 8 / 16 / 24 threads.
+// copy of the tensor as the memory-traffic reference) at 1 / 8 / 16 / 24 / 48 threads.
 void b_tensor_breakdown(Ctx& c) {
   if (c.opt.filter.find("b_tensor_breakdown") == std::string::npos) return;
   auto opt_nt = [](int nt) {
@@ -97,7 +97,7 @@ void b_tensor_breakdown(Ctx& c) {
         std::copy(s.data() + r0, s.data() + r1, d.data() + r0);
       });
     };
-    for (int nt : {1, 8, 16, 24}) {
+    for (int nt : {1, 8, 16, 24, 48}) {
       FitOptions fo;
       fo.exec.nthreads = nt;
       DensityFitter df(jk, fo);
