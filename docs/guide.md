@@ -281,7 +281,7 @@ definitions: conventions sections 4 and 5.
 | `DensityFitter(aux, FitOptions)` | factorises `M` once; `fit(orb, D, &results)`, `solve(...)`, `coulomb_matrix(...)` |
 | `fit_density(orb, aux, D, opt)` | one-shot fit |
 | `coulomb_matrix_ri(orb, aux, D)` | RI-J with the Coulomb-metric fit |
-| `build_jk(orb, D, want_j, want_k)` | `J`, `K` from four-centre integrals, integral-direct, 8-fold symmetric |
+| `build_jk(orb, D, want_j, want_k)` | `J`, `K` from four-centre integrals, integral-direct, 8-fold symmetric; many densities (e.g. CPHF right-hand sides) belong in ONE call: each quartet is computed once for all (69 densities: 0.07 of the time of 69 calls, `fock.hpp`) |
 | `function_integrals(basis)` | `int chi_mu d^3r` |
 
 `FitOptions`: `metric` (`Coulomb`: default; `Overlap`), `exec` (threads, `omega`, screening),

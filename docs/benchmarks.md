@@ -3030,3 +3030,91 @@ read-for-ownership traffic of the output, but leave the block out of cache for t
 need 32-byte aligned rows, which the [comp][point][function] layout does not give); the separable form for contracted
 shells (one table set per primitive); anything that changes the bits of orders 0 to 3.
 
+
+## AKL005, 2026-12-24: `build_jk` with many densities: density-interleaved update, fold of written rows by slices (W52 Q12, backlog row 40)
+
+Question (W52 Q10 profile): DUSK's exact-K analytic Hessian (n-heptane B3LYP/def2-SVP, 16 threads) spends 74 of 89 s in
+the CPHF, mostly in `build_jk` for the response densities. How DUSK calls it (8ea8a18, `scf/response.cpp`
+`jk_all`, `hessian/analytic.cpp` `mo_response`): one `build_jk` call per CPHF iteration with every active right-hand
+side (batch `cphf_batch` = 827 at memory_mb 8000, so all 3 natom = 69 in one call; iterations 10-12 have 67 / 46 / 33),
+symmetric densities (`vo_trial`, `build`, not `build_nonsymmetric`), J and K, omega 0, threshold 1e-12,
+`buffer_bytes` = min(0.75 memory_mb, 4 threads buffers). `build_jk` already computed each quartet once for all
+densities (screening with the maxima over the densities); what grew with nd was the per-density update (planar, short
+compile-time ket loops per density) and the fold: one thread folded whole buffers of 2 nd nbf^2 doubles (35 MB for
+heptane, nd 69) up to 512 times per call. Before: nd 69 took 3.6 s at 16 threads and 3.5 s at 48 (34 s at 1 thread).
+Change: from 14 density planes on the densities and buffers are density-interleaved and `quartet_update_multi`
+applies each integral to all densities in one contiguous loop; `SlicedFold` zeroes and folds only the rows a chunk
+wrote, in up to 64 row slices folded by several threads at once; the window now counts buffers folded in every slice
+(implementation.md section 10, "Many densities"). Bench cases `build_jk multi|singles @<nt>t <heptane|decane>/def2-SVP
+nd=<k>` (bench/scf_cases_jkmulti.hpp: 69 vo trial densities of the converged RHF orbitals, scaled to max|X| = 1 as
+DUSK, DUSK's threshold and buffer_bytes).
+
+`ab.sh` n = 10, exclusive AKL005, 16 threads, old = 04bf830 (`wt/w52-q12-base`, bench only), new / old with 95 %
+interval, `bench/20261224-143748-q12-multi16b`:
+
+| one call with nd densities | heptane (178 bf) new / old | old -> new (median) | decane (250 bf) new / old | old -> new (median) |
+|---|---|---|---|---|
+| nd 1 | 0.995 [0.945, 1.048] | 0.236 -> 0.243 s | 1.004 [0.957, 1.054] | 0.582 -> 0.594 s |
+| nd 2 | 0.991 [0.940, 1.045] | 0.265 -> 0.271 s | 0.996 [0.950, 1.044] | 0.663 -> 0.668 s |
+| nd 3 | 0.989 [0.937, 1.044] | 0.295 -> 0.299 s | 0.987 [0.945, 1.030] | 0.745 -> 0.736 s |
+| nd 9 | 0.950 [0.913, 0.989] | 0.502 -> 0.484 s | 0.956 [0.922, 0.991] | 1.240 -> 1.192 s |
+| nd 24 | 0.527 [0.512, 0.542] | 1.128 -> 0.592 s | 0.538 [0.526, 0.550] | 2.694 -> 1.471 s |
+| nd 69 | 0.330 [0.325, 0.335] | 3.645 -> 1.199 s | 0.353 [0.347, 0.358] | 8.355 -> 2.952 s |
+
+48 threads (`ab.sh` n = 10, exclusive AKL005, `bench/20261224-151758-q12-multi48`): new / old nd 69 0.204 [0.198, 0.209] heptane
+(3.39 -> 0.69 s) and 0.202 [0.197, 0.207] decane (8.84 -> 1.78 s); nd 24 0.347 [0.335, 0.360] / 0.319 [0.311, 0.326];
+nd 9 0.607 [0.574, 0.642] / 0.697 [0.653, 0.744]; nd 3 heptane 0.917 [0.864, 0.973], decane no difference; nd 1 and 2
+no difference (heptane nd 1 0.999 [0.941, 1.059], decane 1.020 [0.965, 1.077]).
+
+One call against nd single calls of the same densities (new tree; `ab.sh` new vs new, every process one paired
+sample: heptane n = 20, exclusive AKL005, `bench/20261224-143921-q12-ms-heptane-b`; decane n = 12, shared AKL node
+with 32 cpus, `bench/20261224-143947-q12-ms-decane-b`; ratio multi / singles with 95 % interval; summary script
+`audit/w52/q12_ms_summary.py`):
+
+| nd | heptane multi / singles | medians | decane multi / singles | medians |
+|---|---|---|---|---|
+| 1 | 0.996 [0.992, 1.001] | 0.249 / 0.249 s | 1.000 [0.994, 1.007] | 0.603 / 0.603 s |
+| 2 | 0.558 [0.555, 0.562] | 0.278 / 0.497 s | 0.560 [0.557, 0.563] | 0.675 / 1.205 s |
+| 3 | 0.412 [0.409, 0.415] | 0.308 / 0.741 s | 0.414 [0.411, 0.418] | 0.749 / 1.805 s |
+| 9 | 0.220 [0.218, 0.222] | 0.493 / 2.222 s | 0.221 [0.218, 0.225] | 1.201 / 5.390 s |
+| 24 | 0.101 [0.100, 0.102] | 0.609 / 5.973 s | 0.102 [0.101, 0.104] | 1.480 / 14.39 s |
+| 69 | 0.071 [0.070, 0.072] | 1.219 / 17.20 s | 0.072 [0.071, 0.074] | 3.005 / 41.32 s |
+
+(Before the change nd 69 was 3.6 / 17.2 s = 0.21 of the single calls for heptane.)
+
+DUSK end to end (8ea8a18 unmodified, built Release in `scratch/w52-q12/dusk-{old,new}` against the two trees;
+`dusk_cli xyz=bench/geom/alkane_c7.xyz basis=def2-svp method=b3lyp grid=3 jk=direct task=freq freq_method=analytic`,
+16 threads, 4 runs each alternating, shared AKL node with 32 cpus): coupled-perturbed equations 70.0 / 70.5 / 70.1 /
+71.9 s old, 45.1 / 45.2 / 45.6 / 47.0 s new (median 70.3 -> 45.4 s, 0.65); `hessian_analytic` total 83.0 / 83.4 / 82.9 /
+84.9 s -> 57.9 / 58.1 / 58.4 / 59.7 s (median 83.2 -> 58.3 s, 0.70); peak RSS 3.34-3.38 GB -> 2.90-3.23 GB. The printed
+results (energies, Hessian, frequencies, thermochemistry; the output JSON without its timing field) are identical.
+The remaining 45 s of the CPHF are mostly the XC response (DUSK, `ao_values`) and BLAS (Q10 profile); `build_jk` is
+now about 13 calls x 1.2 s.
+
+Memory (process peak RSS, 48 threads, DUSK's buffer_bytes = min(6000 MB, 4 x 48 buffers), one process per case,
+exclusive AKL005, `bench/q12-mem48b`): heptane nd 1 / 9 / 24 / 69: 202 / 1111 / 2384 / 6126 MiB old, 203 / 925 /
+2452 / 5782 MiB new; decane nd 1 / 9 / 24 / 69: 295 / 1984 / 4720 / 6272 MiB old, 278 / 1686 / 4799 / 6301 MiB new.
+The chunk buffers (2 nd nbf^2 doubles each: 35 MB for heptane, 69 MB for decane at nd 69) times their number dominate:
+the number is bounded by buffer_bytes (here 6000 MB; default 4 GiB) and with a buffer per thread or more it grows
+linearly with nd until that cap. A first version of the sliced fold counted finished, not folded, chunks in the window
+and reached 7.9 GB for decane nd 69 (buffers waiting for their last slice); the window now counts buffers folded in
+every slice. No density batching inside `build_jk`: a batch split depending on the cap or the thread count would make
+the bits depend on them; with a cap below one buffer per thread some threads wait (as before), and the caller's batch
+(DUSK `cphf_batch`) is the place to trade memory for integral recomputation.
+
+Bits: J and K of every timed case are identical old vs new (FNV-1a hashes of all nd matrices, all 12 cases at 16 and
+at 48 threads, and the 10 memory cases), hence also for nd 1; 1, 7, 16 and 48 threads give identical bits for nd 69 (heptane,
+decane). The interleaved update is bit-identical per density to the planar one (unit test: 16 copies of a density =
+its single call at tau 1e-14 / 1e-10, J+K / J / K, symmetric and non-symmetric; 15 different densities with
+screening off = their single calls, omega 0 and -0.3; capped buffers with 16 densities = uncapped at 1, 5, 16 threads).
+For nd > 1 each density's J, K differ from its single call through the quartets another density keeps and the chunk
+cuts (both already so before this change): nd 69, tau 1e-12: max |multi - single| 2.2e-11 (J) / 1.9e-11 (K) heptane,
+2.6e-11 / 2.2e-11 decane; error against `Screening::off()` max |X - X_off| / tau: multi 11.8 (J) / 6.7 (K) heptane,
+11.6 / 8.3 decane, single calls 25.7 / 18.9 and 24.3 / 22.0 (the multi call keeps more quartets); tau 1e-10: multi
+11.9 / 9.7 and 13.1 / 11.7, singles 26.2 / 19.3 and 25.7 / 23.4 (max |J| 0.26 / 0.25, max |K| 0.24 / 0.16).
+
+Interleave threshold (exploratory, one process per point, AKL005 exclusive, planar / interleaved forced by a
+temporary switch): interleaved slower for 2-12 planes (heptane 16 threads: 2 planes 1.56x, 9 planes 1.15x, 12 planes
+1.10x the planar time), faster from 16 (heptane 0.80, decane 0.93) and at 24 (0.63 / 0.66) and 69 (0.50); hence
+`kInterleaveMin` = 14. The sliced fold alone (planar update) took nd 69 from 3.71 to 2.41 s at 16 threads and from 3.55
+to 1.27 s at 48; the interleaved update then to 1.21 / 0.71 s.

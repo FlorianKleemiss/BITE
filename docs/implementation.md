@@ -1864,12 +1864,17 @@ Check for a quartet with four different shells ($f = 8$): the true contribution 
 
 **Code.** The update of one quartet:
 
-Source: `src/drivers/jk_direct.cpp` lines 215–225
+Source: `src/drivers/jk_direct.cpp` lines 417–432
 ```cpp
         const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
         if (deg != 1.0)
           for (size_t e = 0; e < nel; ++e) v[e] *= deg;
         // updates go straight into the chunk buffer (rows of length n; the d loop runs along rows)
+        if (inter) {
+          UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, Dt.data(), wantJ ? buf : nullptr, wantK ? buf + lenJ : nullptr};
+          quartet_update_multi(u, ndens, ndk, st.tmp.data());
+          return;
+        }
         const UpdateFn update = update_for(dk, dl);
         UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, nullptr, nullptr, nullptr};
         for (size_t d = 0; d < ndk; ++d) {
@@ -1881,7 +1886,7 @@ Source: `src/drivers/jk_direct.cpp` lines 215–225
 
 and, per density plane, `quartet_update` (the $J$ half; the ket dims `dk`, `dl` are compile-time constants for 1, 3, 5 and 6 functions):
 
-Source: `src/drivers/jk_update.hpp` lines 25–49
+Source: `src/drivers/jk_update.hpp` lines 26–50
 ```cpp
 template <size_t DK, size_t DL>
 void quartet_update(const UpdateArgs& u) {
@@ -1910,35 +1915,45 @@ void quartet_update(const UpdateArgs& u) {
         Ja[ia * n + ib] += s;
 ```
 
-Each quartet block comes from `kernel::coulomb_4c` on pair data built once per call (`PairTable`). The innermost loop runs along rows of length $n$ of $D$ and of the accumulator, so loads and stores are contiguous. The $K$ part (lines 51–71) does the same with the four cross terms. `update_for` picks an instantiation with fixed ket dims (s, p, spherical and cartesian d; any other dims take the run-time form `quartet_update<0, 0>`): with run-time trip counts the loops of one to six iterations were dominated by loop overhead and mispredicted loop exits. All instantiations perform the same operations in the same order, so the results are bit-identical to the run-time form (`docs/benchmarks.md`, 2026-12-10). With `ExecOptions::nonsymmetric_k` the antisymmetric parts $D^a = (D - D^T)/2$ are appended as $n_d$ further densities that only the $K$ part sees (`ndk` $= 2 n_d$), and the result is $K = 	frac18(K^{\mathrm{acc}}[D^s] + K^{\mathrm{acc}}[D^s]^T) + 	frac18(K^{\mathrm{acc}}[D^a] - K^{\mathrm{acc}}[D^a]^T)$: the four mirror images of a quartet contribute $K^{\mathrm{acc}}[D^T]^T$, which is $+K^{\mathrm{acc}}[D^s]^T$ for the symmetric and $-K^{\mathrm{acc}}[D^a]^T$ for the antisymmetric part.
+Each quartet block comes from `kernel::coulomb_4c` on pair data built once per call (`PairTable`). The innermost loop runs along rows of length $n$ of $D$ and of the accumulator, so loads and stores are contiguous. The $K$ part (lines 52–72) does the same with the four cross terms. `update_for` picks an instantiation with fixed ket dims (s, p, spherical and cartesian d; any other dims take the run-time form `quartet_update<0, 0>`): with run-time trip counts the loops of one to six iterations were dominated by loop overhead and mispredicted loop exits. All instantiations perform the same operations in the same order, so the results are bit-identical to the run-time form (`docs/benchmarks.md`, 2026-12-10). With `ExecOptions::nonsymmetric_k` the antisymmetric parts $D^a = (D - D^T)/2$ are appended as $n_d$ further densities that only the $K$ part sees (`ndk` $= 2 n_d$), and the result is $K = 	frac18(K^{\mathrm{acc}}[D^s] + K^{\mathrm{acc}}[D^s]^T) + 	frac18(K^{\mathrm{acc}}[D^a] - K^{\mathrm{acc}}[D^a]^T)$: the four mirror images of a quartet contribute $K^{\mathrm{acc}}[D^T]^T$, which is $+K^{\mathrm{acc}}[D^s]^T$ for the symmetric and $-K^{\mathrm{acc}}[D^a]^T$ for the antisymmetric part.
 
 **Quartet loop and chunking.** The kept pairs (section 5.2) are in natural order; quartets are numbered linearly $L = p(p+1)/2 + q$, $q \le p$. The number of chunks is $\mathrm{clamp}(N_Q/64, 1, 512)$; chunk boundaries are placed where the accumulated quartet cost reaches total$/n_{\mathrm{chunk}}$ (cost $w_p w_q$, $\times 0.01$ for screened quartets). The boundaries do not depend on $n_t$. Inside a chunk, quartets are visited in tiles of `kTile` = 32 ket pairs: for each tile all bra rows of the chunk pass over it, so the ket pair data stay in cache. The order depends only on the chunk.
 
-**Ordered fold and the memory cap (defect D8).** Every chunk has a buffer of $n_d n^2$ doubles per requested matrix, folded in chunk order by `OrderedFold` (section 6.3). Before defect D8 was fixed, the number of buffers was unbounded (one per chunk in flight, up to 512). Now a chunk may start only when the chunk `window` places earlier has been folded:
+**Ordered fold and the memory cap (defect D8).** Every chunk has a buffer of $n_d n^2$ doubles per requested matrix, folded in chunk order by `SlicedFold` (`jk_direct.cpp`; the order of `OrderedFold`, section 6.3, see "Many densities" below). Before defect D8 was fixed, the number of buffers was unbounded (one per chunk in flight, up to 512). Now a chunk may start only when the chunk `window` places earlier has been folded:
 
-Source: `src/drivers/jk_direct.cpp` lines 187–192
+Source: `src/drivers/jk_direct.cpp` lines 386–391
 ```cpp
   // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
   // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
-  // increasing order, so the oldest unfolded chunk is always running (never waiting): no deadlock. The window
-  // decides only WHEN a chunk runs, never what it adds or in which order buffers are folded.
+  // increasing order, so the oldest unfolded chunk is always running or being folded (never waiting): no
+  // deadlock. The window decides only WHEN a chunk runs, never what it adds or in which order buffers are folded.
   const size_t buf_bytes = std::max<size_t>(1, (lenJ + lenK) * sizeof(double));
   const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
 ```
 
-Source: `src/drivers/jk_direct.cpp` lines 244–249
+Source: `src/drivers/jk_direct.cpp` lines 451–459
 ```cpp
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
+    // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);
+    // before waiting, help with what is ready
+    if (c >= window && c - window >= fold.folded()) fold.finish();
     {
       std::unique_lock<std::mutex> lk(wmtx);
-      wcv.wait(lk, [&] { return aborted || c < folded + window; });
+      wcv.wait(lk, [&] { return aborted || c < fold.folded() + window; });
       if (aborted) return;  // another chunk threw; parallel_tasks rethrows its exception
     }
 ```
 
-A thread waits on a condition variable until `c < folded + window`. After a chunk finishes, `folded` advances over the completed prefix and all waiters are woken. If a chunk throws, `aborted` releases the waiters and `parallel_tasks` rethrows. With `buffer_bytes` below $n_t \times$ buffer size some threads idle; the values do not change (`docs/verification.md`, limitations).
+A thread waits on a condition variable until `c < fold.folded() + window`, where `fold.folded()` is the number of leading chunks whose buffers are folded in every slice (free again); before it waits it folds what is ready itself. Every time `fold.folded()` grows (the only state besides `aborted` that the waiters test), the thread that folded the chunk's last slice, in a submit or in such a pre-wait fold, locks and unlocks the window mutex and wakes all waiters (the `on_folded` callback of `SlicedFold`). A first version woke them only after a chunk's submit, so a fold completed in the pre-wait call was never announced and `build_jk` could hang (review R21, 2026-12-24: 5 of 420 calls at 16 threads, 15 at 7; `tests/unit/test_jk_window_stress.cpp`). Since 2026-12-24 (W52 Q12) the bound counts folded buffers; before, it counted finished chunks, so buffers that waited for the serial fold came on top (decane def2-SVP, 69 densities, 48 threads: 6.3 GB RSS at a 6 GB cap; folding by slices without the new bound 7.9 GB). If a chunk throws, `aborted` releases the waiters and `parallel_tasks` rethrows. With `buffer_bytes` below $n_t \times$ buffer size some threads idle; the values do not change (`docs/verification.md`, limitations).
 
-After the loop, lines 355–370 form $J = \frac14(J^{\mathrm{acc}} + (J^{\mathrm{acc}})^T)$ and $K = \frac18(K^{\mathrm{acc}} + (K^{\mathrm{acc}})^T)$ element by element. The `omega` of the call reaches `coulomb_4c` and the Schwarz factors, so range-separated exchange is `build_jk` with $\omega \ne 0$ (`fock.hpp`).
+After the loop (and `fold.finish()`), lines 473–506 form $J = \frac14(J^{\mathrm{acc}} + (J^{\mathrm{acc}})^T)$ and $K = \frac18(K^{\mathrm{acc}} + (K^{\mathrm{acc}})^T)$ element by element. The `omega` of the call reaches `coulomb_4c` and the Schwarz factors, so range-separated exchange is `build_jk` with $\omega \ne 0$ (`fock.hpp`).
+
+**Many densities (W52 Q12, 2026-12-24).** A call with $n_d$ densities (DUSK's exact-K CPHF: one call per batch of up to $3 n_{\mathrm{atom}}$ response densities) computes each kept quartet once and applies it to every density; the screening weight is the block maximum over all densities, so a quartet is skipped only if every density would skip it. Two parts of the call grew with $n_d$ and are now changed, both bit-exact:
+
+- *Density-interleaved update.* From `kInterleaveMin` = 14 density planes on (symmetric plus antisymmetric), the densities are copied to the layout $D[(r n + c) n_d + d]$ and the chunk buffers use the same layout; `quartet_update_multi` (`jk_update.hpp`) applies each integral with one contiguous, vectorised loop over the densities. Per density it performs exactly the operations of `quartet_update` in the same order (the density loop is the innermost one; where two targets can coincide, $a = b$ in a diagonal bra shell, the two updates stay in separate loops in the planar order), so the bits do not depend on the layout. Below about a dozen planes the planar form with compile-time ket dims is faster (measurements at `kInterleaveMin`).
+- *Fold of what was written, on several threads.* A chunk writes only the rows of its bra shells $I$, $J$ (the $K$ part) and of $I$ and its ket shells $K$ (the $J$ part); `SlicedFold` records them per shell, zeroes only those rows when the buffer is reused and folds only those rows (the other rows hold $+0.0$; the target, a sum of such buffers starting at $+0.0$, is never $-0.0$, so skipping them changes no bit; the same argument as `StoredJK::contract`, I73). The rows are cut into up to 64 slices of shells; each slice has its own next chunk, and a thread that hands in a buffer folds every slice no other thread is folding. Every element still receives the buffers in chunk order. Before, one thread folded whole buffers of $2 n_d n^2$ doubles (35 MB for $n_d = 69$, heptane def2-SVP) up to 512 times per call, and that serial fold bounded the call: 3.7 s at 16 and 3.5 s at 48 threads.
+
+For $n_d > 1$ a density's $J$, $K$ differ from its single call by the quartets another density keeps and by the chunk boundaries (the cost model sees the maximum weights); both are rounding-level and inside the per-quartet screening bound (`docs/benchmarks.md`, 2026-12-24). With one density and with $n_d$ copies of one density the bits equal the single call (`tests/ref/test_contracted_jk.cpp`). Memory is unchanged: at most `buffer_bytes` / ($8 (n_J + n_K) n_d n^2$) chunk buffers.
 
 **Error.** Rounding level plus the screening of section 5.2. Bit-identical for every thread count (fixed chunks, ordered fold, window affects only timing).
 

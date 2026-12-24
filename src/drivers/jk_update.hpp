@@ -1,5 +1,6 @@
 // The per-density J / K update of one shell quartet, shared by build_jk (jk_direct.cpp) and coulomb_4c_deriv_jk
-// (jk_deriv_atoms.cpp); internal header. Formulas: jk_direct.cpp, head comment.
+// (jk_deriv_atoms.cpp), and its all-densities form for build_jk with many densities; internal header. Formulas:
+// jk_direct.cpp, head comment.
 #pragma once
 
 #include <array>
@@ -67,6 +68,72 @@ void quartet_update(const UpdateArgs& u) {
           }
           Kra[kc] += sac;
           Krb[kc] += sbc;
+        }
+      }
+    }
+  }
+}
+
+/// The same update for all densities of a call at once, in the density-interleaved layout: element (r, c) of
+/// density d is at [(r n + c) nd + d] (u.D: stride ndk, the first nd entries symmetric, the rest antisymmetric
+/// parts that only K sees; u.Ja: stride nd; u.Ka: stride ndk). tmp: 2 ndk doubles. For every density the
+/// operations on every element and their order are exactly those of quartet_update (the density loop is the
+/// innermost one, and where two pointers can coincide -- a == b in a diagonal bra shell, or a J element of the
+/// ket that is the bra element -- the two updates stay in separate loops in quartet_update's order), so each
+/// density's result is bit-identical to the planar form; the density loop is contiguous and vectorises.
+inline void quartet_update_multi(const UpdateArgs& u, size_t nd, size_t ndk, double* tmp) {
+  const size_t n = u.n, di = u.di, dj = u.dj, dk = u.dk, dl = u.dl, skl = dk * dl;
+  const size_t oi = u.oi, oj = u.oj, ok = u.ok, ol = u.ol;
+  const double* Dd = u.D;
+  double* Ja = u.Ja;
+  double* Ka = u.Ka;
+  double* const s0 = tmp;
+  double* const s1 = tmp + ndk;
+  for (size_t a = 0; a < di; ++a) {
+    const size_t ia = oi + a;
+    for (size_t b = 0; b < dj; ++b) {
+      const size_t ib = oj + b;
+      const double* vab = u.v + (a * dj + b) * skl;
+      if (Ja) {
+        const double* dab = Dd + (ia * n + ib) * ndk;
+        for (size_t d = 0; d < nd; ++d) s0[d] = 0.0;
+        for (size_t cc = 0; cc < dk; ++cc)
+          for (size_t dd = 0; dd < dl; ++dd) {
+            const double x = vab[cc * dl + dd];
+            const size_t e = (ok + cc) * n + ol + dd;
+            const double* Dr = Dd + e * ndk;
+            double* Jr = Ja + e * nd;
+            for (size_t d = 0; d < nd; ++d) {
+              s0[d] += x * Dr[d];
+              Jr[d] += x * dab[d];
+            }
+          }
+        double* Jab = Ja + (ia * n + ib) * nd;
+        for (size_t d = 0; d < nd; ++d) Jab[d] += s0[d];
+      }
+      if (Ka) {
+        for (size_t cc = 0; cc < dk; ++cc) {
+          const size_t kc = ok + cc;
+          const double* dac = Dd + (ia * n + kc) * ndk;
+          const double* dbc = Dd + (ib * n + kc) * ndk;
+          for (size_t d = 0; d < ndk; ++d) s0[d] = 0.0, s1[d] = 0.0;
+          for (size_t dd = 0; dd < dl; ++dd) {
+            const double x = vab[cc * dl + dd];
+            const double* Dbd = Dd + (ib * n + ol + dd) * ndk;
+            const double* Dad = Dd + (ia * n + ol + dd) * ndk;
+            double* Kbd = Ka + (ib * n + ol + dd) * ndk;
+            double* Kad = Ka + (ia * n + ol + dd) * ndk;
+            for (size_t d = 0; d < ndk; ++d) {
+              s0[d] += x * Dbd[d];   // K[a][c] += (ab|cd) D[b][d]
+              s1[d] += x * Dad[d];   // K[b][c] += (ab|cd) D[a][d]
+              Kbd[d] += x * dac[d];  // K[b][d] += (ab|cd) D[a][c]
+            }
+            for (size_t d = 0; d < ndk; ++d) Kad[d] += x * dbc[d];  // K[a][d] += (ab|cd) D[b][c] (Kad == Kbd if a == b)
+          }
+          double* Kac = Ka + (ia * n + kc) * ndk;
+          double* Kbc = Ka + (ib * n + kc) * ndk;
+          for (size_t d = 0; d < ndk; ++d) Kac[d] += s0[d];
+          for (size_t d = 0; d < ndk; ++d) Kbc[d] += s1[d];
         }
       }
     }

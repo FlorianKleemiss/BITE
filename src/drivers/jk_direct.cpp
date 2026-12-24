@@ -6,16 +6,22 @@
 //     Jacc[ab] += f (ab|cd) D_cd,  Jacc[cd] += f (ab|cd) D_ab,
 //     Kacc[ac] += f (ab|cd) D_bd,  Kacc[bd] += f (ab|cd) D_ac,  Kacc[ad] += f (ab|cd) D_bc,  Kacc[bc] += f (ab|cd) D_ad
 // with the degeneracy f = (I!=J ? 2 : 1)(K!=L ? 2 : 1)(P!=Q ? 2 : 1) of the quartet's orbit, into its own
-// buffer; buffers are folded in chunk order (drivers/contracted_detail.hpp, OrderedFold), and finally
+// buffer; buffers are folded in chunk order (SlicedFold below: only the rows a chunk wrote, by row slices on
+// several threads at once), and finally
 //     J = (Jacc + Jacc^T) / 4,   K = (Kacc + Kacc^T) / 8.
 // (Each element of a full quartet block is visited once per orbit member it represents; the transposes
 // collect the mirror images.) Bit-identical for every thread count.
+// Many densities (response right-hand sides): the integrals of a quartet are computed once for all of them;
+// from kInterleaveMin density planes on, densities and buffers are density-interleaved and one contiguous loop
+// over the densities applies each integral (quartet_update_multi), with per density exactly the arithmetic of
+// the planar update, so the bits do not depend on the layout.
 // Memory: at most max(1, ExecOptions::buffer_bytes / (8 (lenJ + lenK))) chunk buffers exist at a time (a chunk
 // waits until the chunk `window` places before it has been folded), independent of the thread count.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +50,11 @@ using std::size_t;
 
 constexpr std::uint64_t kMaxChunks = 512;
 constexpr std::uint64_t kTile = 32;  // ket pairs per cache tile inside a chunk
+// density planes (symmetric + antisymmetric) from which the density-interleaved update is used. Its density loop
+// has a run-time trip count; below about a dozen planes the planar update with compile-time ket dims is faster
+// (AKL005 2026-12-24, J + K, 16 / 48 threads: heptane def2-SVP 12 planes 1.10 / 1.04 times the planar time, 16
+// planes 0.80 / 0.84; decane def2-SVP 12 planes 0.96 / 0.82, 16 planes 0.93 / 0.89; 9 planes and fewer slower)
+constexpr std::size_t kInterleaveMin = 14;
 
 inline std::uint64_t tri(std::uint64_t p) { return p * (p + 1) / 2; }
 
@@ -54,6 +65,167 @@ inline std::uint64_t row_of(std::uint64_t L) {
   while (tri(p + 1) <= L) ++p;
   return p;
 }
+
+/// Where the row block of one shell lies in a chunk buffer: J planes (ndens) then K planes (ndk), planar
+/// (plane d at d n^2) or density-interleaved (element e of plane d at e * planes + d).
+struct RowLayout {
+  size_t n, lenJ, ndens, ndk;
+  bool inter, wantJ, wantK;
+  const Shells* O;
+  /// f(offset, length) for every contiguous range of the rows of shell sh in part 0 (J) or 1 (K)
+  template <class F>
+  void ranges(int part, size_t sh, F&& f) const {
+    if (part == 0 ? !wantJ : !wantK) return;
+    const size_t np = part == 0 ? ndens : ndk, base = part == 0 ? 0 : lenJ, r0 = O->v[sh].offset * n, nr = O->dim[sh] * n;
+    if (inter)
+      f(base + r0 * np, nr * np);
+    else
+      for (size_t d = 0; d < np; ++d) f(base + d * n * n + r0, nr);
+  }
+};
+
+/// The chunk buffers of build_jk and their fold into the target in chunk order, by row slices. As OrderedFold
+/// (drivers/contracted_detail.hpp), every element receives the chunk buffers in chunk order 0, 1, 2, ..., so the
+/// result is bit-identical for every thread count, but
+///  * a buffer records which shells' rows its chunk wrote (J: the bra shell I and the ket shells K of its
+///    quartets; K: the bra shells I and J), and only those rows are zeroed for reuse and folded: the others hold
+///    +0.0, and the target, a sum of such buffers starting at +0.0, is never -0.0, so adding them changes no bit;
+///  * the rows are cut into slices of shells, each with its own next chunk, and any thread that hands in a buffer
+///    folds whichever slices are free (one thread per slice at a time, outside the common lock), so several
+///    threads fold at once. With many densities a buffer is large (2 x 69 x nbf^2 doubles: 35 MB for heptane
+///    def2-SVP) and a single folding thread was the bottleneck of the whole call.
+class SlicedFold {
+ public:
+  struct Buf {
+    std::unique_ptr<double[]> p;
+    std::vector<unsigned char> dj, dk;  // rows of shell s written (J part, K part)
+  };
+
+  /// on_folded: called (outside the fold's own lock) every time a chunk becomes folded in every slice, i.e. every
+  /// time folded() grows, by whichever thread folded its last slice; build_jk wakes its window waiters there.
+  SlicedFold(size_t nchunks, size_t len, double* target, const RowLayout& lay, size_t nslices,
+             std::function<void()> on_folded)
+      : len_(len), target_(target), lay_(lay), on_folded_(std::move(on_folded)), slot_(nchunks, nullptr),
+        remaining_(nchunks, 0) {
+    // slices of consecutive shells with about equal numbers of rows
+    const size_t ns = lay.O->size(), nbf = lay.O->nbf;
+    nslices = std::clamp<size_t>(nslices, 1, std::max<size_t>(ns, 1));
+    start_.push_back(0);
+    size_t rows = 0;
+    for (size_t sh = 0; sh < ns; ++sh) {
+      rows += lay.O->dim[sh];
+      if (start_.size() < nslices && rows * nslices >= start_.size() * nbf && sh + 1 < ns) start_.push_back(sh + 1);
+    }
+    start_.push_back(ns);
+    next_.assign(start_.size() - 1, 0);
+    smtx_ = std::make_unique<std::mutex[]>(next_.size());
+  }
+
+  /// A buffer of zeros (rows written by its last chunk are zeroed here, by the acquiring thread).
+  Buf* acquire() {
+    Buf* b = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      if (!free_.empty()) {
+        b = free_.back();
+        free_.pop_back();
+      }
+    }
+    if (b) {
+      for (size_t sh = 0; sh < b->dj.size(); ++sh) {
+        if (b->dj[sh]) lay_.ranges(0, sh, [&](size_t o, size_t l) { std::fill(b->p.get() + o, b->p.get() + o + l, 0.0); });
+        if (b->dk[sh]) lay_.ranges(1, sh, [&](size_t o, size_t l) { std::fill(b->p.get() + o, b->p.get() + o + l, 0.0); });
+      }
+      std::fill(b->dj.begin(), b->dj.end(), 0);
+      std::fill(b->dk.begin(), b->dk.end(), 0);
+      return b;
+    }
+    auto fresh = std::make_unique<Buf>();  // allocated and faulted in outside the lock (as OrderedFold)
+    fresh->p = std::make_unique<double[]>(len_);
+    fresh->dj.assign(lay_.O->size(), 0);
+    fresh->dk.assign(lay_.O->size(), 0);
+    b = fresh.get();
+    std::lock_guard<std::mutex> lk(m_);
+    store_.push_back(std::move(fresh));
+    return b;
+  }
+
+  /// Hands in the finished buffer of chunk c and folds what is ready in every slice that no other thread folds.
+  void submit(size_t c, Buf* b) {
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      slot_[c] = b;
+      remaining_[c] = next_.size();
+    }
+    for (size_t k = 0; k < next_.size(); ++k) drain((c + k) % next_.size());
+  }
+
+  /// Folds whatever is ready in the slices no other thread folds (after all chunks: what is left).
+  void finish() {
+    for (size_t s = 0; s < next_.size(); ++s) drain(s);
+  }
+
+  /// Chunks 0 .. folded() - 1 are folded in every slice (their buffers are free again).
+  size_t folded() {
+    std::lock_guard<std::mutex> lk(m_);
+    return *std::min_element(next_.begin(), next_.end());
+  }
+
+ private:
+  void drain(size_t s) {
+    for (;;) {
+      if (!smtx_[s].try_lock()) return;  // its folder will see the new buffer (re-check below)
+      for (;;) {
+        Buf* b = nullptr;
+        size_t c = 0;
+        {
+          std::lock_guard<std::mutex> lk(m_);
+          c = next_[s];
+          if (c < slot_.size()) b = slot_[c];
+        }
+        if (!b) break;
+        const double* src = b->p.get();
+        auto add = [&](size_t o, size_t l) {
+          double* t = target_ + o;
+          const double* x = src + o;
+          for (size_t i = 0; i < l; ++i) t[i] += x[i];
+        };
+        for (size_t sh = start_[s]; sh < start_[s + 1]; ++sh) {
+          if (b->dj[sh]) lay_.ranges(0, sh, add);
+          if (b->dk[sh]) lay_.ranges(1, sh, add);
+        }
+        bool whole = false;
+        {
+          std::lock_guard<std::mutex> lk(m_);
+          next_[s] = c + 1;
+          if (--remaining_[c] == 0) {
+            slot_[c] = nullptr;
+            free_.push_back(b);
+            whole = true;
+          }
+        }
+        // folded() just grew: whatever path got here (a submit, a waiting thread's finish), the waiters must hear it
+        if (whole && on_folded_) on_folded_();
+      }
+      smtx_[s].unlock();
+      std::lock_guard<std::mutex> lk(m_);
+      if (next_[s] >= slot_.size() || slot_[next_[s]] == nullptr) return;  // nothing arrived meanwhile
+    }
+  }
+
+  size_t len_;
+  double* target_;
+  RowLayout lay_;
+  std::function<void()> on_folded_;
+  std::mutex m_;
+  std::vector<Buf*> slot_;
+  std::vector<size_t> remaining_;  // slices still to fold, per chunk
+  std::vector<size_t> start_;      // first shell of each slice, then nshell
+  std::vector<size_t> next_;       // next chunk to fold, per slice
+  std::unique_ptr<std::mutex[]> smtx_;
+  std::vector<std::unique_ptr<Buf>> store_;
+  std::vector<Buf*> free_;
+};
 
 }  // namespace
 
@@ -93,6 +265,18 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   });
   double wglob = 0.0;
   for (double w : Dmax) wglob = std::max(wglob, w);
+  // Many densities: the density-interleaved layout (element e of density d at e * ndk + d, buffers alike), so a
+  // quartet's integrals are applied to all densities by one contiguous loop (quartet_update_multi; per density
+  // the same operations in the same order as the planar quartet_update, so the same bits)
+  const bool inter = ndk >= kInterleaveMin;
+  std::vector<double> Dt;
+  if (inter) {
+    Dt.resize(ndk * n2);
+    parallel_for(n, nt, [&](size_t a, ThreadState&) {
+      for (size_t b = 0; b < n; ++b)
+        for (size_t d = 0; d < ndk; ++d) Dt[(a * n + b) * ndk + d] = Ds[d * n2 + a * n + b];
+    });
+  }
 
   // shell pairs (natural order) with pair data and Schwarz factors
   std::vector<PairIJ> all;
@@ -188,24 +372,35 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
 
   const size_t lenJ = wantJ ? ndens * n2 : 0, lenK = wantK ? ndk * n2 : 0;
   std::vector<double> acc(lenJ + lenK, 0.0);
-  OrderedFold fold(nch, lenJ + lenK, acc.data());
-  // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
-  // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
-  // increasing order, so the oldest unfolded chunk is always running (never waiting): no deadlock. The window
-  // decides only WHEN a chunk runs, never what it adds or in which order buffers are folded.
-  const size_t buf_bytes = std::max<size_t>(1, (lenJ + lenK) * sizeof(double));
-  const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
   std::mutex wmtx;
   std::condition_variable wcv;
-  std::vector<char> finished(nch, 0);
-  size_t folded = 0;
+  // slices: about one per 32768 doubles of a buffer (one for a single small density), at most 64. Every growth of
+  // fold.folded() -- the only state besides `aborted` that a window waiter tests -- notifies: lock / unlock wmtx
+  // first, so a waiter between its test and its wait cannot miss it. (2026-12-24, R21: the pre-wait fold below
+  // advanced folded() without a notify and build_jk could hang.)
+  SlicedFold fold(nch, lenJ + lenK, acc.data(), RowLayout{n, lenJ, ndens, ndk, inter, wantJ, wantK, &O},
+                  std::min<size_t>(64, (lenJ + lenK) / 32768 + 1), [&] {
+                    { std::lock_guard<std::mutex> lk(wmtx); }
+                    wcv.notify_all();
+                  });
+  // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
+  // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
+  // increasing order, so the oldest unfolded chunk is always running or being folded (never waiting): no
+  // deadlock. The window decides only WHEN a chunk runs, never what it adds or in which order buffers are folded.
+  const size_t buf_bytes = std::max<size_t>(1, (lenJ + lenK) * sizeof(double));
+  const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
   bool aborted = false;
   auto chunk_body = [&](size_t c, ThreadState& st) {
-    // shortcut: every chunk zeroes and folds whole n x n J and K planes (1 % of the thread time, water18 at 32
+    // shortcut: every chunk zeroes and folds the whole rows its quartets wrote (SlicedFold; before 2026-12-24 whole
+    // n x n J and K planes: 1 % of the thread time, water18 at 32
     // threads). A shell-pair-blocked layout of the planes and buffers (contiguous quartet blocks) was measured
     // bit-identical but no faster (synthetic update 6.9 against 6.6 ns per integral; build_jk at 24 threads
     // 1.01-1.03 times, inside the noise; AKL007 2026-12-10): the update cost was loop overhead, not locality
-    double* buf = fold.acquire();
+    SlicedFold::Buf* const B = fold.acquire();
+    double* const buf = B->p.get();
+    unsigned char* const rowJ = B->dj.data();
+    unsigned char* const rowK = B->dk.data();
+    if (inter) st.fit(st.tmp, 2 * ndk);
     auto quartet = [&](const Bra& br, size_t p, size_t q) {
       {
         if (skip(br, q)) return;
@@ -214,6 +409,8 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
         const size_t di = O.dim[I], dj = O.dim[Jn], dk = O.dim[Kn], dl = O.dim[Ln];
         const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, ok = O.v[Kn].offset, ol = O.v[Ln].offset;
         const size_t nel = di * dj * dk * dl;
+        if (wantJ) rowJ[I] = 1, rowJ[Kn] = 1;  // J[ab] (rows of I), J[cd] (rows of K)
+        if (wantK) rowK[I] = 1, rowK[Jn] = 1;  // K[a.], K[b.]
         st.fit(st.blk, nel);
         double* v = st.blk.data();
         kernel::coulomb_4c(tab.d[kept[p]], tab.d[kept[q]], opt.omega, st.ws, v);
@@ -221,6 +418,11 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
         if (deg != 1.0)
           for (size_t e = 0; e < nel; ++e) v[e] *= deg;
         // updates go straight into the chunk buffer (rows of length n; the d loop runs along rows)
+        if (inter) {
+          UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, Dt.data(), wantJ ? buf : nullptr, wantK ? buf + lenJ : nullptr};
+          quartet_update_multi(u, ndens, ndk, st.tmp.data());
+          return;
+        }
         const UpdateFn update = update_for(dk, dl);
         UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, nullptr, nullptr, nullptr};
         for (size_t d = 0; d < ndk; ++d) {
@@ -244,12 +446,15 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
         const Bra br = bra(static_cast<size_t>(p));
         for (std::uint64_t q = lo; q < hi; ++q) quartet(br, static_cast<size_t>(p), static_cast<size_t>(q));
       }
-    fold.submit(c, buf);
+    fold.submit(c, B);
   };
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
+    // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);
+    // before waiting, help with what is ready
+    if (c >= window && c - window >= fold.folded()) fold.finish();
     {
       std::unique_lock<std::mutex> lk(wmtx);
-      wcv.wait(lk, [&] { return aborted || c < folded + window; });
+      wcv.wait(lk, [&] { return aborted || c < fold.folded() + window; });
       if (aborted) return;  // another chunk threw; parallel_tasks rethrows its exception
     }
     try {
@@ -262,14 +467,27 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
       wcv.notify_all();
       throw;
     }
-    {
-      std::lock_guard<std::mutex> lk(wmtx);
-      finished[c] = 1;
-      while (folded < nch && finished[folded]) ++folded;
-    }
-    wcv.notify_all();
   });
+  fold.finish();
 
+  // element (a, b) of plane d of the accumulators: planar d n^2 + a n + b, interleaved (a n + b) stride + d
+  if (inter) {
+    parallel_for(ndens, nt, [&](size_t d, ThreadState&) {
+      const size_t plane = densities.antisymmetric_plane(d);
+      const double* A = acc.data();
+      const double* B = acc.data() + lenJ;
+      for (size_t a = 0; a < n; ++a)
+        for (size_t b = 0; b < n; ++b) {
+          if (wantJ) J[d * n2 + a * n + b] = 0.25 * (A[(a * n + b) * ndens + d] + A[(b * n + a) * ndens + d]);
+          if (wantK) {
+            K[d * n2 + a * n + b] = 0.125 * (B[(a * n + b) * ndk + d] + B[(b * n + a) * ndk + d]);
+            if (plane != JKDensityParts::symmetric_only)
+              K[d * n2 + a * n + b] += 0.125 * (B[(a * n + b) * ndk + plane] - B[(b * n + a) * ndk + plane]);
+          }
+        }
+    });
+    return;
+  }
   for (size_t d = 0; d < ndens; ++d) {
     const size_t plane = densities.antisymmetric_plane(d);
     const double* anti = plane == JKDensityParts::symmetric_only ? nullptr : acc.data() + lenJ + plane * n2;

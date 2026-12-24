@@ -619,6 +619,8 @@ void suite_scf_jk_scaling(Ctx& c) {
 #include "scf_cases_hess4c.hpp"
 #include "scf_cases_derivjk.hpp"
 #include "scf_cases_mphess.hpp"
+#include "scf_cases_buildjk.hpp"
+#include "scf_cases_jkmulti.hpp"
 
 void suite_scf(Ctx& c) {
   std::printf("[scf  ] part 1: ao_values, single thread (pinned if --pin), new vs scalar reference in this binary\n");
@@ -642,4 +644,6 @@ void suite_scf(Ctx& c) {
   scf_cases_hess4c(c);
   scf_cases_derivjk(c);
   scf_cases_mphess(c);
+  scf_cases_buildjk_conv(c);
+  scf_cases_buildjk_multi(c);
 }

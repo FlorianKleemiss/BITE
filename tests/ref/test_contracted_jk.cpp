@@ -1,7 +1,8 @@
 // Integral-direct J / K (build_jk) against the contraction of the dense (mu nu|la si) tensor of
 // coulomb_4c (Screening::off) on small systems (water def2-SVP / def2-TZVP, ammonia, water dimer 10 A
 // apart; 1/r, erf, erfc), random and core-Hamiltonian densities; screening on/off errors (1e-14 default,
-// 1e-12, 1e-9); several densities at once; J-only / K-only; non-symmetric D; thread-count independence
+// 1e-12, 1e-9); several densities at once (from 14 planes the interleaved update: bit-identical per density to single calls
+// where the screening weights agree, capped or not); J-only / K-only; non-symmetric D; thread-count independence
 // (bit-identical); J against RI-J (benzene def2-SVP + jkfit) within the fitting error.
 #include <doctest.h>
 
@@ -125,6 +126,55 @@ TEST_CASE("build_jk: several densities, non-symmetric D, exact symmetry, threads
     INFO("nthreads " << nt);
     CHECK(bit_equal(t.J, all.J));
     CHECK(bit_equal(t.K, all.K));
+  }
+}
+
+TEST_CASE("build_jk: many densities in one call are bit-identical per density to single calls") {
+  // From 14 density planes on build_jk uses the density-interleaved update; it must do exactly the planar update's
+  // arithmetic per density. Copies of one density have the screening weights and chunk cuts of that density alone,
+  // so every copy equals the single call bit for bit (screening on); with screening off any densities do.
+  const auto at = benzene();
+  const Basis orb = load_basis(at, "def2-svp");
+  const std::size_t n = orb.nbf(), n2 = n * n;
+  const int nc = 16;
+  const Vec Dc = core_density(orb, at), Dn = random_density(orb, 91, false);
+  for (const bool nonsym : {false, true}) {
+    const Vec& D1 = nonsym ? Dn : Dc;
+    Vec Dk;
+    for (int s = 0; s < nc; ++s) Dk.insert(Dk.end(), D1.begin(), D1.end());
+    for (const double tau : {1e-14, 1e-10}) {
+      for (const int which : {0, 1, 2}) {  // J + K, J only, K only
+        ExecOptions o = opts(tau, 0.0, 7);
+        o.nonsymmetric_k = nonsym;
+        const bool wj = which != 2, wk = which != 1;
+        const JKResult one = build_jk(orb, D1, wj, wk, o), many = build_jk(orb, Dk, wj, wk, o);
+        INFO("nonsymmetric " << nonsym << " tau " << tau << " which " << which);
+        for (int s = 0; s < nc; ++s) {
+          if (wj) CHECK(bit_equal(std::span<const double>(many.J.data() + s * n2, n2), one.J));
+          if (wk) CHECK(bit_equal(std::span<const double>(many.K.data() + s * n2, n2), one.K));
+        }
+      }
+    }
+  }
+  // different densities, screening off (water dimer def2-SVP): 15 densities, every third non-symmetric (20 planes)
+  const auto wd = water_dimer_far();
+  const Basis ow = load_basis(wd, "def2-svp");
+  const std::size_t m2 = ow.nbf() * ow.nbf();
+  Vec Dm;
+  for (int s = 0; s < 15; ++s) {
+    const Vec d = random_density(ow, 500 + static_cast<std::uint64_t>(s), s % 3 != 1);
+    Dm.insert(Dm.end(), d.begin(), d.end());
+  }
+  for (const double omega : {0.0, -0.3}) {
+    ExecOptions o = opts(0.0, omega, 3);
+    o.nonsymmetric_k = true;
+    const JKResult all = build_jk(ow, Dm, true, true, o);
+    for (int s = 0; s < 15; ++s) {
+      const JKResult one = build_jk(ow, std::span<const double>(Dm.data() + s * m2, m2), true, true, o);
+      INFO("omega " << omega << " density " << s);
+      CHECK(bit_equal(std::span<const double>(all.J.data() + s * m2, m2), one.J));
+      CHECK(bit_equal(std::span<const double>(all.K.data() + s * m2, m2), one.K));
+    }
   }
 }
 

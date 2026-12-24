@@ -28,6 +28,13 @@
 // REPRODUCIBILITY. Quartets are split into chunks independent of the thread count; every chunk
 // accumulates into its own buffer and the buffers are folded in chunk order (the number of buffers alive
 // at a time is capped by ExecOptions::buffer_bytes): J and K are BIT-IDENTICAL for every thread count.
+//
+// MANY DENSITIES (e.g. the right-hand sides of a response / CPHF solver): pass them in ONE call. Each quartet is
+// computed once for all of them (and from 14 density planes on applied by one vectorised loop over the densities),
+// so a call with nd densities costs far less than nd calls (heptane def2-SVP, J + K, 16 threads: nd = 69 in about
+// 0.071 of the time of 69 single calls; docs/benchmarks.md 2026-12-24). The weights are block maxima over all
+// densities, so each density's J, K differ from its single call at the rounding / screening level only; the chunk
+// buffers grow with nd (buffer_bytes caps how many exist).
 #pragma once
 
 #include <cstddef>
