@@ -2768,6 +2768,60 @@ the AVX-512 and the AVX2 kernel (`-DBITE_NO_AVX512_DISPATCH`), `b_tensor_pairs` 
 columns of the full two-pass tensor. The MKL B tensor of this tree is memcmp-equal to a442c42 at 1 / 4 / 8 threads.
 The rest of the gap to MKL: its product runs faster per core (AVX-512 `dtrmm` / `dgemm` tiles). Not done: the no-BLAS
 eigen decomposition (`fallback::eigh`).
+## AKL005 / AKL006, 2026-12-24: B tensor, W52 item 8 (q8): benzene 16 threads, tile, aligned no-BLAS panels (backlog F8)
+
+Benzene 16-thread question (backlog row 16, 1.080 of 2026-11-29): `ab.sh` a442c42 against the W52 integration head
+(9702946 + bench cases), benzene def2-SVP + jkfit, `b_tensor_packed`, n = 15, exclusive AKL005: MKL 1.002 [0.998, 1.005],
+1.002 [0.991, 1.013], 1.004 [0.962, 1.048] at 1 / 8 / 16 threads (no difference; the 16-thread time is 0.61 of the
+8-thread one); no-BLAS 0.254 / 0.291 / 0.292 (the i41b kernel). Not reproduced; row 16 stays settled. The `_v0` / `_v1`
+B-tensor paths were deleted on 2026-11-30 / 2026-12-10; none is left in `src/`, `bench/`, `tests/` or the consumers.
+DUSK's `dgemm` after `b_tensor_pairs` (row 15): not re-measured (not reproduced in isolation on 2026-12-10).
+
+MKL tile (`kTriangularTile` 256): bench case `b_tensor_trmm` (AKL006, 4 repetitions, random T and X), blocks of 64
+and 256 rows (`apply_inverse_root` uses 64, 128 for naux > 2048): tile 128 and 512 are within 5 % of 256 at naux
+1000 / 2000 / 4000 and 1 / 8 threads (e.g. naux 2000, 64 rows, 8 threads: 576 / 604 / 582 GFLOP/s for 128 / 256 / 512;
+the largest gain, naux 4000, 256 rows, 8 threads, tile 512: 1.04); not changed, so the MKL B tensor keeps its bits.
+
+No-BLAS product (row F7 kernel): breakdown (`b_tensor_breakdown`, base) sucrose transform alone 48.9 GFLOP/s at 1
+thread against 80.8 with MKL, but 62 GFLOP/s for the same calls (128-row blocks of 76968 x 2143, same U) in a small
+harness (`scratch-w52-q8/tk.cpp`). Same library, same data: a harness that also builds a `DensityFitter`
+(`scratch-w52-q8/dz.cpp`) ran the identical loop in 6.9-7.1 s against 5.6-5.7 s. Not subnormals (none in the
+integrals or the result), not data, not the OpenMP region, not code alignment (`-falign-loops=64`,
+`-mbranches-within-32B-boundaries`: no change). The packed panel buffer placed at a 4096-byte boundary plus an offset
+(both harnesses, 1 thread): offset 0 or 512 bytes 5.60-5.64 s, offset 16 or 32 bytes 6.88-7.25 s: a panel row is 64
+bytes, and off a cache line every vector load from it is split over two lines. The buffers are now 64-byte aligned
+(`aligned64` in `linalg.cpp`, the packed operands of `trmm_rn_blocked` and `gemm_blocked`); same instructions, same
+bits. Harness after: sucrose transform alone 7.16 -> 5.81 s at 1 thread, 128-row calls at 48 threads 0.288 -> 0.248 s,
+benzene-sized calls at 16 threads 0.0036 -> 0.0031 s.
+
+`ab.sh` base (w52-q8-base, the same bench cases) against the branch, n = 10 paired rounds, exclusive AKL005 / AKL006,
+ratio new / old of the minimum time with 95 % interval at 1 / 8 / 16 / 48 threads (bench build with `BITE_BLAS=NONE`
+from a copy of `ab.sh`, `scratch-w52-q8/ab_blas.sh`):
+
+| Case | no-BLAS | MKL |
+|---|---|---|
+| benzene packed | 0.933 [0.918, 0.947] / 0.967 [0.931, 1.005] / 0.943 [0.896, 0.993] / 0.968 [0.908, 1.031] | 1.001 [0.998, 1.004] / 0.997 [0.982, 1.013] / 0.964 [0.925, 1.004] / 0.961 [0.892, 1.035] |
+| benzene pairs | 0.929 [0.918, 0.940] / 0.963 [0.922, 1.007] / 0.938 [0.900, 0.979] / 0.935 [0.874, 1.000] | 1.000 [0.995, 1.004] / 0.996 [0.989, 1.003] / 0.981 [0.955, 1.008] / 0.949 [0.891, 1.010] |
+| decane packed | 0.934 [0.904, 0.965] / 0.937 [0.924, 0.950] / 0.934 [0.919, 0.950] / 0.975 [0.937, 1.015] | 0.998 [0.991, 1.006] / 0.998 [0.979, 1.018] / 1.004 [0.990, 1.019] / 1.019 [0.949, 1.094] |
+| decane pairs | 0.912 [0.893, 0.932] / 0.959 [0.945, 0.973] / 0.957 [0.937, 0.977] / 1.067 [0.993, 1.146] | 1.000 [0.993, 1.006] / 0.994 [0.971, 1.018] / 1.002 [0.981, 1.024] / 0.989 [0.929, 1.051] |
+| sucrose packed | 0.894 [0.845, 0.946] / 0.936 [0.911, 0.962] / 0.980 [0.963, 0.998] / 0.987 [0.971, 1.004] | 0.993 [0.977, 1.008] / 0.998 [0.985, 1.011] / 1.001 [0.991, 1.011] / 1.014 [0.992, 1.036] |
+| sucrose pairs | 0.952 [0.902, 1.004] / 0.979 [0.950, 1.009] / 1.012 [0.989, 1.035] / 1.012 [0.975, 1.049] | 0.999 [0.995, 1.002] / 0.997 [0.977, 1.017] / 1.000 [0.970, 1.031] / 1.013 [0.952, 1.078] |
+
+`b_tensor_setup` (code unchanged): no difference except benzene no-BLAS 48 threads 0.869 [0.808, 0.935] and MKL
+benzene 1 thread 1.023, decane 8 / 16 threads 1.018 / 1.012 (identical `linalg.cpp` object code on both sides, so
+this is the noise floor of these millisecond cases). Nodes: AKL005 / AKL006 (2 x 24 cores), no-BLAS decane on AKL003G and
+MKL sucrose pairs on AKL002G (48 logical CPUs: 48 threads there share cores). The sucrose runs used the branch before
+the factorisation helpers were set back to the base (aligned there too in a first version); the timed code is the same.
+Directories `bench/20261224-*-q8-*`; per-thread table `scratch-w52-q8/q8sum.py <dir>`.
+
+No-BLAS sucrose `b_tensor_packed` 9.41 -> 8.02 s at 1 thread (MKL 6.89 s). The gain falls with the thread count: the
+worker threads' buffers come from other malloc arenas and are often aligned already, and the three-index integrals and
+memory traffic weigh more. Bits: no-BLAS sucrose B memcmp-equal to the base at 1 / 8 / 16 / 48 threads (hash
+2570e14d22ca7636, as i41b), `b_tensor_pairs` hash and the Q-range check unchanged; MKL B memcmp-equal to the base at
+1 / 8 / 16 / 48 threads (b4df0f6599a22236), the MKL object code of `linalg.cpp` is identical. Also tried, bit-preserving,
+not kept: A packed in micro-panels (slower), U packed once per chunk for several row passes (slower), the chain of a
+chunk carried across steps of 128 / 64 k so that a panel pair stays in L1 (+3 % at 1 thread, none at 48 threads). k
+chunks of 128 instead of 256 were 6-8 % faster on sucrose-sized calls but change the rounding of the no-BLAS B tensor.
 ## AKL005, 2026-12-23: `contract_point_potential` screening per point block (issue #47, backlog row 33)
 
 Question (DUSK, issue #47): sucrose / def2-SVP HF, grid level 1, 97837 points, 16 threads: a full COSX K build takes

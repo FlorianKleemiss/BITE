@@ -2,8 +2,8 @@
 // anonymous namespace of bench/main.cpp): the two-pass path (the public default) against the bare
 // three-index integrals and, for b_tensor_pairs, against the batched path ("batched": transformation while the
 // integrals are in cache, b_tensor_pairs over the full Q range), same binary, interleaved by scf_case.
-// benzene, decane and eicosane, def2-SVP + def2-universal-jkfit, 1 / 8 / 16 threads. "b_tensor_setup" times the
-// DensityFitter construction with the inverse root (metric, factorisation, inversion) that the other cases leave out.
+// benzene, decane, eicosane and sucrose, def2-SVP + def2-universal-jkfit, 1 / 8 / 16 / 48 threads. "b_tensor_setup"
+// times the DensityFitter construction with the inverse root (metric, factorisation, inversion) that the other cases leave out.
 // Run: tools\run_bench.ps1 -Suite scf -Filter "b_tensor" ...
 #pragma once
 }  // namespace
@@ -12,6 +12,8 @@
 #include <cstring>
 #include "drivers/parallel.hpp"
 namespace {
+
+std::vector<Atom> bench_sucrose();  // scf_cases_pointpot.hpp
 
 // step-1 timing of the product T <- T X (X upper triangular, naux x naux) over blocks of rows, one block per task,
 // sequential BLAS inside a task: dtrmm blocks of 64, larger blocks, dtrmm+dgemm column tiles, full dgemm
@@ -66,7 +68,7 @@ void b_tensor_trmm_timing(Ctx& c) {
 }
 // Diagnostic for docs/optimization-backlog.md rows 4/6 (-Filter "b_tensor_breakdown [system]"): where the time of
 // b_tensor_packed goes (three-index integrals, zero-row scan, transformation alone with its GFLOP/s, one parallel
-// copy of the tensor as the memory-traffic reference) at 1 / 8 / 16 / 24 threads.
+// copy of the tensor as the memory-traffic reference) at 1 / 8 / 16 / 24 / 48 threads.
 void b_tensor_breakdown(Ctx& c) {
   if (c.opt.filter.find("b_tensor_breakdown") == std::string::npos) return;
   auto opt_nt = [](int nt) {
@@ -77,7 +79,8 @@ void b_tensor_breakdown(Ctx& c) {
   const std::string fsys = c.opt.filter.size() > 19 ? c.opt.filter.substr(19) : std::string();
   for (const auto& [label, atoms] : {std::pair<const char*, std::vector<Atom>>{"benzene", testing::benzene()},
                                      std::pair<const char*, std::vector<Atom>>{"decane", testing::decane()},
-                                     std::pair<const char*, std::vector<Atom>>{"eicosane", testing::alkane(20)}}) {
+                                     std::pair<const char*, std::vector<Atom>>{"eicosane", testing::alkane(20)},
+                                     std::pair<const char*, std::vector<Atom>>{"sucrose", bench_sucrose()}}) {
     if (!fsys.empty() && fsys.find(label) == std::string::npos) continue;
     const Basis o = load_basis(atoms, "def2-svp"), jk = load_basis(atoms, "def2-universal-jkfit");
     const std::size_t n = o.nbf(), m = jk.nbf(), np = n * (n + 1) / 2, sz = np * m;
@@ -94,7 +97,7 @@ void b_tensor_breakdown(Ctx& c) {
         std::copy(s.data() + r0, s.data() + r1, d.data() + r0);
       });
     };
-    for (int nt : {1, 8, 16, 24}) {
+    for (int nt : {1, 8, 16, 24, 48}) {
       FitOptions fo;
       fo.exec.nthreads = nt;
       DensityFitter df(jk, fo);
@@ -141,7 +144,8 @@ void scf_cases_btensor(Ctx& c) {
   };
   for (const auto& [label, atoms] : {std::pair<const char*, std::vector<Atom>>{"benzene", testing::benzene()},
                                      std::pair<const char*, std::vector<Atom>>{"decane", testing::decane()},
-                                     std::pair<const char*, std::vector<Atom>>{"eicosane", testing::alkane(20)}}) {
+                                     std::pair<const char*, std::vector<Atom>>{"eicosane", testing::alkane(20)},
+                                     std::pair<const char*, std::vector<Atom>>{"sucrose", bench_sucrose()}}) {
     const std::string tag = std::string(label) + "/def2-SVP+jkfit";
     if (!c.opt.filter.empty() && ("scf/b_tensor_packed A/B " + tag).find(c.opt.filter) == std::string::npos &&
         ("scf/b_tensor_pairs A/B " + tag).find(c.opt.filter) == std::string::npos &&
@@ -149,8 +153,8 @@ void scf_cases_btensor(Ctx& c) {
       continue;
     const Basis o = load_basis(atoms, "def2-svp"), jk = load_basis(atoms, "def2-universal-jkfit");
     const std::size_t n = o.nbf(), m = jk.nbf(), np = n * (n + 1) / 2;
-    std::vector<std::unique_ptr<DensityFitter>> fit(17);
-    for (int nt : {1, 8, 16}) {
+    std::vector<std::unique_ptr<DensityFitter>> fit(49);
+    for (int nt : {1, 8, 16, 48}) {
       FitOptions fo;
       fo.exec.nthreads = nt;
       fit[static_cast<std::size_t>(nt)] = std::make_unique<DensityFitter>(jk, fo);
@@ -160,15 +164,15 @@ void scf_cases_btensor(Ctx& c) {
     const std::vector<ShellPair> pairs = coulomb_3c_significant_pairs(o, jk, opt_nt(8));
     const std::size_t plen = pair_blocks_size(o, jk, pairs);
     std::printf("[scf  ] %s: %zu functions, %zu aux functions, %zu significant shell pairs\n", tag.c_str(), n, m, pairs.size());
-    scf_case(c, "b_tensor_packed A/B " + tag, np * m, static_cast<double>(np * m), "elem", {1, 8, 16},
+    scf_case(c, "b_tensor_packed A/B " + tag, np * m, static_cast<double>(np * m), "elem", {1, 8, 16, 48},
              [&](int nt, double* out) { fi(nt).b_tensor_packed(o, out); },
              {{"coulomb_3c_packed", [&](int nt, double* out) { coulomb_3c_packed(o, jk, out, opt_nt(nt)); }, -1.0}});
-    scf_case(c, "b_tensor_pairs A/B " + tag, plen, static_cast<double>(plen), "elem", {1, 8, 16},
+    scf_case(c, "b_tensor_pairs A/B " + tag, plen, static_cast<double>(plen), "elem", {1, 8, 16, 48},
              [&](int nt, double* out) { fi(nt).b_tensor_pairs(o, pairs, out); },
              {{"batched", [&](int nt, double* out) { fi(nt).b_tensor_pairs(o, pairs, 0, m, out); }, 1e-12},
               {"coulomb_3c_pairs", [&](int nt, double* out) { coulomb_3c_pairs(o, jk, pairs, out, opt_nt(nt)); }, -1.0}});
     // set-up the cases above leave out: metric, factorisation, condition estimate and inverse root X
-    scf_case(c, "b_tensor_setup A/B " + tag, m * m, static_cast<double>(m * m), "elem", {1, 8, 16},
+    scf_case(c, "b_tensor_setup A/B " + tag, m * m, static_cast<double>(m * m), "elem", {1, 8, 16, 48},
              [&](int nt, double* out) {
                FitOptions fo;
                fo.exec.nthreads = nt;

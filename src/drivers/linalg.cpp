@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -756,6 +757,16 @@ constexpr int kMR = std::clamp(12 / kNV, 1, 6);  // rows of a register tile: 12 
 constexpr int kRB = 8 * sd::width;               // rows per chunk of the triangular solve: 8 accumulator vectors
 static_assert(kNR % sd::width == 0 || sd::width > kNR, "register tile width");
 
+/// n doubles of v, 64-byte aligned (v is resized to n + 7), for the packed operands of the products below
+/// (trmm_rn_blocked, gemm_blocked). A packed panel row (kNR doubles = 64 bytes) is then one cache line: vector loads
+/// from a panel 16 or 32 bytes off a line are split across two lines, which cost the triangular product about 20 % on
+/// a Xeon 8160 (malloc gives either, depending on the program's heap). Only the speed depends on it, never the bits.
+double* aligned64(std::vector<double>& v, std::size_t n) {
+  v.resize(n + 7);
+  const std::uintptr_t p = reinterpret_cast<std::uintptr_t>(v.data());
+  return v.data() + ((64 - p % 64) % 64) / sizeof(double);
+}
+
 /// Bp[(jb * kc + p) * kNR + c] = B[jb * kNR + c][p] for the n rows of B (row-major, ldb); rows beyond n are zero.
 void pack_rows(int n, int kc, const double* B, int ldb, double* Bp) {
   for (int jb = 0; jb * kNR < n; ++jb) {
@@ -1080,27 +1091,29 @@ void pack_upper(int kk, const double* U, int n, int p0, int c0, int nc, double* 
 /// place. An element q sums its chunks from the one containing q downwards.
 void trmm_rn_blocked(int m, int n, const double* U, double* B, int q0, int q1) {
   const bool v4 = use_v4();
-  std::vector<double> a, bp(2 * static_cast<size_t>(kKc) * kNR);
-  double* const bp1 = bp.data() + static_cast<size_t>(kKc) * kNR;
+  std::vector<double> abuf, bbuf;
+  double* const bp = aligned64(bbuf, 2 * static_cast<size_t>(kKc) * kNR);
+  double* const bp1 = bp + static_cast<size_t>(kKc) * kNR;
+  double* a = nullptr;
   for (int i0 = 0; i0 < m; i0 += kProdRows) {
     const int mb = std::min(kProdRows, m - i0);
     double* Bi = B + at(i0, 0, n);
     for (int c = (q1 - 1) / kKc; c >= 0; --c) {
       const int p0 = c * kKc, p1 = std::min(n, p0 + kKc), kw = p1 - p0;
-      a.resize(static_cast<size_t>(mb) * static_cast<size_t>(kw));
-      for (int r = 0; r < mb; ++r) std::copy(Bi + at(r, p0, n), Bi + at(r, p1, n), a.data() + at(r, 0, kw));
+      a = aligned64(abuf, static_cast<size_t>(mb) * static_cast<size_t>(kw));
+      for (int r = 0; r < mb; ++r) std::copy(Bi + at(r, p0, n), Bi + at(r, p1, n), a + at(r, 0, kw));
       for (int j0 = std::max(p0, q0) / kNR * kNR; j0 < q1;) {
         // AVX-512: panel pairs starting at an even panel (a pair never straddles a chunk), both full and needed
         const bool pair = v4 && j0 % (2 * kNR) == 0 && j0 + kNR < q1 && n - j0 >= 2 * kNR;
         const int nc = std::min(kNR, n - j0), kk0 = std::min(p1, j0 + nc) - p0;
-        pack_upper(kk0, U, n, p0, j0, nc, bp.data());
+        pack_upper(kk0, U, n, p0, j0, nc, bp);
         if (pair) {  // the second panel runs over up to kNR more rows (its diagonal block), the first one does not
           const int kk1 = std::min(p1, j0 + 2 * kNR) - p0;
           pack_upper(kk1, U, n, p0, j0 + kNR, kNR, bp1);
-          panel2_v4(mb, kk0, kk1, a.data(), kw, bp.data(), bp1, Bi + j0, n, j0 < p1);
+          panel2_v4(mb, kk0, kk1, a, kw, bp, bp1, Bi + j0, n, j0 < p1);
           j0 += 2 * kNR;
         } else {
-          panel_nn(mb, kk0, a.data(), kw, bp.data(), Bi + j0, n, nc, j0 < p1);
+          panel_nn(mb, kk0, a, kw, bp, Bi + j0, n, nc, j0 < p1);
           j0 += kNR;
         }
       }
@@ -1127,14 +1140,14 @@ void trmm_rn(int m, int n, const double* U, double* B, int q0, int q1, int nthre
 void gemm_blocked(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
                   int ldb, double* C, int ldc) {
   const bool v4 = use_v4();
-  std::vector<double> a, b;
+  std::vector<double> abuf, bbuf;
   for (int j0 = 0; j0 < n; j0 += kGemmCols) {
     const int nw = std::min(kGemmCols, n - j0), njb = (nw + kNR - 1) / kNR;
     for (int p0 = 0; p0 < k; p0 += kKc) {
       const int kw = std::min(kKc, k - p0);
-      b.resize(static_cast<size_t>(njb) * static_cast<size_t>(kw) * kNR);
+      double* const b = aligned64(bbuf, static_cast<size_t>(njb) * static_cast<size_t>(kw) * kNR);
       for (int jb = 0; jb < njb; ++jb) {
-        double* d = b.data() + static_cast<size_t>(jb) * static_cast<size_t>(kw) * kNR;
+        double* d = b + static_cast<size_t>(jb) * static_cast<size_t>(kw) * kNR;
         const int c0 = j0 + jb * kNR, nc = std::min(kNR, n - c0);
         for (int p = 0; p < kw; ++p)
           for (int cc = 0; cc < kNR; ++cc)
@@ -1142,19 +1155,19 @@ void gemm_blocked(bool transA, bool transB, int m, int n, int k, double alpha, c
       }
       for (int i0 = 0; i0 < m; i0 += kProdRows) {
         const int mb = std::min(kProdRows, m - i0);
-        a.resize(static_cast<size_t>(mb) * static_cast<size_t>(kw));
+        double* const a = aligned64(abuf, static_cast<size_t>(mb) * static_cast<size_t>(kw));
         for (int r = 0; r < mb; ++r)
           for (int p = 0; p < kw; ++p)
             a[at(r, p, kw)] = alpha * (transA ? A[at(p0 + p, i0 + r, lda)] : A[at(i0 + r, p0 + p, lda)]);
-        const double* bj = b.data();
+        const double* bj = b;
         const size_t panel = static_cast<size_t>(kw) * kNR;
         for (int jb = 0; jb < njb;) {
           const int c0 = j0 + jb * kNR;
           if (v4 && n - c0 >= 2 * kNR && jb + 1 < njb) {
-            panel2_v4(mb, kw, kw, a.data(), kw, bj + jb * panel, bj + (jb + 1) * panel, C + at(i0, c0, ldc), ldc, false);
+            panel2_v4(mb, kw, kw, a, kw, bj + jb * panel, bj + (jb + 1) * panel, C + at(i0, c0, ldc), ldc, false);
             jb += 2;
           } else {
-            panel_nn(mb, kw, a.data(), kw, bj + jb * panel, C + at(i0, c0, ldc), ldc, std::min(kNR, n - c0), false);
+            panel_nn(mb, kw, a, kw, bj + jb * panel, C + at(i0, c0, ldc), ldc, std::min(kNR, n - c0), false);
             ++jb;
           }
         }
