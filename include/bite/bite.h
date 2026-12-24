@@ -492,8 +492,10 @@ BITE_API int bite_coulomb_3c_hessian_lowrank(const bite_basis* orb, const int64_
  *   block(user, ish, jsh, buf): write buf[x][y][P] = Gamma[offset(ish) + x][offset(jsh) + y][P] for every function x
  *     of orbital shell ish, y of jsh and every auxiliary function P (nfunc(ish) nfunc(jsh) naux doubles, row-major,
  *     NOT zeroed); return 0 on success, any non-zero value to abort: the call then returns BITE_ERR_INTERNAL with
- *     "block callback returned <code>" in bite_last_error() and the result array is unspecified (it may be partly
- *     written; nothing is accumulated into it).
+ *     "block callback returned <code>" in bite_last_error() and the result array is left UNCHANGED (it is written
+ *     only after every block / bound call has succeeded). The first failure stops new tasks, but threads that are
+ *     already working still call block / bound until their current task ends, so the callbacks must tolerate calls
+ *     after one of them has returned an error.
  *   bound(user, ish, jsh, &B) (may be NULL): for ish >= jsh set B to an upper bound of |Gamma_mn^P| over m in ish,
  *     n in jsh (both orders) and every P; with screening a pair whose rigorous bound is below the threshold is
  *     skipped without calling block. Non-zero return aborts as for block. A bound that is too small breaks the
