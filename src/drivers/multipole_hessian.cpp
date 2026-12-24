@@ -65,36 +65,159 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
       cost.push_back(static_cast<double>(a.nprim * b.nprim) * (a.l + b.l + 2 + order) *
                      static_cast<double>(a.nfunc * b.nfunc) * static_cast<double>(nmp));
     }
+  // h[c * 21 + g] (g: AA xx..zz (6), BB (6), AB 3 x 3 row-major (9)) of the pair (i, j) contracted with D; false if all
+  // weights are zero (nothing to add). Same arithmetic for both schemes below.
+  auto pair_h = [&](size_t i, size_t j, drv::ThreadState& st, double* h) -> bool {
+    const ShellView a = basis.shell(i), b = basis.shell(j);
+    const size_t di = static_cast<size_t>(a.nfunc), dj = static_cast<size_t>(b.nfunc), blk = di * dj;
+    const bool diag = i == j;
+    std::vector<double>& w = st.w;
+    w.resize(blk);
+    double wmax = 0.0;
+    for (size_t x = 0; x < di; ++x)
+      for (size_t y = 0; y < dj; ++y) {
+        const size_t mu = a.offset + x, nu = b.offset + y;
+        const double v = diag ? D[mu * n + nu] : D[mu * n + nu] + D[nu * n + mu];
+        w[x * dj + y] = v;
+        wmax = std::max(wmax, std::abs(v));
+      }
+    if (wmax == 0.0) return false;
+    st.blk.resize(21 * nmp * blk);
+    double* d2 = st.blk.data();
+    kernel::multipole_hess(a, b, origin.data(), order, ang, st.ws, d2);
+    for (size_t c = 0; c < nmp; ++c)
+      for (size_t g = 0; g < 21; ++g) {
+        const double* v = d2 + (g * nmp + c) * blk;
+        double t = 0.0;
+        for (size_t e = 0; e < blk; ++e) t += w[e] * v[e];
+        h[c * 21 + g] = t;
+      }
+    return true;
+  };
+
+  // Scheme A (atom-pair tasks): the pairs are grouped by atom pair (hi >= lo) and cut into tasks of at most about
+  // 1/kTaskTarget of the total cost; every task sums its pairs, in order, into its own slot of 21 nmp doubles
+  // (normalised: hi-atom block, lo-atom block, AB with rows on hi); the slots are added to the output in task order,
+  // per component in parallel. Plan and sums depend on the problem only, so results are bit-identical for every
+  // thread count; many small tasks keep every thread busy, memory is ntask 21 nmp doubles (a few MB).
+  constexpr size_t kTaskTarget = 2048, kSlotBudget = size_t{1} << 22;  // slot doubles at most (32 MiB)
+  // natom <= 400: more atom pairs than kSlotBudget allows slots for are refused below anyway (and the key table stays small)
+  // Small problems (total estimated cost below kMinCost, e.g. water, C15H32 at order 1: a few ms) are faster with the
+  // fixed chunks (no planning, one parallel region); the choice depends on the problem only, never on the thread count.
+  constexpr double kMinCost = 4.0e6;  // between C15H32 order 1 (2.2e6, chunks faster) and order 2 (5.6e6, tasks faster)
+  double total = 0.0;
+  for (double c : cost) total += c;
+  const bool key_ok = natom <= 400 && total >= kMinCost;
+  std::vector<unsigned> key(key_ok ? items.size() : 0);
+  std::vector<size_t> perm;  // pair indices ordered by atom-pair key (counting sort, stable: original order within a key)
+  std::vector<size_t> tb;    // task bounds into perm
+  std::vector<double> tcost;
+  if (key_ok) {
+    const size_t nkey = static_cast<size_t>(natom) * (static_cast<size_t>(natom) + 1) / 2;
+    std::vector<size_t> start(nkey + 1, 0);
+    for (size_t t = 0; t < items.size(); ++t) {
+      const unsigned x = static_cast<unsigned>(basis.shell(items[t].first).atom);
+      const unsigned y = static_cast<unsigned>(basis.shell(items[t].second).atom);
+      const unsigned hi = std::max(x, y), lo = std::min(x, y);
+      key[t] = hi * (hi + 1) / 2 + lo;
+      ++start[key[t] + 1];
+    }
+    for (size_t k = 0; k < nkey; ++k) start[k + 1] += start[k];
+    perm.resize(items.size());
+    for (size_t t = 0; t < items.size(); ++t) perm[start[key[t]]++] = t;
+    const double target = total / static_cast<double>(kTaskTarget);
+    double acc = 0.0;
+    tb.push_back(0);
+    for (size_t t = 0; t < perm.size(); ++t) {
+      acc += cost[perm[t]];
+      if (t + 1 == perm.size() || key[perm[t + 1]] != key[perm[t]] || acc >= target) {
+        tb.push_back(t + 1);
+        tcost.push_back(acc);
+        acc = 0.0;
+      }
+    }
+  }
+  const size_t ntask = tcost.size();
+  if (key_ok && ntask * nmp * 21 <= kSlotBudget) {
+    std::vector<double> slots(ntask * nmp * 21, 0.0);
+    std::vector<size_t> ord(ntask);
+    for (size_t t = 0; t < ntask; ++t) ord[t] = t;
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return tcost[x] > tcost[y]; });
+    drv::parallel_tasks(ntask, opt.nthreads, [&](size_t q, drv::ThreadState& st) {
+      const size_t t = ord[q];
+      double* s = slots.data() + t * nmp * 21;
+      st.buf.resize(21 * nmp);
+      double* h = st.buf.data();
+      for (size_t u = tb[t]; u < tb[t + 1]; ++u) {
+        const size_t it = perm[u];
+        if (!pair_h(items[it].first, items[it].second, st, h)) continue;
+        const int aa = basis.shell(items[it].first).atom, ab = basis.shell(items[it].second).atom;
+        for (size_t c = 0; c < nmp; ++c) {
+          const double* hc = h + c * 21;
+          double* sc = s + c * 21;
+          if (aa == ab) {
+            for (int e = 0; e < 6; ++e) sc[e] += hc[e] + hc[6 + e];
+            for (int e = 0; e < 9; ++e) sc[12 + e] += hc[12 + e];
+          } else if (aa > ab) {
+            for (int e = 0; e < 21; ++e) sc[e] += hc[e];
+          } else {  // swap the roles of the two atoms: AA <-> BB, AB -> AB^T (exact)
+            for (int e = 0; e < 6; ++e) {
+              sc[e] += hc[6 + e];
+              sc[6 + e] += hc[e];
+            }
+            for (int x = 0; x < 3; ++x)
+              for (int y = 0; y < 3; ++y) sc[12 + 3 * x + y] += hc[12 + 3 * y + x];
+          }
+        }
+      }
+    });
+    // atom pair (hi, lo) of every task
+    std::vector<unsigned> thi(ntask), tlo(ntask);
+    for (size_t t = 0; t < ntask; ++t) {
+      const size_t it = perm[tb[t]];
+      const unsigned x = static_cast<unsigned>(basis.shell(items[it].first).atom);
+      const unsigned y = static_cast<unsigned>(basis.shell(items[it].second).atom);
+      thi[t] = std::max(x, y);
+      tlo[t] = std::min(x, y);
+    }
+    const size_t n3 = 3 * static_cast<size_t>(natom);
+    drv::parallel_for(nmp, opt.nthreads, [&](size_t c, drv::ThreadState&) {
+      double* H = out + c * n3 * n3;
+      std::fill(H, H + n3 * n3, 0.0);
+      for (size_t t = 0; t < ntask; ++t) {
+        const double* sc = slots.data() + (t * nmp + c) * 21;
+        const size_t a = 3 * static_cast<size_t>(thi[t]), b = 3 * static_cast<size_t>(tlo[t]);
+        if (a != b) {
+          for (size_t x = 0; x < 3; ++x)
+            for (size_t y = 0; y < 3; ++y) {
+              H[(a + x) * n3 + a + y] += sc[kernel::kHessSym[x][y]];
+              H[(b + x) * n3 + b + y] += sc[6 + kernel::kHessSym[x][y]];
+              const double v = sc[12 + 3 * x + y];
+              H[(a + x) * n3 + b + y] += v;
+              H[(b + y) * n3 + a + x] += v;
+            }
+        } else {
+          for (size_t x = 0; x < 3; ++x)
+            for (size_t y = 0; y < 3; ++y)
+              H[(a + x) * n3 + a + y] += sc[kernel::kHessSym[x][y]] + (sc[12 + 3 * x + y] + sc[12 + 3 * y + x]);
+        }
+      }
+    });
+    return;
+  }
+
+  // Scheme B (fallback: small problems, or slots above the budget, natom above a few hundred): fixed chunks of pairs, one
+  // upper-triangle buffer per chunk (hessian_accum.hpp (1)); at most 128 chunks, fewer for large natom.
   drv::HessianAccumulator acc(natom, cost, nmp);
   drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t ch, drv::ThreadState& st) {
     double* s = acc.slot(ch);
+    std::vector<double> hv(21 * nmp);
     for (size_t it = acc.begin(ch); it < acc.end(ch); ++it) {
       const size_t i = items[it].first, j = items[it].second;
       const ShellView a = basis.shell(i), b = basis.shell(j);
-      const size_t di = static_cast<size_t>(a.nfunc), dj = static_cast<size_t>(b.nfunc), blk = di * dj;
-      const bool diag = i == j;
-      std::vector<double>& w = st.w;
-      w.resize(blk);
-      double wmax = 0.0;
-      for (size_t x = 0; x < di; ++x)
-        for (size_t y = 0; y < dj; ++y) {
-          const size_t mu = a.offset + x, nu = b.offset + y;
-          const double v = diag ? D[mu * n + nu] : D[mu * n + nu] + D[nu * n + mu];
-          w[x * dj + y] = v;
-          wmax = std::max(wmax, std::abs(v));
-        }
-      if (wmax == 0.0) continue;
-      st.blk.resize(21 * nmp * blk);
-      double* d2 = st.blk.data();
-      kernel::multipole_hess(a, b, origin.data(), order, ang, st.ws, d2);
+      if (!pair_h(i, j, st, hv.data())) continue;
       for (size_t c = 0; c < nmp; ++c) {
-        double h[21];
-        for (size_t g = 0; g < 21; ++g) {
-          const double* v = d2 + (g * nmp + c) * blk;
-          double t = 0.0;
-          for (size_t e = 0; e < blk; ++e) t += w[e] * v[e];
-          h[g] = t;
-        }
+        const double* h = hv.data() + c * 21;
         double* sm = acc.matrix(s, c);
         double AA[9], BB[9];
         drv::sym9(h, 1.0, AA);

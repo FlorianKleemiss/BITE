@@ -2876,3 +2876,22 @@ One Slurm job, three builds of the same tree (899a0d7 + this change; MKL + Intel
   condition 2.2e9), so this is the conditioning of the fit (`docs/implementation.md`, "Error").
 - Code: `libbite.a` text 6.66 MB (pnd) -> 7.89 MB (pd), +1.22 MB (+18 %); v3 5.90 MB. The x86-64-v3 objects of the
   twelve sources are instruction for instruction those of #52 (no dispatch code in AVX2 builds).
+
+## AKL002, 2026-12-24: `multipole_hessian` work distribution (BITE #43 follow-up, backlog row 38)
+
+`bench/scf_cases_mphess.hpp` (new), origin (0.3, -0.2, 0.1), `ab.sh w52-q5-base w52-q5-multipole-par scf --filter mphess
+--n 10 --threads 48`, exclusive node AKL002 (Xeon Platinum 8160), `bench/20261224-090143-q5-mphess2`. New / old, minimum
+time per round, geometric mean with 95 % t-interval. Orders 1 and 2 have 3 and 6 components.
+
+| system / basis | order | 16 threads | 48 threads |
+|---|---|---|---|
+| C33H68 (101 atoms) def2-SVP | 2 | 0.873 [0.852, 0.893] | 0.688 [0.675, 0.702] |
+| C33H68 | 1 | 0.931 [0.912, 0.949] | 0.849 [0.809, 0.892] |
+| C15H32 (47 atoms) def2-SVP | 2 | 0.853 [0.844, 0.862] | 0.757 [0.721, 0.794] |
+| C15H32 | 1 | 1.068 [1.043, 1.095] | 1.208 [1.108, 1.316] |
+| water def2-TZVP | 2 / 1 | 1.118 [0.912, 1.370] / 1.488 [1.348, 1.641] | 1.392 [1.242, 1.561] / 1.374 [1.305, 1.446] |
+
+Water takes 0.1 to 0.9 ms, so the slower ratios there are about 0.1 to 0.25 ms of planning and a second parallel region.
+`multipole_deriv_atoms` (unchanged code): all 12 cases inside the interval. Output: the sums are ordered differently,
+largest deviation from the old code 4.3e-7 absolute (1.4e-14 of the largest element, order 4, C33H68); identical across
+1/3/16/48 threads (memcmp).
