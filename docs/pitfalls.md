@@ -369,6 +369,12 @@ Use `Screening::off()` when you need exact derivative tensors, for example in fi
 (`drivers.hpp:83-93`). The contracted drivers and `build_jk` also skip blocks whose bound times the density or
 coefficient maximum is below the threshold; each skipped block changes an element by at most
 `nfunc · threshold · max(1, w)` (`density_fitting.hpp:21-28`, `fock.hpp:16-20`). Keep `Rigorous` for reference results.
+A NaN or infinity in the density, coefficients or point factors of such a driver is not screened away: a call whose
+input has a non-finite entry runs unscreened (as `Screening::off()`), so the value reaches the output as in an unscreened
+call (`build_jk`, `StoredJK::contract`, `coulomb_4c_gradient/_hessian/_deriv_jk`, `contract_3c_*`,
+`coulomb_3c_deriv_atoms_*` including `_mo` / `_half`, `contract_point_potential*`; finite input is unchanged bit for bit). Exceptions that no
+screening change can reach: a `StoredJK` holds only the quartets that survived Schwarz screening at `create()`, and
+`contract_point_potential` with non-finite *coordinates* uses the per-point rule (issue #47).
 
 ## 6. C ABI
 

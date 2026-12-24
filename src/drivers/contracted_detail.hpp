@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -27,6 +28,7 @@
 
 #include "drivers/parallel.hpp"
 #include "drivers/screening.hpp"
+#include "drivers/options_check.hpp"
 #include "bite/basis.hpp"
 #include "bite/drivers.hpp"
 #include "integrals/kernels.hpp"
@@ -72,6 +74,14 @@ inline void require_ptr(const void* p, size_t n, const char* what) {
 inline double screen_threshold(const ExecOptions& opt) {
   const Screening& s = opt.screening;
   return (s.enabled && s.threshold > 0.0 && std::isfinite(s.threshold)) ? s.threshold : 0.0;
+}
+
+/// screen_threshold, but 0 (screening off) if the density / factor p[0, n) has a NaN or infinite entry: the screening
+/// maxima are formed with std::max, which ignores a NaN, so the value would be screened away instead of reaching the
+/// output as in an unscreened call. Finite input: identical to screen_threshold.
+inline double screen_threshold_finite(const ExecOptions& opt, const double* p, size_t n) {
+  const double tau = screen_threshold(opt);
+  return tau > 0.0 && !all_finite(p, n) ? 0.0 : tau;
 }
 
 struct PairIJ {

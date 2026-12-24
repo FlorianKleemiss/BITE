@@ -165,8 +165,10 @@ struct Setup3c {
   std::vector<int> auxslot;       // slot of every auxiliary shell's atom
   Coulomb3cDerivBounds bounds;    // per entry of pairs (only with screening)
   double tau = 0.0;
-  Setup3c(const Basis& orb, const Basis& aux, const AtomSlots& S, const ExecOptions& opt) {
-    tau = screen_threshold(opt);
+  // finite = false (the density / coefficients have a NaN or infinite entry): no screening, so that the value reaches
+  // the output as in an unscreened call (the pair and triple bounds do not see the weights)
+  Setup3c(const Basis& orb, const Basis& aux, const AtomSlots& S, const ExecOptions& opt, bool finite = true) {
+    tau = finite ? screen_threshold(opt) : 0.0;
     auxslot.resize(aux.nshell());
     bool aux_listed = false;
     for (size_t k = 0; k < aux.nshell(); ++k) {
@@ -227,7 +229,7 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
   if (n == 0) return;
 
   const Angular ang = orb.angular();
-  const Setup3c su(orb, aux, S, opt);
+  const Setup3c su(orb, aux, S, opt, drv::all_finite(D, ndens * n * n));
   const size_t np = su.pairs.size();
   if (np == 0) return;
   // pair weights w[p][d][r] (r over the pair block, symmetrised density), weight sums wsum[p][d] and their maximum
@@ -254,7 +256,7 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
           s += std::fabs(v);
         }
       wsum[p * ndens + d] = s;
-      mx = std::max(mx, s);
+      if (s > mx || s != s) mx = s;  // a NaN weight propagates (std::max would drop it)
     }
     wmax[p] = mx;
   });
@@ -321,7 +323,7 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
           bool any = false;
           for (size_t d = 0; d < ndens; ++d) {
             const double ws = wsum[p * ndens + d];
-            keep[d] = ws > 0.0 && (su.tau == 0.0 || bnd * ws >= su.tau);
+            keep[d] = !(ws == 0.0) && (su.tau == 0.0 || !(bnd * ws < su.tau));
             any = any || keep[d];
           }
           if (!any) continue;
@@ -370,7 +372,7 @@ void coulomb_3c_deriv_atoms_coefficients(const Basis& orb, const Basis& aux, siz
   if (total == 0) return;
   check_out_null(out, total, where, "out");
   const Angular ang = orb.angular();
-  const Setup3c su(orb, aux, S, opt);
+  const Setup3c su(orb, aux, S, opt, drv::all_finite(c, nvec * m));
   // index of every pair i >= j in su.pairs (-1: not relevant, zero blocks)
   const size_t ns = orb.nshell();
   std::vector<long> pidx(ns * (ns + 1) / 2, -1);
@@ -384,7 +386,7 @@ void coulomb_3c_deriv_atoms_coefficients(const Basis& orb, const Basis& aux, siz
       double s = 0.0;
       for (int f = 0; f < sc.nfunc; ++f) s += std::fabs(c[v * m + sc.offset + static_cast<size_t>(f)]);
       csum[k * nvec + v] = s;
-      cmax[k] = std::max(cmax[k], s);
+      if (s > cmax[k] || s != s) cmax[k] = s;  // a NaN coefficient propagates (std::max would drop it)
     }
   }
   const AuxData aux1(aux, opt.nthreads);
@@ -432,7 +434,7 @@ void coulomb_3c_deriv_atoms_coefficients(const Basis& orb, const Basis& aux, siz
         bool any = false;
         for (size_t v = 0; v < nvec; ++v) {
           const double cs = csum[k * nvec + v];
-          keep[v] = cs > 0.0 && (su.tau == 0.0 || bnd * cs >= su.tau);
+          keep[v] = !(cs == 0.0) && (su.tau == 0.0 || !(bnd * cs < su.tau));
           any = any || keep[v];
         }
         if (!any) continue;
@@ -634,7 +636,15 @@ std::vector<double> shell_column_weights(const Basis& orb, const MOSide& c) {
       const double* row = c.c + (v.offset + static_cast<size_t>(f)) * c.nmo;
       for (size_t p = 0; p < c.nmo; ++p) col[p] += std::fabs(row[p]);
     }
-    a[s] = *std::max_element(col.begin(), col.end());
+    double m = 0.0;
+    for (double x : col) {
+      if (x != x) {  // a NaN coefficient propagates (max_element would drop it)
+        m = x;
+        break;
+      }
+      m = std::max(m, x);
+    }
+    a[s] = m;
   }
   return a;
 }
@@ -696,7 +706,9 @@ void deriv_atoms_mo(const Basis& orb, const Basis& aux, MOSide c1, MOSide c2, st
 
   const Angular ang = orb.angular();
   const int nt = opt.nthreads;
-  const double tau = screen_threshold(opt);
+  // a NaN / infinite coefficient: no screening (the pair bounds do not see the column weights), see Setup3c
+  const bool finite_c = (c1.ident || drv::all_finite(c1.c, n * c1.nmo)) && (c2.ident || drv::all_finite(c2.c, n * c2.nmo));
+  const double tau = finite_c ? screen_threshold(opt) : 0.0;
   const size_t ns = orb.nshell(), nk = aux.nshell();
   const std::vector<double> w1 = shell_column_weights(orb, c1), w2 = shell_column_weights(orb, c2);
   // rigorous element bounds of every pair i >= j (global index i (i + 1) / 2 + j), once for all batches

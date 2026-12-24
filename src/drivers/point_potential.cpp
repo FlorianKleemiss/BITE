@@ -200,7 +200,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   drv::ctr::require_ptr(out, nd * npts * ldo, "output");
   if constexpr (contracted_hessian) drv::ctr::require_ptr(F, n * n, "density");
   if (!dense) drv::ctr::require_ptr(F, nd * npts * n, "F");
-  const double tau = hessian ? 0.0 : drv::ctr::screen_threshold(opt);
+  double tau = hessian ? 0.0 : drv::ctr::screen_threshold(opt);
   const size_t nblk = (npts + kBlock - 1) / kBlock;
   if (npts == 0) return;
   if (n == 0) {
@@ -217,13 +217,21 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
 
   // zero the output, global max |F| over every density (max is order independent)
   std::vector<double> fblk(nblk, 0.0);
+  std::vector<std::uint8_t> fbad(nblk, 0);  // a NaN or infinite F entry in the block (std::max would drop a NaN)
   drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
     const size_t g0 = b * kBlock, g1 = std::min(npts, g0 + kBlock);
     for (size_t s = 0; s < nd; ++s) std::fill(out + s * mstride + g0 * ldo, out + s * mstride + g1 * ldo, 0.0);
     if (!dense)
       for (size_t s = 0; s < nd; ++s)
-        for (size_t k = s * mstride + g0 * n; k < s * mstride + g1 * n; ++k) fblk[b] = std::max(fblk[b], std::fabs(F[k]));
+        for (size_t k = s * mstride + g0 * n; k < s * mstride + g1 * n; ++k) {
+          const double a = std::fabs(F[k]);
+          fblk[b] = std::max(fblk[b], a);
+          fbad[b] |= !(a <= std::numeric_limits<double>::max());
+        }
   });
+  // A non-finite F entry must reach the output as in an unscreened call: every screening bound formed with std::max
+  // / std::min ignores a NaN, so the whole call then runs unscreened (finite input: unchanged).
+  if (tau > 0.0 && std::any_of(fbad.begin(), fbad.end(), [](std::uint8_t v) { return v != 0; })) tau = 0.0;
   const double fglob = dense ? 1.0 : *std::max_element(fblk.begin(), fblk.end());
 
   // Shell pairs in natural order, with the point-independent bound when screening is active.
@@ -701,7 +709,14 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
   // Screening data (tau > 0): per point block, density and shell max |left| and max |right| over the block's points
   // and the shell's functions ([block][density][left, right][shell]), their maxima over all points ([density][left,
   // right][shell]), the pair envelopes.
-  const double tau = drv::ctr::screen_threshold(opt);
+  // a NaN or infinite factor entry: std::max in the bounds below would drop a NaN, so the call runs unscreened and the
+  // value reaches the output as in Screening::off (finite factors: unchanged)
+  const auto all_finite = [](std::span<const double> v) {
+    return std::all_of(v.begin(), v.end(), [](double x) { return std::fabs(x) <= std::numeric_limits<double>::max(); });
+  };
+  const double tau = drv::ctr::screen_threshold(opt) > 0.0 && !(all_finite(left) && all_finite(right))
+                         ? 0.0
+                         : drv::ctr::screen_threshold(opt);
   const size_t lrs = 2 * ns;  // stride of the densities in these tables
   std::vector<double> bmax, gmax;
   std::vector<GradEnv> own_env;

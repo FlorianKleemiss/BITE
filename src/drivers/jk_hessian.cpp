@@ -116,7 +116,9 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
   drv::require_hessian_ptr(Db, nterm * n2, what, "Db");
   std::fill(out, out + n3 * n3, 0.0);
   const int nt = opt.nthreads;
-  const double tau = drv::ctr::screen_threshold(opt);
+  const double tau = drv::ctr::screen_threshold_finite(opt, Da, nterm * n2) > 0.0
+                         ? drv::ctr::screen_threshold_finite(opt, Db, nterm * n2)
+                         : 0.0;
   const bool scr = tau > 0.0;
   const Angular ang = orb.angular();
 
