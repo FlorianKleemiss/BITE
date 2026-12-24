@@ -426,8 +426,8 @@ BITE_API int bite_coulomb_3c_hessian(const bite_basis* orb, const int64_t* orb_s
                                          const double* c, int64_t nc, double* out, int64_t nout,
                                          const bite_exec_options* opts);
 /* General weights (bite::coulomb_2c_hessian_general / coulomb_3c_hessian_general, BITE #50): nuclear Hessians of
- * sum_PQ G_PQ (P|Q) (G[naux][naux] row-major, nG >= naux^2) and of sum_mnP Gamma_mn^P (mn|P) (Gamma[nbf][nbf][naux]
- * row-major, nGamma >= nbf^2 naux; e.g. the RI-K term Gamma_mn^P = sum_ij C_mi C_nj d_ij^P); neither need be
+ * sum_PQ G_PQ (P|Q) (G[naux][naux] row-major, nG = naux^2 exactly) and of sum_mnP Gamma_mn^P (mn|P) (Gamma[nbf][nbf][naux]
+ * row-major, nGamma = nbf^2 naux exactly; e.g. the RI-K term Gamma_mn^P = sum_ij C_mi C_nj d_ij^P); neither need be
  * symmetric. Layout, shell atoms, natom and omega as bite_coulomb_2c_hessian / bite_coulomb_3c_hessian; the 3c form
  * screens triples by opts->screening / threshold as the C++ form (NULL opts: rigorous, 1e-14). Shells l <= 8. */
 BITE_API int bite_coulomb_2c_hessian_general(const bite_basis* aux, const int64_t* shell_atom, int64_t natom,
