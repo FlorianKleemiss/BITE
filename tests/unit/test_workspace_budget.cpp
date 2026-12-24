@@ -6,6 +6,8 @@
 // - a cap below one thread's need throws workspace_limit_error (a std::bad_alloc; C: BITE_ERR_OUT_OF_MEMORY)
 //   before any work, naming the entry point; a cap of 0 is no cap;
 // - nested entry points (DensityFitter::b_tensor_* around coulomb_3c_*) keep the outer budget;
+// - after uncapped calls (kept thread states with doubled capacities) a cap of exactly the estimate still runs;
+// - a refused call leaves its output untouched;
 // - Engine / DerivEngine report their held bytes and peak (C++ and C).
 #include <doctest.h>
 
@@ -50,6 +52,23 @@ Kept kept() {
     if (s->st) {
       ++k.states;
       k.max_peak = std::max(k.max_peak, sizeof(double) * s->st->peak());
+      k.sum += sizeof(double) * s->st->retained();
+    }
+  return k;
+}
+
+// the kept states of the latest capped call (the largest ThreadState::budget_id); states of threads it did not use
+// stay as earlier calls left them
+Kept kept_latest() {
+  auto& r = drv::detail::slot_registry();
+  std::lock_guard<std::mutex> lk(r.m);
+  std::uint64_t id = 0;
+  for (auto* s : r.slots)
+    if (s->st) id = std::max(id, s->st->budget_id);
+  Kept k;
+  for (auto* s : r.slots)
+    if (s->st && s->st->budget_id == id) {
+      ++k.states;
       k.sum += sizeof(double) * s->st->retained();
     }
   return k;
@@ -129,9 +148,12 @@ struct Setup {
 
 TEST_CASE("workspace_bytes: options default, argument checks, scaling with threads") {
   CHECK(ExecOptions{}.workspace_bytes_max == 0);
-  bite_exec_options c;
-  REQUIRE(bite_exec_options_init(&c) == BITE_OK);
-  CHECK(c.workspace_bytes_max == 0);
+  int64_t cap_c = -1;
+  REQUIRE(bite_get_workspace_bytes_max(&cap_c) == BITE_OK);
+  CHECK(cap_c == 0);
+  // the C option structs keep their layout (examples/python_ctypes declares 40 bytes)
+  CHECK(sizeof(bite_exec_options) == 40);
+  CHECK(sizeof(bite_fit_options) == 64);
 
   const Setup s("def2-svp");
   ExecOptions o1, o4;
@@ -295,14 +317,118 @@ TEST_CASE("workspace_bytes_max: DensityFitter keeps its budget around the nested
   CHECK_THROWS_AS(c.b_tensor_pairs(s.orb, pairs, q0, q1, sc.data()), workspace_limit_error);
   std::size_t d = 0;
   for (std::size_t i = 0; i < s.orb.nshell(); ++i) d = std::max<std::size_t>(d, s.orb.shell(i).nfunc);
+  WorkspaceArgs aq = a;
+  aq.q_slice = true;
+  const std::size_t one_q = workspace_bytes(Workload::ThreeCenter, s.orb, o1, aq);
+  CHECK(one_q == workspace_bytes(Workload::ThreeCenter, s.orb, o1, a) + 4 * sizeof(double) * ((1u << 17) + d * d * naux));
   FitOptions fq = fu;
-  fq.exec.workspace_bytes_max =
-      2 * (workspace_bytes(Workload::ThreeCenter, s.orb, o1, a) + 4 * sizeof(double) * ((1u << 17) + d * d * naux));
+  fq.exec.workspace_bytes_max = std::max(workspace_bytes(Workload::ThreeCenter, s.orb, o, aq) / 4, one_q);
   const DensityFitter q(s.aux, fq, 1);
   release_memory();
   q.b_tensor_pairs(s.orb, pairs, q0, q1, sc.data());
   CHECK(same(su, sc));
   CHECK(kept().states <= 2);
+}
+
+TEST_CASE("workspace_bytes_max: after uncapped calls, a cap of exactly the estimate runs") {
+  // kept thread states of uncapped calls hold doubled arenas and vector capacities; a capped call starts every thread
+  // from a fresh state sized for the cap (R10 review: mo_eri threw here with the warm states)
+  for (const char* basis : {"def2-svp", "cc-pvtz"}) {
+    const Setup s(basis);
+    for (int nt : {8, 2}) {
+      ExecOptions o, o1;
+      o.nthreads = nt;
+      o1.nthreads = 1;
+      for (const Case& c : s.cases()) {
+        const std::string what = std::string(basis) + " " + c.name + " nt=" + std::to_string(nt);
+        CAPTURE(what);
+        release_memory();
+        const Vec ref = c.run(o);
+        for (const std::size_t cap : {workspace_bytes(c.w, s.orb, o, c.args), workspace_bytes(c.w, s.orb, o1, c.args)}) {
+          (void)c.run(o);  // warm, uncapped
+          ExecOptions oc = o;
+          oc.workspace_bytes_max = cap;
+          Vec capped;
+          CHECK_NOTHROW(capped = c.run(oc));
+          CHECK(same(ref, capped));
+          CHECK(kept_latest().states >= 1);
+          CHECK(kept_latest().sum <= cap);
+          CHECK_NOTHROW(capped = c.run(oc));  // and again, with the states of the capped call
+          CHECK(same(ref, capped));
+        }
+      }
+      // DensityFitter::b_tensor_packed and the Q-slice b_tensor_pairs
+      WorkspaceArgs a, aq;
+      a.aux = aq.aux = &s.aux;
+      aq.q_slice = true;
+      FitOptions fu, fc, fq;
+      fu.exec = fc.exec = fq.exec = o;
+      fc.exec.workspace_bytes_max = workspace_bytes(Workload::ThreeCenter, s.orb, o, a);
+      fq.exec.workspace_bytes_max = workspace_bytes(Workload::ThreeCenter, s.orb, o, aq);
+      const DensityFitter u(s.aux, fu, 1), c(s.aux, fc, 1), q(s.aux, fq, 1);
+      const Vec ref = u.b_tensor_packed(s.orb);
+      (void)u.b_tensor_packed(s.orb);
+      Vec capped;
+      CHECK_NOTHROW(capped = c.b_tensor_packed(s.orb));
+      CHECK(same(ref, capped));
+      std::vector<ShellPair> pairs;
+      for (std::uint32_t i = 0; i < s.orb.nshell(); ++i)
+        for (std::uint32_t j = 0; j <= i; ++j) pairs.push_back({i, j});
+      const std::size_t len = pair_blocks_size(s.orb, s.aux, pairs), naux = s.aux.nbf(), q0 = naux / 4, q1 = naux / 2;
+      Vec su(len / naux * (q1 - q0)), sc(su.size());
+      u.b_tensor_pairs(s.orb, pairs, q0, q1, su.data());
+      u.b_tensor_pairs(s.orb, pairs, q0, q1, sc.data());
+      std::fill(sc.begin(), sc.end(), 0.0);
+      CHECK_NOTHROW(q.b_tensor_pairs(s.orb, pairs, q0, q1, sc.data()));
+      CHECK(same(su, sc));
+    }
+  }
+}
+
+TEST_CASE("workspace_bytes_max: a refused call leaves its output untouched") {
+  const Setup s("def2-svp");
+  ExecOptions o, o1;
+  o.nthreads = 4;
+  o1.nthreads = 1;
+  auto refused = [&](Workload w, const WorkspaceArgs& args) {
+    ExecOptions oc = o;
+    oc.workspace_bytes_max = workspace_bytes(w, s.orb, o1, args) - 8;
+    return oc;
+  };
+  const double mark = 12345.678;
+  auto untouched = [&](const Vec& v) {
+    return !v.empty() && std::all_of(v.begin(), v.end(), [&](double x) { return x == mark; });
+  };
+  // mo_eri
+  WorkspaceArgs wm;
+  wm.nmo = {s.nmo, s.nmo, s.nmo, s.nmo};
+  const MOCoefficients m{s.nmo, s.C};
+  Vec out(s.nmo * s.nmo * s.nmo * s.nmo, mark);
+  CHECK_THROWS_AS(mo_eri(s.orb, m, m, m, m, out, refused(Workload::MoEri, wm)), workspace_limit_error);
+  CHECK(untouched(out));
+  // coulomb_4c_hessian
+  const double cj = 0.5, ck = -0.25;
+  const std::size_t n3 = 3 * s.at.size();
+  Vec h(n3 * n3, mark);
+  CHECK_THROWS_AS(coulomb_4c_hessian(s.orb, 1, s.D.data(), s.D.data(), &cj, &ck, static_cast<int>(s.at.size()), h.data(),
+                                     refused(Workload::Coulomb4cHessian, {})),
+                  workspace_limit_error);
+  CHECK(untouched(h));
+  // contract_point_potential_gradient
+  WorkspaceArgs wg;
+  wg.gradient = true;
+  Vec bg(n3, mark), pg(s.pts.size(), mark);
+  CHECK_THROWS_AS(
+      contract_point_potential_gradient(s.orb, s.pts, s.F, s.F, bg, pg, refused(Workload::PointPotential, wg)),
+      workspace_limit_error);
+  CHECK(untouched(bg));
+  CHECK(untouched(pg));
+  // build_jk
+  Vec J(s.n * s.n, mark), K(s.n * s.n, mark);
+  CHECK_THROWS_AS(build_jk(s.orb, 1, s.D.data(), J.data(), K.data(), refused(Workload::BuildJK, {})),
+                  workspace_limit_error);
+  CHECK(untouched(J));
+  CHECK(untouched(K));
 }
 
 TEST_CASE("workspace_bytes_max: retained_bytes and the C ABI") {
@@ -362,16 +488,35 @@ TEST_CASE("workspace_bytes_max: retained_bytes and the C ABI") {
   REQUIRE(bite_coulomb_3c(orb, aux, ref.data(), static_cast<int64_t>(len), &c) == BITE_OK);
   ExecOptions o1 = o;
   o1.nthreads = 1;
-  c.workspace_bytes_max = std::max<int64_t>(est / 4, static_cast<int64_t>(workspace_bytes(Workload::ThreeCenter, s.orb, o1, a)));
+  // the cap of the C calls: bite_set_workspace_bytes_max (thread-local; bite_exec_options is unchanged)
+  const int64_t cap = std::max<int64_t>(est / 4, static_cast<int64_t>(workspace_bytes(Workload::ThreeCenter, s.orb, o1, a)));
+  REQUIRE(bite_set_workspace_bytes_max(cap) == BITE_OK);
+  int64_t got = 0;
+  REQUIRE(bite_get_workspace_bytes_max(&got) == BITE_OK);
+  CHECK(got == cap);
+  CHECK(bite_get_workspace_bytes_max(nullptr) == BITE_ERR_INVALID_ARGUMENT);
   release_memory();
   REQUIRE(bite_coulomb_3c(orb, aux, out.data(), static_cast<int64_t>(len), &c) == BITE_OK);
   CHECK(same(ref, out));
-  CHECK(kept().sum <= static_cast<std::size_t>(c.workspace_bytes_max));
-  c.workspace_bytes_max = 64;
+  CHECK(kept().sum <= static_cast<std::size_t>(cap));
+  release_memory();
+  REQUIRE(bite_coulomb_3c(orb, aux, out.data(), static_cast<int64_t>(len), nullptr) == BITE_OK);  // NULL options too
+  CHECK(kept().sum <= static_cast<std::size_t>(cap));
+  REQUIRE(bite_set_workspace_bytes_max(64) == BITE_OK);
   CHECK(bite_coulomb_3c(orb, aux, out.data(), static_cast<int64_t>(len), &c) == BITE_ERR_OUT_OF_MEMORY);
   CHECK(std::string(bite_last_error()).find("workspace_bytes_max") != std::string::npos);
-  c.workspace_bytes_max = -1;
-  CHECK(bite_coulomb_3c(orb, aux, out.data(), static_cast<int64_t>(len), &c) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_set_workspace_bytes_max(-1) == BITE_ERR_INVALID_ARGUMENT);
+  REQUIRE(bite_get_workspace_bytes_max(&got) == BITE_OK);
+  CHECK(got == 64);
+  REQUIRE(bite_set_workspace_bytes_max(0) == BITE_OK);
+  REQUIRE(bite_coulomb_3c(orb, aux, out.data(), static_cast<int64_t>(len), &c) == BITE_OK);
+  CHECK(same(ref, out));
+  int64_t est_q = 0;
+  REQUIRE(bite_workspace_bytes(BITE_WORKLOAD_B_TENSOR_Q_SLICE, orb, aux, &c, 1, 0, 0, nullptr, &est_q) == BITE_OK);
+  WorkspaceArgs aq = a;
+  aq.q_slice = true;
+  CHECK(static_cast<std::size_t>(est_q) == workspace_bytes(Workload::ThreeCenter, s.orb, o, aq));
+  CHECK(est_q > est);
 
   bite_engine* e = nullptr;
   REQUIRE(bite_engine_create(&e, 1) == BITE_OK);
