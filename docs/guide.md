@@ -124,7 +124,8 @@ inherits is C++20, the include directories and the OpenMP compile flag.
 * **Reusable objects.** `bite_fitter_*` (`DensityFitter`), `bite_stored_jk_*` (`StoredJK`) and
   `bite_point_potential_plan_*` (`PointPotentialPlan`, section 14): create once, call many times, destroy.
   The plan has `create(&plan, basis, opts)` (only `opts->nthreads` is used), `evaluate` (as
-  `bite_point_potential`), `contract` (as `bite_contract_point_potential`), `nbf`, `memory_bytes` and `destroy`;
+  `bite_point_potential`), `contract` (as `bite_contract_point_potential`), `contract_multi` (several densities in
+  one call, as `bite_contract_point_potential_multi`, section 14), `nbf`, `memory_bytes` and `destroy`;
   it copies the basis, takes `omega` and screening per call and gives the same bits as the calls with the basis.
   `bite_point_potential_plan_create_with_budget(&plan, basis, budget_bytes, opts)` caps the bytes of the pair
   data (see section 14); `create` keeps all of them. There is no gradient data (no C entry for
@@ -822,7 +823,7 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 
 Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
-(`memory_bytes()`) and MKL's buffers. The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap (merged after #44 and not covered: `coulomb_3c_hessian_general` / `coulomb_2c_hessian_general` (#50), `coulomb_4c_deriv_jk` (#49), the per-atom derivative drivers of #45, #48 and #51).
+(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap (merged after #44 and not covered: `coulomb_3c_hessian_general` / `coulomb_2c_hessian_general` (#50), `coulomb_4c_deriv_jk` (#49), the per-atom derivative drivers of #45, #48 and #51).
 
 How tight: estimate per thread / measured high-water mark of the busiest thread (issue #44 evaluation, Xeon 8160,
 1, 8 and 16 threads, def2-universal-jkfit, 1000 points, 8 MOs; ranges over the thread counts):
@@ -901,7 +902,7 @@ describe layouts, signs, screening and limits.
 | header | functions | computes |
 |---|---|---|
 | `grid.hpp` | `ao_values`, `ao_shell_radii`, `ao_shells_in_block`, `ao_ncomp`, `ao_comp`, `ao_nbf`, `AOShellPairBounds` | basis functions and their first to fourth derivatives at points (DFT, numerical integration; `deriv = 3` for GGA XC Hessians, `deriv = 4` for Hessians of Laplacian meta-GGAs); `out[comp][point][mu]` with 1, 4, 10, 20 or 35 components for `deriv` 0 to 4 (value; x y z; xx xy xz yy yz zz; xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz; xxxx xxxy xxxz xxyy xxyz xxzz xyyy xyyz xyzz xzzz yyyy yyyz yyzz yzzz zzzz, the component order of pyscf `eval_gto`; `ao_comp(nx, ny, nz)` gives the index), the output of each order a bit-identical prefix of the next; shell selection and shell-pair product bounds on each grid block. Serial and re-entrant. |
-| `point_potential.hpp` | `point_potential`, `contract_point_potential` | `(mu nu \| 1/\|r - r_g\|)` for grid points `r_g`, as tensor or contracted with `F[g][nu]` (semi-numerical exchange, COSX); `omega` as for every Coulomb class |
+| `point_potential.hpp` | `point_potential`, `contract_point_potential` | `(mu nu \| 1/\|r - r_g\|)` for grid points `r_g`, as tensor or contracted with `F[g][nu]` (semi-numerical exchange, COSX), also with several `F_s` in one call (see below); `omega` as for every Coulomb class |
 | `point_potential.hpp` | `point_potential_hessian` | Second derivatives with respect to the point coordinates. Output is `[point][xx,xy,xz,yy,yz,zz][mu][nu]`. Contract with the electronic density matrix for the electronic electric-field gradient. For Coulomb the trace is the contact term, -4π times the density at the point, not zero; subtract a third of it from the diagonal for the traceless tensor. The derivative evaluates every shell pair and supports the same `omega` values. |
 | `point_potential.hpp` | `contract_point_potential_hessian` | Electronic electric-field gradient for a single AO density. Output is `[point][xx,xy,xz,yy,yz,zz]`. Projects the density once per shell pair and contracts directly in the Hermite basis. |
 | `point_potential.hpp` | `contract_point_potential_gradient` | Analytic integral contribution to the COSX gradient for two grid-by-AO factors. Returns the basis-centre response by atom and the operator response by point. Screens by `opt.screening` like `contract_point_potential` (see below). |
@@ -975,6 +976,32 @@ DUSK's (sucrose / def2-SVP, 97830 points in calls of 8192 with a plan, 16 thread
 incremental build (a difference density of 1e-5) takes 0.79 and the full-density build 0.86 of the time before
 (`docs/benchmarks.md`, issue #47). What is left of the incremental build is mostly the integral work of the
 (pair, point)s the rule keeps, which a block test cannot remove.
+
+### Several densities per call
+
+`contract_point_potential(plan, npts, points, ndens, F, G, opt)` (also with the basis) contracts `ndens` factor
+matrices at once: UHF alpha and beta, the two factors `X D` and `X D^T` of a non-symmetric density, batched response
+densities. `F` and `G` hold the `ndens` matrices of `npts x nbf` one after another (`[s][g][mu]`). The integrals of
+a kept shell pair and point block are evaluated once and applied to every density; only the contraction with each
+`F_s` is repeated (issue #46).
+
+```cpp
+std::vector<double> F(2 * nb * n), G(2 * nb * n);  // [alpha, beta][point][mu]: F_s = w X D_s for this batch
+bite::contract_point_potential(plan, nb, pts, 2, F.data(), G.data(), opt);
+```
+
+The screening rule is that of the single-density call with the factor maxima taken over all densities: a
+(pair, point) is skipped only if it would be skipped for every density. Each `G_s` therefore keeps the single
+call's bound `|G_s - G_s(unscreened)| < nbf * threshold`. `ndens = 1` gives the bits of the single-density call.
+With more densities, `G_s` also receives the terms of the (pair, point)s that another density keeps, each below the
+threshold and each bringing `G_s` closer to the unscreened result, so it can differ from a separate call with `F_s`
+(sucrose bench at threshold 1e-11: at most 0.022 `nbf * threshold`). Results are bit-identical for every thread
+count and with or without a plan. `contract_point_potential_gradient(plan, points, ndens, left, right,
+basis_gradient, point_gradient)` does the same for `ndens` factor pairs, with `ndens` output blocks of each kind.
+From C: `bite_contract_point_potential_multi` and `bite_point_potential_plan_contract_multi`. On the COSX K bench
+of the previous section (sucrose / def2-SVP, 97830 points, 16 threads, threshold 1e-11) one call for UHF takes
+0.59 of the time of two single calls, and one call for a non-symmetric UHF build (four densities) 0.38 of four
+(`docs/benchmarks.md`, issue #46).
 
 ### Many point-potential calls with few points each
 

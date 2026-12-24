@@ -10,6 +10,8 @@
 //    threshold 0 bit-identical to Screening::off(); plan and thread counts bit-identical under screening.
 //  * block tests of the value screening (issue #47): contract_point_potential and point_potential with and without
 //    them (test hook) bit-identical, plan and no plan, compact and scattered point blocks; every block outcome taken.
+//  * several densities per call (issue #46): nd = 1 bit-identical to the single call, kept set = union, each
+//    density within the single-call bound, plan / threads bit-identical; the gradient with several factor pairs.
 //  * nthreads 1 and 4 bit-identical.
 #include <doctest.h>
 
@@ -857,4 +859,233 @@ TEST_CASE("PointPotentialPlan: memory_bytes and results do not depend on the bui
     CHECK(bytes[0] == ref.memory_bytes());
     CHECK(bytes[1] == ref.memory_bytes());
   }
+}
+
+// ---- several densities per call (issue #46) ----------------------------------------------------------------------
+
+namespace {
+
+/// Butane / def2-SVP points as in the issue #47 test: 32 per atom at 0.1 .. 6 bohr, atom after atom.
+Vec compact_points(const std::vector<Atom>& mol, std::uint64_t seed) {
+  Vec pts;
+  std::mt19937_64 rng(seed);
+  bite::testing::uniform_real_distribution<double> u(-1.0, 1.0), rad(0.1, 6.0);
+  for (const Atom& a : mol)
+    for (int k = 0; k < 32; ++k) {
+      double v[3] = {u(rng), u(rng), u(rng)};
+      const double s = rad(rng) / std::max(1e-3, std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+      for (int d = 0; d < 3; ++d) pts.push_back(a.position[d] + s * v[d]);
+    }
+  return pts;
+}
+
+Vec stacked(const std::vector<Vec>& F, std::size_t first, std::size_t nd) {
+  Vec out;
+  for (std::size_t s = first; s < first + nd; ++s) out.insert(out.end(), F[s].begin(), F[s].end());
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("contract_point_potential with several densities (issue #46): nd = 1 bits, union screening, contract") {
+  const auto mol = alkane(4);
+  const Basis b = load_basis(mol, "def2-svp");
+  const PointPotentialPlan plan(b);
+  const std::size_t n = b.nbf();
+  const Vec pts = compact_points(mol, 46);
+  const std::size_t np = pts.size() / 3, m = np * n;
+  // eight factors of different patterns and sizes (the union of the kept sets differs from each one)
+  const double scale[8] = {1.0, 3e-2, 1e-3, 1.0, 1e-5, 0.3, 1e-2, 1e-7};
+  std::vector<Vec> Fs;
+  for (std::size_t s = 0; s < 8; ++s) {
+    Fs.push_back(decaying_factor(b, pts, 460 + s));
+    for (double& x : Fs.back()) x *= scale[s];
+  }
+  for (double omega : {0.0, -0.4})
+    for (double tau : {1e-14, 1e-11, 1e-8}) {
+      ExecOptions o = with(omega, true, 4);
+      o.screening.threshold = tau;
+      std::vector<Vec> single, off;
+      std::vector<std::size_t> computed;
+      for (std::size_t s = 0; s < 8; ++s) {
+        drv::point_potential_block_stats(true);
+        single.push_back(contract_point_potential(plan, pts, Fs[s], o));
+        computed.push_back(drv::point_potential_block_stats(true).computed);
+        off.push_back(contract_point_potential(plan, pts, Fs[s], with(omega, false, 4)));
+      }
+      for (std::size_t nd : {1, 2, 4, 8}) {
+        const Vec F = stacked(Fs, 0, nd);
+        Vec G(nd * m, 7.0), Gp(nd * m, 8.0);
+        drv::point_potential_block_stats(true);
+        contract_point_potential(plan, np, pts.data(), nd, F.data(), Gp.data(), o);
+        const std::size_t cm = drv::point_potential_block_stats(true).computed;
+        contract_point_potential(b, np, pts.data(), nd, F.data(), G.data(), o);
+        CHECK(bit_equal(G, Gp));
+        // the kept (pair, point)s are the union of the single-density sets
+        std::size_t cmax = 0, csum = 0;
+        for (std::size_t s = 0; s < nd; ++s) cmax = std::max(cmax, computed[s]), csum += computed[s];
+        CHECK(cm >= cmax);
+        CHECK(cm <= csum);
+        if (nd == 1) CHECK(bit_equal(G, single[0]));
+        double worst = 0.0, dev = 0.0;
+        for (std::size_t s = 0; s < nd; ++s) {
+          const double slack = 1e-15 * max_abs(off[s]);
+          double es = 0.0, ds = 0.0;
+          for (std::size_t k = 0; k < m; ++k) {
+            es = std::max(es, std::fabs(G[s * m + k] - off[s][k]));
+            ds = std::max(ds, std::fabs(G[s * m + k] - single[s][k]));
+          }
+          INFO("nd " << nd << " s " << s << " max|G - G(off)| " << es << " max|G - G(single)| " << ds);
+          CHECK(es < static_cast<double>(n) * tau * (1.0 + 1e-12) + slack);
+          CHECK(ds < static_cast<double>(n) * tau * (1.0 + 1e-12) + slack);
+          worst = std::max(worst, es / (static_cast<double>(n) * tau));
+          dev = std::max(dev, ds);
+        }
+        MESSAGE("issue #46 omega " << omega << " tau " << tau << " nd " << nd << ": (pair, point)s " << cm << " (max "
+                                    << cmax << ", sum " << csum << "), max|G - G(off)| / (nbf tau) " << worst
+                                    << ", max|G - G(single)| " << dev);
+      }
+      // threads
+      const Vec F4 = stacked(Fs, 0, 4);
+      Vec G4(4 * m), Gt(4 * m);
+      contract_point_potential(plan, np, pts.data(), 4, F4.data(), G4.data(), o);
+      for (int nt : {1, 3, 8}) {
+        ExecOptions ot = o;
+        ot.nthreads = nt;
+        contract_point_potential(plan, np, pts.data(), 4, F4.data(), Gt.data(), ot);
+        CHECK(bit_equal(G4, Gt));
+      }
+      // a density whose |F| never exceeds another's adds no (pair, point): F0 keeps its single-call bits; -F0 gives
+      // exactly the negated bits, 0.5 F0 exactly the halved ones (the kept set of F0, not that of 0.5 F0 alone)
+      Vec Fx = Fs[0];
+      for (double x : Fs[0]) Fx.push_back(-x);
+      for (double x : Fs[0]) Fx.push_back(0.5 * x);
+      Vec Gx(3 * m);
+      contract_point_potential(b, np, pts.data(), 3, Fx.data(), Gx.data(), o);
+      bool neg = true, half = true;
+      for (std::size_t k = 0; k < m; ++k) {
+        neg = neg && Gx[m + k] == -single[0][k];
+        half = half && Gx[2 * m + k] == 0.5 * single[0][k];
+      }
+      CHECK(bit_equal(Vec(Gx.begin(), Gx.begin() + static_cast<std::ptrdiff_t>(m)), single[0]));
+      CHECK(neg);
+      CHECK(half);
+    }
+  // block tests off (test hook): the same bits for several densities too
+  {
+    struct HookReset {
+      ~HookReset() { drv::set_point_potential_block_tests(true); }
+    } reset;
+    ExecOptions o = with(0.0, true, 4);
+    o.screening.threshold = 1e-11;
+    const Vec F = stacked(Fs, 0, 4);
+    Vec G(4 * m), G0(4 * m);
+    contract_point_potential(plan, np, pts.data(), 4, F.data(), G.data(), o);
+    drv::set_point_potential_block_tests(false);
+    contract_point_potential(plan, np, pts.data(), 4, F.data(), G0.data(), o);
+    CHECK(bit_equal(G, G0));
+  }
+  // argument checks
+  ExecOptions o;
+  Vec G(2 * m);
+  CHECK_THROWS_AS(contract_point_potential(b, np, pts.data(), 2, nullptr, G.data(), o), std::invalid_argument);
+  CHECK_THROWS_AS(contract_point_potential(plan, np, pts.data(), 2, Fs[0].data(), nullptr, o), std::invalid_argument);
+  CHECK_NOTHROW(contract_point_potential(plan, np, pts.data(), 0, nullptr, nullptr, o));
+}
+
+TEST_CASE("contract_point_potential_gradient with several factor pairs (issue #46): nd = 1 bits, contract, threads") {
+  const auto mol = water_dimer_far();
+  const Basis b = load_basis(mol, "def2-svp");
+  const PointPotentialPlan plan(b, /*with_gradient=*/true);
+  const std::size_t n = b.nbf(), natom = mol.size();
+  Vec pts;
+  std::mt19937_64 rng(146);
+  bite::testing::uniform_real_distribution<double> u(-3.0, 3.0), uw(0.01, 1.0);
+  for (int rep = 0; rep < 10; ++rep)
+    for (std::size_t s = 0; s < b.nshell(); ++s)
+      for (int d = 0; d < 3; ++d) pts.push_back(b.shell(s).center[d] + u(rng));
+  const std::size_t np = pts.size() / 3, m = np * n, ng = 3 * natom + 3 * np;
+  const double scale[4] = {1.0, 1e-3, 0.2, 1e-6};
+  std::vector<Vec> Ls, Rs;
+  for (std::size_t s = 0; s < 4; ++s) {
+    Rs.push_back(decaying_factor(b, pts, 560 + s));
+    Ls.push_back(Rs.back());
+    for (std::size_t g = 0; g < np; ++g) {
+      const double w = uw(rng) * scale[s];
+      for (std::size_t mu = 0; mu < n; ++mu) Ls.back()[g * n + mu] *= w;
+    }
+  }
+  // the nd outputs in the layout of grad_call per density
+  auto multi = [&](bool with_plan, std::size_t nd, const Vec& L, const Vec& R, const ExecOptions& o) {
+    Vec ga(nd * 3 * natom), gp(nd * 3 * np), out;
+    if (with_plan) contract_point_potential_gradient(plan, pts, nd, L, R, ga, gp, o);
+    else contract_point_potential_gradient(b, pts, nd, L, R, ga, gp, o);
+    for (std::size_t s = 0; s < nd; ++s) {
+      out.insert(out.end(), ga.begin() + static_cast<std::ptrdiff_t>(s * 3 * natom),
+                 ga.begin() + static_cast<std::ptrdiff_t>((s + 1) * 3 * natom));
+      out.insert(out.end(), gp.begin() + static_cast<std::ptrdiff_t>(s * 3 * np),
+                 gp.begin() + static_cast<std::ptrdiff_t>((s + 1) * 3 * np));
+    }
+    return out;
+  };
+  for (double tau : {0.0, 1e-12, 1e-8}) {
+    ExecOptions o = with(-0.4, true, 3);
+    o.screening.threshold = tau;
+    std::vector<Vec> single, off;
+    for (std::size_t s = 0; s < 4; ++s) {
+      single.push_back(grad_call(b, pts, Ls[s], Rs[s], natom, o));
+      off.push_back(grad_call(b, pts, Ls[s], Rs[s], natom, with(-0.4, false, 3)));
+    }
+    for (std::size_t nd : {1, 2, 4}) {
+      const Vec L = stacked(Ls, 0, nd), R = stacked(Rs, 0, nd);
+      const Vec got = multi(false, nd, L, R, o);
+      CHECK(bit_equal(got, multi(true, nd, L, R, o)));
+      if (nd == 1) CHECK(bit_equal(got, single[0]));
+      for (std::size_t s = 0; s < nd; ++s) {
+        const Vec gs(got.begin() + static_cast<std::ptrdiff_t>(s * ng), got.begin() + static_cast<std::ptrdiff_t>((s + 1) * ng));
+        if (tau == 0.0) {  // unscreened: the same (pair, point)s, the same bits
+          CHECK(bit_equal(gs, single[s]));
+          continue;
+        }
+        // each density's error stays within the point-gradient bound of the single call (2 nbf^2 tau per point,
+        // hence per atom component at most 2 nbf^2 tau times the points)
+        const double slack = 1e-15 * max_abs(off[s]);
+        double dmax = 0.0, dsingle = 0.0;
+        bool ok = true;
+        for (std::size_t k = 0; k < ng; ++k) {
+          const double d = std::fabs(gs[k] - off[s][k]);
+          dmax = std::max(dmax, d);
+          dsingle = std::max(dsingle, std::fabs(gs[k] - single[s][k]));
+          ok = ok && d <= 2.0 * static_cast<double>(n * n) * tau * (k < 3 * natom ? static_cast<double>(np) : 1.0) + slack;
+        }
+        INFO("tau " << tau << " nd " << nd << " s " << s << " max|g - g(off)| " << dmax << " max|g - g(single)| "
+                    << dsingle);
+        CHECK(ok);
+      }
+    }
+    // threads; identical factor pairs give the single-call bits, a negated left factor the negated bits
+    const Vec L4 = stacked(Ls, 0, 4), R4 = stacked(Rs, 0, 4);
+    const Vec g4 = multi(true, 4, L4, R4, o);
+    for (int nt : {1, 2, 8}) {
+      ExecOptions ot = o;
+      ot.nthreads = nt;
+      CHECK(bit_equal(g4, multi(true, 4, L4, R4, ot)));
+    }
+    Vec Lx = Ls[0], Rx = Rs[0];
+    for (double x : Ls[0]) Lx.push_back(-x);
+    Rx.insert(Rx.end(), Rs[0].begin(), Rs[0].end());
+    const Vec gx = multi(false, 2, Lx, Rx, o);
+    bool neg = true;
+    for (std::size_t k = 0; k < ng; ++k) neg = neg && gx[ng + k] == -single[0][k];
+    CHECK(bit_equal(Vec(gx.begin(), gx.begin() + static_cast<std::ptrdiff_t>(ng)), single[0]));
+    CHECK(neg);
+  }
+  // sizes
+  Vec ga(2 * 3 * natom), gp(2 * 3 * np);
+  const Vec L2 = stacked(Ls, 0, 2);
+  CHECK_THROWS_AS(contract_point_potential_gradient(b, pts, 2, L2, Ls[0], ga, gp), std::invalid_argument);
+  CHECK_THROWS_AS(contract_point_potential_gradient(b, pts, 2, L2, L2, ga, std::span<double>(gp.data(), 3 * np)),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(contract_point_potential_gradient(b, pts, 0, L2, L2, ga, gp), std::invalid_argument);
+  CHECK_NOTHROW(contract_point_potential_gradient(b, pts, 0, {}, {}, {}, {}));
 }

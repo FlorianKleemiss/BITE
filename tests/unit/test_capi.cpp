@@ -1035,6 +1035,34 @@ TEST_CASE("capi: point-potential plan equals the C++ plan and the basis calls bi
     REQUIRE(bite_contract_point_potential(cb.h, npts, xyz.data(), F.data(), len(F), Gbasis.data(), len(Gbasis),
                                           &co) == BITE_OK);
     CHECK(same(Gbasis, G));
+
+    // several densities (issue #46): [s][point][mu]; ndens = 1 gives the single call's bits
+    Vec F3(3 * F.size());
+    for (std::size_t k = 0; k < F.size(); ++k) {
+      F3[k] = F[k];
+      F3[F.size() + k] = 0.37 * F[(k * 7) % F.size()];
+      F3[2 * F.size() + k] = -F[k];
+    }
+    Vec want3(F3.size()), G3(F3.size(), 1.0), G3basis(F3.size(), 2.0), G1(F.size(), 3.0);
+    contract_point_potential(plan, static_cast<std::size_t>(npts), xyz.data(), 3, F3.data(), want3.data(), opt);
+    REQUIRE(bite_point_potential_plan_contract_multi(cp.get(), npts, xyz.data(), 3, F3.data(), len(F3), G3.data(),
+                                                     len(G3), &co) == BITE_OK);
+    CHECK(same(want3, G3));
+    REQUIRE(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 3, F3.data(), len(F3), G3basis.data(),
+                                                len(G3basis), &co) == BITE_OK);
+    CHECK(same(want3, G3basis));
+    REQUIRE(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 1, F.data(), len(F), G1.data(), len(G1), &co) ==
+            BITE_OK);
+    CHECK(same(G, G1));
+    CHECK(bite_point_potential_plan_contract_multi(cp.get(), npts, xyz.data(), 3, F3.data(), len(F3) - 1, G3.data(),
+                                                   len(G3), &co) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 3, F3.data(), len(F3), G3.data(), len(G3) - 1,
+                                              &co) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), -1, F3.data(), len(F3), G3.data(), len(G3),
+                                              &co) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_point_potential_plan_contract_multi(nullptr, npts, xyz.data(), 3, F3.data(), len(F3), G3.data(),
+                                                   len(G3), &co) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 0, nullptr, 0, nullptr, 0, &co) == BITE_OK);
   }
   // NULL options = defaults; zero points is fine with NULL arrays
   {

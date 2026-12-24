@@ -366,8 +366,15 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
       // plus (issue #47) the block-test extremes (2 per shell) and the per-point coordinates and ones (4 per point)
       const std::size_t extra = 2 * r8(n * kPointPotentialBlock) + r8(kPointPotentialBlock * orb.nshell()) +
                                 r8(2 * orb.nshell()) + r8(4 * kPointPotentialBlock);
-      t.total += extra;
-      t.arena += extra;
+      // several densities (issue #46): F^T and G^T of every density; the gradient driver also holds the factor
+      // maxima per density (2 per shell and point, 2 per shell); the probe above ran with one density
+      std::size_t more = 0;
+      if (a.ndens > 1) {
+        more = (a.ndens - 1) * 2 * r8(n * kPointPotentialBlock);
+        if (a.gradient) more += (a.ndens - 1) * (r8(2 * orb.nshell() * kPointPotentialBlock) + r8(2 * orb.nshell()));
+      }
+      t.total += extra + more;
+      t.arena += extra + more;
       return t;
     }
     case Workload::AOValues:

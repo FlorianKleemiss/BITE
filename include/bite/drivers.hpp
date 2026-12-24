@@ -309,7 +309,7 @@ enum class Workload : int {
 
 struct WorkspaceArgs {
   const Basis* aux = nullptr;           ///< auxiliary basis (ThreeCenter, ContractThreeCenter; optional for the engines)
-  std::size_t ndens = 1;                ///< densities / coefficient vectors (BuildJK, ContractThreeCenter)
+  std::size_t ndens = 1;                ///< densities / coefficient vectors (BuildJK, ContractThreeCenter, PointPotential)
   int deriv = 0;                        ///< AOValues: derivative order 0..3
   bool gradient = false;                ///< PointPotential: also the gradient driver
   bool q_slice = false;                 ///< ThreeCenter: the Q-slice DensityFitter::b_tensor_pairs (its batch buffers)

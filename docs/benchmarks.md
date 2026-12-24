@@ -2767,3 +2767,50 @@ A first run with block tests also on 1-point calls measured those at 1.006 [1.00
 [0.801, 0.899]); hence the 8-point minimum. In DUSK terms, if its grid and factors behave like the bench case, an
 incremental build at 4.1 s would take about 3.2 s and a full one at 7-8 s about 6-7 s (not measured on DUSK's data);
 the rest of the floor is integral work on pairs the rule keeps plus per-(pair, block) overhead (backlog row 33).
+
+## AKL005, 2026-12-24: `contract_point_potential` with several densities per call (issue #46, backlog row 36)
+
+Question (DUSK, issue #46): UHF (2 densities), `build_nonsymmetric` (2 factors per density) and batched response
+products call `contract_point_potential` once per density, so the pair integrals A of every kept (pair, point) are
+evaluated nd times. Change: `contract_point_potential(..., ndens, F, G, ...)` (and the plan overload, C
+`bite_contract_point_potential_multi` / `bite_point_potential_plan_contract_multi`) evaluates R and the gemm of a
+kept (pair, 128-point block) once and contracts with every density; screening with the factor maxima over the
+densities (a (pair, point) is skipped only if every density would skip it). `contract_point_potential_gradient`
+got the same form for ndens factor pairs. Bench cases (new, same grid, plan, 8192-point calls, 16 threads and
+threshold 1e-11 as the issue #47 cases): UHF (D_alpha, D_beta = D / 2 +- a spin-like pattern / 10; 2 densities)
+and a non-symmetric UHF build (D_s + N_s and its transpose per spin; 4 densities); old = one call per density
+(ed8cc89, worktree `w52-i46-base`), new = one call per batch.
+
+`ab.sh` n = 12, exclusive AKL005, `bench/20261224-044919-i46-multi3`, new / old with 95 % interval:
+
+| case | new / old | old -> new (median of 12) |
+|---|---|---|
+| COSX K sucrose / def2-SVP, 97830 points, UHF (2 densities), 1e-11, 16 threads | 0.591 [0.562, 0.623] | 5.30 s -> 3.22 s |
+| same, non-symmetric UHF (4 densities) | 0.377 [0.361, 0.395] | 11.11 s -> 4.15 s |
+
+A multi call costs about 1.2 (2 densities) and 1.5 (4 densities) single-density calls; the rest per density is the
+contraction with F_s (about 15 % of a single call in the issue #47 profile) and the transposes of F and G. Rough
+timings in the scratch driver (shared AKL005, best of 3, 8 densities incl. D and dD): 2 / 4 / 8 densities 0.58 /
+0.39 / 0.32 of the separate calls. (pair, point)s computed at 1e-11: UHF 1.21e9 in one call against 1.20e9 for one
+spin alone (2.40e9 for both calls); four densities (D_alpha, D_beta, D_alpha + N and its
+transpose) 1.21e9 (4.80e9).
+
+Accuracy (scratch driver on the bench data, 8 densities: UHF, non-symmetric UHF, D, dD; thresholds 1e-14, 1e-11,
+1e-8; nd = 1, 2, 4, 8): nd = 1 is bit-identical (memcmp, 4.2e7 doubles) to the single call, and the single call is
+bit-identical to the tree before (9 G arrays: D, D_alpha, dD at the three thresholds). For nd > 1 each density's
+G differs from its separate call by the terms another density keeps: at most 0.013 / 0.014 / 0.022 nbf tau (nd 2 /
+4 / 8, threshold 1e-11; 1e-14 and 1e-8 alike); the error against `Screening::off()` stays within the single-call
+bound, max |G - G(off)| / (nbf tau) <= 0.0235 over all densities, nd and thresholds (single calls up to 0.027);
+the difference density in the 8-density call drops from 0.022 to 2e-6 (the full densities keep nearly every term).
+1, 3 and 16 threads give identical bits for nd 4 and 8.
+
+Single-density calls: the first version looped over the densities with a run-time count also for one density;
+`ab.sh` measured 1-point calls at 1.052 [1.043, 1.062] / 1.053 [1.042, 1.065] and 8-point calls at 1.03
+(`bench/20261224-042932-i46-small`). The single-density calls now use an instantiation with the count fixed at 1:
+all small-call cases no difference (`bench/20261224-044556-i46-small3`, AKL005, n = 12). All `pointpot` cases,
+n = 10, exclusive AKL002G (`bench/20261224-044927-i46-all2`): the two multi cases 0.605 [0.581, 0.630] / 0.390
+[0.376, 0.404], three gradient cases 0.984 faster, 17 value cases 1.010 to 1.052 slower (small and plan-budget calls
+of 8 and 64 points, 4000-point contract, dD 1.020); a rerun of every `contract` case of the scf suite on AKL005
+(n = 12, `bench/20261224-051516-i46-contract`) found 39 of 40 no difference, the one flagged an untouched StoredJK
+case (1.010 [1.000, 1.020]), so the AKL002G picture is not reproduced. Not measured on DUSK's own grids and
+factors.

@@ -103,7 +103,10 @@ struct Setup {
     for (std::size_t i = 0; i < C.size(); ++i) C[i] = 0.01 * double((i * 7) % 13) - 0.05;
   }
   std::vector<Case> cases() const {
-    WorkspaceArgs none, wa, wg, wm;
+    WorkspaceArgs none, wa, wg, wm, wd4, wg4;
+    wd4.ndens = 4;
+    wg4.gradient = true;
+    wg4.ndens = 4;
     wa.aux = &aux;
     wg.gradient = true;
     wm.nmo = {nmo, nmo, nmo, nmo};
@@ -132,6 +135,23 @@ struct Setup {
          [this](const ExecOptions& o) {
            Vec bg(3 * at.size()), pg(pts.size());
            contract_point_potential_gradient(orb, pts, F, F, bg, pg, o);
+           bg.insert(bg.end(), pg.begin(), pg.end());
+           return bg;
+         }},
+        {"contract_point_potential x4 densities", Workload::PointPotential, wd4,
+         [this](const ExecOptions& o) {
+           Vec F4;
+           for (int d = 0; d < 4; ++d) F4.insert(F4.end(), F.begin(), F.end());
+           Vec G4(4 * F.size());
+           contract_point_potential(orb, pts.size() / 3, pts.data(), 4, F4.data(), G4.data(), o);
+           return G4;
+         }},
+        {"contract_point_potential_gradient x4 densities", Workload::PointPotential, wg4,
+         [this](const ExecOptions& o) {
+           Vec F4;
+           for (int d = 0; d < 4; ++d) F4.insert(F4.end(), F.begin(), F.end());
+           Vec bg(4 * 3 * at.size()), pg(4 * pts.size());
+           contract_point_potential_gradient(orb, pts, 4, F4, F4, bg, pg, o);
            bg.insert(bg.end(), pg.begin(), pg.end());
            return bg;
          }},

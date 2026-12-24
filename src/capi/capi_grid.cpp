@@ -120,6 +120,19 @@ int bite_contract_point_potential(const bite_basis* basis, int64_t npts, const d
   });
 }
 
+int bite_contract_point_potential_multi(const bite_basis* basis, int64_t npts, const double* xyz, int64_t ndens,
+                                        const double* F, int64_t nF, double* G, int64_t nG,
+                                        const bite_exec_options* opts) {
+  return guard([&] {
+    const bite::Basis& b = B(basis);
+    const std::size_t n = grid_size(npts, xyz), nd = count(ndens, "ndens"), needed = mul(nd, n, b.nbf());
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(F, nF, needed, "F");
+    check_out(G, nG, needed, "G buffer");
+    if (needed != 0) bite::contract_point_potential(b, n, xyz, nd, F, G, op);
+  });
+}
+
 }  // extern "C"
 
 // Outside extern "C" on purpose: with /EHsc (clang-cl, MSVC) a C-linkage function is assumed never to throw,
@@ -198,6 +211,19 @@ int bite_point_potential_plan_contract(const bite_point_potential_plan* plan, in
     check_in(F, nF, needed, "F");
     check_out(G, nG, needed, "G buffer");
     if (needed != 0) bite::contract_point_potential(p, n, xyz, F, G, op);
+  });
+}
+
+int bite_point_potential_plan_contract_multi(const bite_point_potential_plan* plan, int64_t npts, const double* xyz,
+                                             int64_t ndens, const double* F, int64_t nF, double* G, int64_t nG,
+                                             const bite_exec_options* opts) {
+  return guard([&] {
+    const bite::PointPotentialPlan& p = plan_of(plan);
+    const std::size_t n = grid_size(npts, xyz), nd = count(ndens, "ndens"), needed = mul(nd, n, p.basis().nbf());
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(F, nF, needed, "F");
+    check_out(G, nG, needed, "G buffer");
+    if (needed != 0) bite::contract_point_potential(p, n, xyz, nd, F, G, op);
   });
 }
 
