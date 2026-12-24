@@ -28,8 +28,9 @@
 // and leave it once per batch, row by row, through 4 x 4 register transposes (store_block). Writing the
 // per-shell results to a stack array and extracting them lane by lane into the rows was half the run time
 // at deriv 1 and 2 (sections switched off in turn, 2026-11-28); the transposes alone, without writing
-// straight into the buffer, were neutral (2026-11-26 and 2026-11-28). Also measured neutral: skipping
-// primitives whose exponential underflows in every lane.
+// straight into the buffer, were neutral (2026-11-26 and 2026-11-28). Also measured neutral (2026-11-26, scalar-era
+// code): skipping primitives whose exponential underflows in every lane; deciding it from the argument, before the
+// exp, is kept since 2026-12-24 (EXPONENTIALS below).
 // ANGULAR PART, l <= kLt = 6 (shell_ang<D, L>): compiled per l, so the cartesian polynomial and its
 // derivatives are straight-line code (exponents i, j, k known at compile time, no branches), and cart->sph is
 // unrolled from compile-time sparse rows of math/cart2sph_tables.inc (sph_ct: the non-zeros of each row in
@@ -42,7 +43,12 @@
 // point but 216 distinct (centre, exponent) pairs) evaluated the same exp several times. Per call, plan_exp
 // maps every primitive of the shell list to its first occurrence (same centre and exponent bit for bit, so the
 // same x, y, z, r^2 and a r^2): the first one computes and keeps it, the later ones load it. Bit-identical to
-// computing it again; a list without any repeat runs the plain loop. Profile before (2026-12-11, gperftools,
+// computing it again; a list without any repeat runs the plain loop. Exact zeros (W52 Q4, 2026-12-24): a primitive
+// with a r^2 > kernel::kExpNegZero in every lane of the batch has exp_neg exactly +0 there, so it is skipped with its
+// radial-sum updates; those would add +0 or -0 to sums that start at +0 and cannot become -0, so every bit is unchanged
+// (memcmp against the code before, orders 0..4); it pays for tight primitives on distant centres (docs/benchmarks.md,
+// W52 Q4). The shells of the list are also taken from Basis::shell once per call (plan_exp,
+// AoWork::views), not once per shell and batch. Profile before (2026-12-11, gperftools,
 // 1 thread, deriv 2): exp 19 % (benzene def2-TZVP, no repeats) and 27 % (benzene cc-pVQZ) of the ao_values
 // time; stores 39 / 33 %, shell_out 19 / 16 %, the other radial work about 15 %, cart->sph 4.5 / 5.8 %,
 // cartesian polynomial 3 / 4 %.
@@ -51,10 +57,14 @@
 // shortcut: deriv 3 (third derivatives, 2026-12-12, for a GGA XC Hessian) shares the d0-d2 machinery and had no
 // speed pass of its own: known-zero cartesian third derivatives (l < 3) are multiplied out, cart->sph runs over all
 // 20 components, d3_out recomputes the Kronecker sums per function.
-// shortcut: deriv 4 (fourth derivatives, 2026-12-23, issue #48, for Hessians of Laplacian meta-GGAs) likewise had no
-// speed pass: cart->sph over all 35 components, the 35 radial derivatives d^gamma g per contraction also for shells
-// whose functions need only some of them (only the Leibniz terms of zero angular derivatives, |beta| > l, are left
-// out, for l <= 6); the l > 6 path keeps about 100 KB of stack (cart and sbuf of 35 components).
+// deriv 4 (fourth derivatives, 2026-12-23, issue #48, for Hessians of Laplacian meta-GGAs): since W52 Q4 (2026-12-24)
+// shells of one primitive with 1 <= l <= 6 form components 20..34 from the separable form c e P_i(x) P_j(y) P_k(z)
+// (shell_ang_d4sep in ao_grid_kernels.hpp; within 5e-15 of the component maximum of the Leibniz sum, components 0..19
+// unchanged), d4 0.83 to 0.87 of the time before at 1 thread, 0.95 at 16 threads (docs/benchmarks.md).
+// shortcut: deriv 4 for s shells, contracted shells and l > 6 keeps the Leibniz sum: the 35 radial derivatives
+// d^gamma g per contraction also for shells whose functions need only some of them (only the Leibniz terms of zero
+// angular derivatives, |beta| > l, are left out, for l <= 6); cart->sph over all 35 components; the l > 6 path keeps
+// about 100 KB of stack (cart and sbuf of 35 components).
 // FILES. The kernels (angular part, shell_out, the batch loop) are in ao_grid_kernels.hpp; deriv 3 is evaluated in
 // its own translation unit, ao_grid_d3.cpp, entered from the public functions below for deriv > 2 (not from the
 // dispatcher eval), and deriv 4 in ao_grid_d4.cpp, entered from ao_grid_d3.cpp. In this file, with the deriv-3 path inlined into the dispatcher or referenced from it as an
@@ -88,13 +98,14 @@ struct AoWork final : drv::Retained {
     std::uint32_t pos, stamp;
   };
   std::vector<vd> radial, obuf, ecache;
+  std::vector<ShellView> views;       // the shells of the list (plan_exp)
   std::vector<int> eplan;             // per primitive of the shell list, see plan_exp
   std::vector<unsigned char> sreuse;  // per shell of the list: 1 if eplan has a non-zero entry for it
   std::vector<ExpKey> etab;           // open-addressing hash table of plan_exp, entries valid when stamp matches
   std::uint32_t stamp = 0;
   std::size_t doubles() const noexcept override {
     return (radial.capacity() + obuf.capacity() + ecache.capacity()) * W +
-           (eplan.capacity() * sizeof(int) + sreuse.capacity() + etab.capacity() * sizeof(ExpKey) + sizeof(double) -
+           (views.capacity() * sizeof(ShellView) + eplan.capacity() * sizeof(int) + sreuse.capacity() + etab.capacity() * sizeof(ExpKey) + sizeof(double) -
             1) / sizeof(double);
   }
 };
@@ -114,8 +125,9 @@ std::size_t plan_exp(const Basis& basis, const std::size_t* shells, std::size_t 
   const std::size_t mask = w.etab.size() - 1;
   std::size_t nslot = 0, q = 0;
   w.eplan.clear();
+  w.views.resize(nsh);
   for (std::size_t s = 0; s < nsh; ++s) {
-    const ShellView sh = basis.shell(shells ? shells[s] : s);
+    const ShellView sh = w.views[s] = basis.shell(shells ? shells[s] : s);
     if (2 * (q + static_cast<std::size_t>(sh.nprim)) > w.etab.size()) {  // load factor 1/2: grow, start again
       w.etab.assign(2 * w.etab.size(), AoWork::ExpKey{});
       w.stamp = 0;
@@ -345,8 +357,8 @@ ao_detail::Work ao_detail::prepare(drv::ThreadState& st, const Basis& basis, con
   work.obuf.resize(static_cast<std::size_t>(ncomp) * nbf_out);
   const std::size_t nslot = plan_exp(basis, shells, nsh, work);
   if (nslot > 0) work.ecache.resize(nslot);
-  return {{work.radial.data()}, {work.obuf.data()}, {work.ecache.data()}, {work.eplan.data()}, {work.sreuse.data()},
-          nslot};
+  return {{work.radial.data()}, {work.obuf.data()}, {work.ecache.data()}, {work.views.data()}, {work.eplan.data()},
+          {work.sreuse.data()}, nslot};
 }
 
 }  // namespace bite

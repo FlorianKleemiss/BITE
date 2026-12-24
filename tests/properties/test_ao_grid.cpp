@@ -484,6 +484,52 @@ TEST_CASE("ao_values deriv 3 and 4: closed form for single s, p and d primitives
   }
 }
 
+TEST_CASE("ao_values deriv 4: one-primitive shells (separable form) equal the same shell as two half primitives") {
+  // Shells of one primitive and l >= 1 take the separable form for components 20..34 (shell_ang_d4sep); the same
+  // function written as two primitives of the same exponent with half the coefficient each takes the Leibniz sum
+  // (identical radial sums: (c/2) e + (c/2) e = c e exactly). Components 0..19 must agree bit for bit, 20..34 within
+  // 1e-14 of each component's largest value over the points. l = 1..8 (7 and 8: run-time-l path, Leibniz on both sides),
+  // one and two contractions, cartesian and spherical, points near, on and far from the centre.
+  const std::array<double, 3> ctr{0.2, -0.1, 0.4};
+  std::mt19937_64 rng(77);
+  bite::testing::uniform_real_distribution<double> u(-2.0, 2.0);
+  std::vector<double> pts;
+  for (int g = 0; g < 37; ++g)
+    for (int d = 0; d < 3; ++d) pts.push_back(ctr[d] + u(rng) * (g % 3 == 0 ? 0.2 : 1.0));
+  for (int d = 0; d < 3; ++d) pts.push_back(ctr[d]);
+  for (int d = 0; d < 3; ++d) pts.push_back(ctr[d] + (d == 0 ? 9.0 : 0.0));
+  const std::size_t np = pts.size() / 3;
+  double worst = 0.0;
+  for (Angular ang : {Angular::Cartesian, Angular::Spherical})
+    for (int l = 1; l <= 8; ++l)
+      for (int nc : {1, 2}) {
+        const double a = 0.37 + 0.21 * l;
+        const std::vector<double> c1 = nc == 1 ? std::vector<double>{1.3} : std::vector<double>{1.3, -0.7};
+        std::vector<double> c2;
+        for (double c : c1) c2.insert(c2.end(), {0.5 * c, 0.5 * c});
+        const Basis b1({Shell{l, ctr, {a}, c1, nc, 0}}, ang, Normalization::Raw);
+        const Basis b2({Shell{l, ctr, {a, a}, c2, nc, 0}}, ang, Normalization::Raw);
+        const std::size_t nf = b1.nbf(), pl = np * nf;
+        REQUIRE(b2.nbf() == nf);
+        std::vector<double> o1(35 * pl), o2(35 * pl);
+        ao_values(b1, np, pts.data(), 4, o1.data());
+        ao_values(b2, np, pts.data(), 4, o2.data());
+        INFO("l = " << l << " ncontr = " << nc << (ang == Angular::Spherical ? " sph" : " cart"));
+        CHECK(std::memcmp(o1.data(), o2.data(), 20 * pl * sizeof(double)) == 0);
+        for (int c = 20; c < 35; ++c) {
+          double mx = 0.0, d = 0.0;
+          for (std::size_t i = c * pl; i < (c + 1) * pl; ++i) {
+            mx = std::max(mx, std::abs(o2[i]));
+            d = std::max(d, std::abs(o1[i] - o2[i]));
+          }
+          REQUIRE(mx > 0.0);
+          worst = std::max(worst, d / mx);
+          CHECK(d <= 1e-14 * mx);
+        }
+      }
+  std::printf("[ao_values deriv 4] separable form vs Leibniz sum: max deviation %.2e of the component maximum\n", worst);
+}
+
 TEST_CASE("ao_values deriv 3: five-point differences of deriv 2, mixed-component symmetry, prefixes, subsets") {
   // Analytic third derivatives against (-f(+2h) + 8 f(+h) - 8 f(-h) + f(-2h)) / 12h of the second derivatives,
   // h = 5e-4, 2.5e-4 and 1e-4 (at h = 1e-3 the h^4 truncation error reached 9e-9 with exponents up to 60).

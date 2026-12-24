@@ -13,6 +13,11 @@
 
 namespace bite::kernel {
 
+/// exp_neg(x) is exactly +0 in every lane with x > kExpNegZero (e^-746 < 2^-1075, half the smallest subnormal, so
+/// the final scaling rounds to zero; tests/unit/test_overlap_3c_accuracy.cpp checks the range up to the clamp and
+/// beyond). Callers may skip the exponential and everything it multiplies when every lane is above.
+inline constexpr double kExpNegZero = 746.0;
+
 inline simd::vd exp_neg(simd::vd x) noexcept {
   using simd::vd;
   constexpr double kInvLn2 = 1.44269504088896338700;

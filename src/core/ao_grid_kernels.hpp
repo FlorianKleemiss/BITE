@@ -39,6 +39,7 @@ struct Work {
     T* data() const noexcept { return p; }
   };
   Ptr<simd::vd> radial, obuf, ecache;
+  Ptr<const ShellView> views;  // the shells of the list, in list order
   Ptr<const int> eplan;
   Ptr<const unsigned char> sreuse;
   std::size_t nslot;
@@ -389,8 +390,9 @@ BITE_SIMD_INLINE void d4_all(const vd (*S)[LD], int m, const vd* dg, vd* const* 
 /// Value and derivatives of the contracted functions of one shell from the angular part S[comp][m]
 /// (nf functions per contraction) and the radial sums R (kNr<D> per contraction: R0 .. R4), written to the
 /// batch buffer obuf[comp][column] at column col. LM (deriv 4 only): angular derivatives above order LM are zero (the
-/// shell's l when known at compile time), their Leibniz terms are left out.
-template <int D, int LD, int LM = 4>
+/// shell's l when known at compile time), their Leibniz terms are left out. Sep (deriv 4, one primitive): S[20..34]
+/// already hold the fourth derivatives divided by the radial part (shell_ang_d4sep), so components 20..34 are S R0.
+template <int D, int LD, int LM = 4, bool Sep = false>
 inline void shell_out(const vd (*S)[LD], int nf, vd x, vd y, vd z, const vd* R, int ncontr, vd* obuf, std::size_t nbf_out,
                       std::size_t col) {
   constexpr int nc = ao_ncomp(D), nr = kNr<D>;
@@ -402,7 +404,7 @@ inline void shell_out(const vd (*S)[LD], int nf, vd x, vd y, vd z, const vd* R, 
     u3[5] = u2[5] * x, u3[6] = u2[3] * y, u3[7] = u2[3] * z, u3[8] = u2[5] * y, u3[9] = u2[5] * z;
   }
   [[maybe_unused]] vd U[35];  // deriv 4: all monomials u^gamma, |gamma| <= 4, indexed as the output components
-  if constexpr (D >= 4) {
+  if constexpr (D >= 4 && !Sep) {
     for (int i = 0; i < 3; ++i) U[1 + i] = u[i];
     for (int i = 0; i < 6; ++i) U[4 + i] = u2[i];
     for (int i = 0; i < 10; ++i) U[10 + i] = u3[i];
@@ -418,7 +420,7 @@ inline void shell_out(const vd (*S)[LD], int nf, vd x, vd y, vd z, const vd* R, 
     [[maybe_unused]] vd R3;
     if constexpr (D >= 3) R3 = R[nr * k + 3];
     [[maybe_unused]] vd dg[35];  // deriv 4: d^gamma g of this contraction, |gamma| <= 4
-    if constexpr (D >= 4) dg_all(U, R + nr * k, dg, std::make_index_sequence<35>{});
+    if constexpr (D >= 4 && !Sep) dg_all(U, R + nr * k, dg, std::make_index_sequence<35>{});
     for (int m = 0; m < nf; ++m) {
       const vd s0 = S[0][m];
       op[0][m] = s0 * R0;
@@ -446,7 +448,13 @@ inline void shell_out(const vd (*S)[LD], int nf, vd x, vd y, vd z, const vd* R, 
             op[17][m] = d3_out<1, 1, 2, 17>(S, m, u, u2, u3[7], R0, R1, R2, R3);
             op[18][m] = d3_out<1, 2, 2, 18>(S, m, u, u2, u3[8], R0, R1, R2, R3);
             op[19][m] = d3_out<2, 2, 2, 19>(S, m, u, u2, u3[9], R0, R1, R2, R3);
-            if constexpr (D >= 4) d4_all<LM>(S, m, dg, op, std::make_index_sequence<15>{});
+            if constexpr (D >= 4) {
+              if constexpr (Sep) {
+                for (int c = 20; c < 35; ++c) op[c][m] = S[c][m] * R0;
+              } else {
+                d4_all<LM>(S, m, dg, op, std::make_index_sequence<15>{});
+              }
+            }
           }
         }
       }
@@ -454,11 +462,78 @@ inline void shell_out(const vd (*S)[LD], int nf, vd x, vd y, vd z, const vd* R, 
   }
 }
 
+// ---- deriv 4, shells of one primitive: separable form ------------------------------------------------------------
+// For one primitive, chi = c x^i y^j z^k e^(-a r^2) factorises per axis: d^alpha chi = c e P_i^(ax)(x) P_j^(ay)(y)
+// P_k^(az)(z) with d^n/dx^n (x^i e^(-a x^2)) = P_i^(n)(x) e^(-a x^2), P_i^(0) = x^i and P_i^(n+1) = i P_(i-1)^(n) - 2a
+// P_(i+1)^(n) (differentiate x^i e^(-a x^2) once, then n times). Components 20..34 are then two products per cartesian
+// function (cart->sph as for the other components) and one product with R0 = c e per output function, instead of the
+// Leibniz sum (up to 126 products per function) and the 35 d^gamma g per contraction. Used for one-primitive shells
+// with 1 <= l <= 6 (def2 and cc polarisation and outer valence shells are uncontracted; also 3-4 % faster for p shells
+// than the Leibniz sum, measured); s shells (one Leibniz term per component) and contracted shells keep the sum.
+
+/// P[n][i] = P_i^(n) for n = 0..4, i = 0..L+4-n, from the powers p[0..L+4] of one coordinate; m2a = -2a.
+template <int L>
+BITE_SIMD_INLINE void d4_ptab(const vd* p, vd m2a, vd (*P)[L + 5]) {
+  for (int i = 0; i <= L + 4; ++i) P[0][i] = p[i];
+  for (int n = 0; n < 4; ++n) {
+    P[n + 1][0] = m2a * P[n][1];
+    for (int i = 1; i <= L + 3 - n; ++i) P[n + 1][i] = simd::set1(static_cast<double>(i)) * P[n][i - 1] + m2a * P[n][i + 1];
+  }
+}
+template <int L, int NC, int Idx, std::size_t... T>
+BITE_SIMD_INLINE void d4_sep_one(const vd (*Px)[L + 5], const vd (*Py)[L + 5], const vd (*Pz)[L + 5], vd (*cart)[NC],
+                                 std::index_sequence<T...>) {
+  constexpr Ijk q = cart_ijk(L, Idx);
+  ((cart[20 + T][Idx] = Px[comp_ord(20 + static_cast<int>(T)).i][q.i] * Py[comp_ord(20 + static_cast<int>(T)).j][q.j] *
+                        Pz[comp_ord(20 + static_cast<int>(T)).k][q.k]),
+   ...);
+}
+template <int L, int NC, std::size_t... I>
+BITE_SIMD_INLINE void d4_sep_all(const vd (*Px)[L + 5], const vd (*Py)[L + 5], const vd (*Pz)[L + 5], vd (*cart)[NC],
+                                 std::index_sequence<I...>) {
+  (d4_sep_one<L, NC, static_cast<int>(I)>(Px, Py, Pz, cart, std::make_index_sequence<15>{}), ...);
+}
+
+/// Deriv 4, l = L >= 1, one primitive of exponent a (any number of contractions): components 0..19 by the operations of
+/// shell_ang<3, L> (so equal to deriv 3 bit for bit), components 20..34 by the separable form above.
+template <int L>
+BITE_SIMD_INLINE void shell_ang_d4sep(bool sph, vd x, vd y, vd z, const vd* R, int ncontr, vd* obuf, std::size_t nbf_out,
+                                      std::size_t col, double a) {
+  constexpr int ncc = ncart(L), ns = nsph(L);
+  vd px[L + 5], py[L + 5], pz[L + 5];
+  px[0] = py[0] = pz[0] = simd::set1(1.0);
+  for (int n = 1; n <= L + 4; ++n) {
+    px[n] = px[n - 1] * x;
+    py[n] = py[n - 1] * y;
+    pz[n] = pz[n - 1] * z;
+  }
+  vd cart[35][ncc];
+  cart_all<3, L, ncc>(px, py, pz, cart, std::make_index_sequence<ncc>{});
+  {
+    const vd m2a = simd::set1(-2.0 * a);
+    vd Px[5][L + 5], Py[5][L + 5], Pz[5][L + 5];
+    d4_ptab<L>(px, m2a, Px);
+    d4_ptab<L>(py, m2a, Py);
+    d4_ptab<L>(pz, m2a, Pz);
+    d4_sep_all<L, ncc>(Px, Py, Pz, cart, std::make_index_sequence<ncc>{});
+  }
+  if (sph) {
+    vd sbuf[35][ns];
+    for (int c = 0; c < 35; ++c) sph_ct<L>(cart[c], sbuf[c], std::make_index_sequence<ns>{});
+    shell_out<4, ns, L, true>(sbuf, ns, x, y, z, R, ncontr, obuf, nbf_out, col);
+  } else {
+    shell_out<4, ncc, L, true>(cart, ncc, x, y, z, R, ncontr, obuf, nbf_out, col);
+  }
+}
+
 /// Angular part and output of one shell, l = L known at compile time. Always inlined: with two batch loops (with
 /// and without exponential reuse) every instance has two call sites, and clang then kept them out of line.
 template <int D, int L>
 BITE_SIMD_INLINE void shell_ang(bool sph, vd x, vd y, vd z, const vd* R, int ncontr, vd* obuf, std::size_t nbf_out,
-                                std::size_t col) {
+                                std::size_t col, [[maybe_unused]] double asep) {
+  if constexpr (D >= 4 && L >= 1) {  // asep > 0: the exponent of a one-primitive shell
+    if (asep > 0.0) return shell_ang_d4sep<L>(sph, x, y, z, R, ncontr, obuf, nbf_out, col, asep);
+  }
   constexpr int nc = ao_ncomp(D), ncc = ncart(L), ns = nsph(L);
   vd px[L + 1], py[L + 1], pz[L + 1];
   px[0] = py[0] = pz[0] = simd::set1(1.0);
@@ -549,10 +624,11 @@ BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, 
   const std::size_t plane = npts * nbf_out;
   auto& radial = work.radial;  // R0, R1, R2 (R3, R4) per contraction
   auto& obuf = work.obuf;      // [comp][column] of one batch
+  const ShellView* const views = work.views.data();
   const int* const eplan = work.eplan.data();
   const unsigned char* const sreuse = work.sreuse.data();
   vd* const ecache = work.ecache.data();
-  const vd zero = simd::set1(0.0);
+  const vd zero = simd::set1(0.0), ezero = simd::set1(kernel::kExpNegZero);
 
   for (std::size_t g0 = 0; g0 < npts; g0 += W) {
     const int nv = static_cast<int>(std::min<std::size_t>(W, npts - g0));
@@ -573,17 +649,20 @@ BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, 
     std::size_t col = 0;
     const int* ep = eplan;  // reuse plan of the primitives of shell s
     for (std::size_t s = 0; s < nsh; ++s) {
-      const ShellView sh = basis.shell(shells ? shells[s] : s);
+      const ShellView& sh = views[s];
       const vd x = X - simd::set1(sh.center[0]), y = Y - simd::set1(sh.center[1]), z = Z - simd::set1(sh.center[2]);
       const vd r2 = x * x + y * y + z * z;
 
       // radial sums; exp_of(p, a) gives exp(-a r^2) of primitive p, computed or taken from ecache
       vd* R = radial.data();
       std::fill(R, R + kNr<D> * sh.ncontr, zero);
+      // exp_of(p, arg, e) returns false when exp(-arg) is +0 in every lane (kExpNegZero): the primitive then adds +0 or
+      // -0 to the sums, which never changes them (they start at +0 and cannot become -0), so it is skipped
       const auto radial_sums = [&](auto exp_of) BITE_LAMBDA_INLINE {
         for (int p = 0; p < sh.nprim; ++p) {
           const double a = sh.exps[p];
-          const vd e = exp_of(p, a);
+          vd e;
+          if (!exp_of(p, simd::set1(a) * r2, e)) continue;
           if constexpr (D == 0) {
             for (int k = 0; k < sh.ncontr; ++k) R[3 * k] += simd::set1(sh.coefs[k * sh.nprim + p]) * e;
           } else if constexpr (D >= 4) {  // R0 .. R3 as for deriv 3, R4 = sum c (16 a^4) e
@@ -620,27 +699,39 @@ BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, 
       };
       // shells without repeated primitives keep the plain loop (no per-primitive branch)
       if (Reuse && sreuse[s]) {
-        radial_sums([&](int p, double a) BITE_LAMBDA_INLINE {
+        radial_sums([&](int p, vd arg, vd& e) BITE_LAMBDA_INLINE {
           const int code = ep[p];
-          if (code & 1) return ecache[(code >> 1) - 1];
-          const vd e = kernel::exp_neg(simd::set1(a) * r2);
+          if (code & 1) {
+            e = ecache[(code >> 1) - 1];
+            return true;
+          }
+          if (simd::all(simd::gt(arg, ezero))) {
+            if (code != 0) ecache[(code >> 1) - 1] = zero;
+            return false;
+          }
+          e = kernel::exp_neg(arg);
           if (code != 0) ecache[(code >> 1) - 1] = e;
-          return e;
+          return true;
         });
       } else {
-        radial_sums([&](int, double a) BITE_LAMBDA_INLINE { return kernel::exp_neg(simd::set1(a) * r2); });
+        radial_sums([&](int, vd arg, vd& e) BITE_LAMBDA_INLINE {
+          if (simd::all(simd::gt(arg, ezero))) return false;
+          e = kernel::exp_neg(arg);
+          return true;
+        });
       }
 
       // angular polynomial, its derivatives, cart->sph and the output of every contraction
       vd* ob = obuf.data();
+      const double asep = D >= 4 && sh.nprim == 1 ? sh.exps[0] : 0.0;  // deriv 4: separable form (shell_ang_d4sep)
       switch (sh.l) {
-        case 0: shell_ang<D, 0>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
-        case 1: shell_ang<D, 1>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
-        case 2: shell_ang<D, 2>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
-        case 3: shell_ang<D, 3>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
-        case 4: shell_ang<D, 4>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
-        case 5: shell_ang<D, 5>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
-        case 6: shell_ang<D, 6>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
+        case 0: shell_ang<D, 0>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+        case 1: shell_ang<D, 1>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+        case 2: shell_ang<D, 2>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+        case 3: shell_ang<D, 3>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+        case 4: shell_ang<D, 4>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+        case 5: shell_ang<D, 5>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+        case 6: shell_ang<D, 6>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
         default: shell_ang_rt<D>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
       }
       static_assert(kLt == 6, "the switch above covers l = 0..kLt");
