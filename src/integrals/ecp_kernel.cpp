@@ -378,7 +378,20 @@ void set_point(double* t, std::size_t Gp, std::size_t nmp, std::size_t g, const 
 }
 
 static_assert(kNw < Scratch::kAngFastN);
+#if defined(BITE_ISA_AVX2_TU)
+constexpr int kAngCopy = 2;  // Scratch::ang_copy of the AVX2 + FMA copy of this file (core/isa.hpp)
+#else
+constexpr int kAngCopy = 1;
+#endif
 const std::vector<double>& ang_table(Scratch& s, const Frame& F, int l, int D, int n) {
+#if BITE_ISA_DISPATCH || defined(BITE_ISA_AVX2_TU)
+  if (s.ang_copy != kAngCopy) {  // tables of the other kernel copy (other layout): start afresh
+    s.ang.clear();
+    s.ang_doubles = 0;
+    for (Scratch::AngFast& f : s.ang_fast) f.used = false;
+    s.ang_copy = kAngCopy;
+  }
+#endif
   AngKey key{{std::bit_cast<std::uint64_t>(F.n[0]), std::bit_cast<std::uint64_t>(F.n[1]),
               std::bit_cast<std::uint64_t>(F.n[2])},
              l, D, 0};
@@ -1039,8 +1052,28 @@ void radial_sum(const std::vector<RTerm>& terms, int M, double dext, std::size_t
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the external functions of this file (core/isa.hpp)
+void real_ylm(int L, double x, double y, double z, double* out);
+void cart_block(const ShellView& a, const ShellView& b, const EcpPotential& pot, const double* C, double* out,
+                Scratch& s);
+void cart_block_shifted(const ShellView& a, const ShellView& b, const ShellView& lower, int side, const EcpPotential& pot,
+                        const double* C, double* out, double* out_lower, Scratch& s);
+void cart_block_deriv(const ShellView& a, const ShellView& b, const ShellView& a_plus, const ShellView& a_minus,
+                      const ShellView& b_plus, const ShellView& b_minus, const EcpPotential& pot, const double* C,
+                      double* const* out, Scratch& s);
+void cart_block_hess(const ShellView& a, const ShellView& b, const ShellView* va, const ShellView* vb, int mask,
+                     const EcpPotential& pot, const double* C, double* const* out, Scratch& s);
+}  // namespace avx2
+#endif
+
 // ---------------------------------------------------------------------------------------------------------------
-void real_ylm(int L, double x, double y, double z, double* out) { real_ylm_t<double>(L, x, y, z, out); }
+BITE_ISA_BEGIN
+void real_ylm(int L, double x, double y, double z, double* out) {
+  BITE_ISA_TRY_AVX2(real_ylm(L, x, y, z, out));
+  real_ylm_t<double>(L, x, y, z, out);
+}
+BITE_ISA_END
 
 // ---------------------------------------------------------------------------------------------------------------
 // The semi-local projections use the cached angular tables (project_cached).
@@ -1605,13 +1638,16 @@ void cart_block_hess_impl(const ShellView& a, const ShellView& b, const ShellVie
 }
 }  // namespace
 
+BITE_ISA_BEGIN
 void cart_block(const ShellView& a, const ShellView& b, const EcpPotential& pot, const double* C, double* out,
                 Scratch& s) {
+  BITE_ISA_TRY_AVX2(cart_block(a, b, pot, C, out, s));
   cart_block_impl(a, b, pot, C, out, s);
 }
 
 void cart_block_shifted(const ShellView& a, const ShellView& b, const ShellView& lower, int side, const EcpPotential& pot,
                         const double* C, double* out, double* out_lower, Scratch& s) {
+  BITE_ISA_TRY_AVX2(cart_block_shifted(a, b, lower, side, pot, C, out, out_lower, s));
   if (side == 0)
     cart_block_impl<0>(a, b, pot, C, out, s, &lower, out_lower);
   else
@@ -1621,6 +1657,7 @@ void cart_block_shifted(const ShellView& a, const ShellView& b, const ShellView&
 void cart_block_deriv(const ShellView& a, const ShellView& b, const ShellView& a_plus, const ShellView& a_minus,
                       const ShellView& b_plus, const ShellView& b_minus, const EcpPotential& pot, const double* C,
                       double* const* out, Scratch& s) {
+  BITE_ISA_TRY_AVX2(cart_block_deriv(a, b, a_plus, a_minus, b_plus, b_minus, pot, C, out, s));
   double Ap[3], Bp[3];
   for (int d = 0; d < 3; ++d) {
     Ap[d] = a.center[d] - C[d];
@@ -1642,6 +1679,7 @@ void cart_block_deriv(const ShellView& a, const ShellView& b, const ShellView& a
 
 void cart_block_hess(const ShellView& a, const ShellView& b, const ShellView* va, const ShellView* vb, int mask,
                      const EcpPotential& pot, const double* C, double* const* out, Scratch& s) {
+  BITE_ISA_TRY_AVX2(cart_block_hess(a, b, va, vb, mask, pot, C, out, s));
   const int la = a.l, lb = b.l;
   if (la + 2 > kMaxShellL || lb + 2 > kMaxShellL) throw std::invalid_argument("bite::ecp: shell l too large");
   double Ap[3], Bp[3];
@@ -1674,5 +1712,6 @@ void cart_block_hess(const ShellView& a, const ShellView& b, const ShellView* va
     if (lb >= 2) cart_block(a, vb[4], pot, C, out[9], s);
   }
 }
+BITE_ISA_END
 
 }  // namespace bite::ecpk

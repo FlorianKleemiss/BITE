@@ -8,6 +8,7 @@
 
 #include "bite/basis.hpp"
 #include "bite/ecp.hpp"
+#include "core/isa.hpp"
 #include "integrals/workspace.hpp"
 
 namespace bite::ecpk {
@@ -15,9 +16,11 @@ namespace bite::ecpk {
 inline constexpr int kMaxLmax = 5;   ///< EcpPotential::lmax limit (projectors l <= 4)
 inline constexpr int kMaxShellL = 11;  ///< cartesian l the kernel accepts (basis l <= 10, plus one for derivatives)
 
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 /// Real orthonormal spherical harmonics at the unit vector (x, y, z): out[l*l + l + m], l <= L <= 22, m = -l..l.
 /// (Phases differ from the library's solid harmonics; only used where the phase cancels.)
 void real_ylm(int L, double x, double y, double z, double* out);
+BITE_ISA_END
 
 /// Key of a cached angular table: frame axis (bit pattern of n = (P - C)/|P - C|), channel l, degree D, number of
 /// Gauss-Legendre points in w.
@@ -53,6 +56,10 @@ struct Scratch {
   kernel::Workspace local;
   std::unordered_map<AngKey, std::vector<double>, AngKeyHash> ang;
   std::size_t ang_doubles = 0;
+  /// The kernel copy (core/isa.hpp: 1 baseline, 2 AVX2 + FMA) that built the tables in ang: their layout (rows padded
+  /// to the SIMD width) and rounding belong to it, so the other copy clears them first (only isa::set_mode switches
+  /// copies within a process).
+  int ang_copy = 0;
   AngFast ang_fast[kAngFastSlots];
   unsigned ang_fast_next = 0;
   Scratch() = default;
@@ -60,6 +67,10 @@ struct Scratch {
   Scratch& operator=(const Scratch&) = delete;
 };
 
+// The kernels below have AVX2 + FMA copies in portable builds (core/isa.hpp). The types above stay outside the avx2
+// namespace (shared by both copies); the wrapper cmake/isa_avx2_tu.cpp.in includes this header before its target
+// region, so their inline members (AngKeyHash, AngKey::operator==, the implicit Scratch members) are baseline code.
+BITE_ISA_BEGIN
 /// Adds <a|U|b> over the UNNORMALISED cartesian primitives times the internal coefficients of a and b
 /// (ShellView fields used: l, nprim, ncontr, center, exps, coefs) to
 ///     out[(ka*ncart(la) + ca) * (ncontr_b*ncart(lb)) + kb*ncart(lb) + cb].
@@ -94,5 +105,6 @@ void cart_block_deriv(const ShellView& a, const ShellView& b, const ShellView& a
 /// cart_block_shifted / cart_block per pair of degrees two apart. Shells l + 2 <= kMaxShellL.
 void cart_block_hess(const ShellView& a, const ShellView& b, const ShellView* va, const ShellView* vb, int mask,
                      const EcpPotential& pot, const double* C, double* const* out, Scratch& s);
+BITE_ISA_END
 
 }  // namespace bite::ecpk

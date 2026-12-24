@@ -21,6 +21,9 @@
 // value store has 3 doubles of padding for the whole-vector loads at block ends. Kets stay in Schwarz order
 // (grouping them by shape inside segments of 64 kets was 1.2 times slower: locality of the J / K / D accesses of
 // consecutive kets; I70 found the same for whole rows and segments of 16).
+// Portable builds (core/isa.hpp): the contraction (drv::sjk::contract) also has an AVX2 + FMA copy, whose row kernels
+// and AVX-512 clones fuse like those of an x86-64-v3 build (the baseline's clones do not: no FMA in its source);
+// planning, computing, saving and loading the stored values are baseline code.
 #include "bite/stored_jk.hpp"
 
 #include <algorithm>
@@ -42,6 +45,7 @@
 #include "drivers/contracted_detail.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
+#include "drivers/stored_jk_impl.hpp"
 #include "integrals/kernels.hpp"
 #include "math/simd.hpp"
 
@@ -83,69 +87,9 @@ using drv::ThreadState;
 using std::size_t;
 using std::uint64_t;
 
-struct StoredJK::Impl {
-  Basis basis;
-  double omega = 0.0, tau_b = 0.0;
-  std::vector<PairIJ> pairs;      // kept shell pairs, decreasing Q
-  std::vector<double> q;          // their Schwarz factors
-  std::vector<uint64_t> nq;       // stored kets of bra row p: 0 .. nq[p]-1
-  std::vector<uint64_t> rowoff;   // np + 1, offset of row p in val
-  std::vector<uint64_t> cum;      // np + 1, prefix sums of f_p
-  std::unique_ptr<double[]> val;  // nval doubles (null when streaming)
-  uint64_t nval = 0;
-  // streaming: values at byte val_off of `file`, at most buffer_bytes of them in memory per contract
-  std::filesystem::path file;
-  uint64_t val_off = 0;
-  size_t buffer_bytes = 0;
-  mutable std::atomic<size_t> held{0}, peak{0};  // stored-value bytes in memory during contract
-
-  explicit Impl(const Basis& b) : basis(b) {}
-
-  size_t block(size_t p, size_t q) const { return (cum[p + 1] - cum[p]) * (cum[q + 1] - cum[q]); }
-  size_t max_block() const {
-    std::vector<uint64_t> pm(pairs.size() + 1, 0);  // pm[k] = max f_q over q < k (stored kets: a prefix)
-    for (size_t k = 0; k < pairs.size(); ++k) pm[k + 1] = std::max<uint64_t>(pm[k], cum[k + 1] - cum[k]);
-    size_t b = 0;
-    for (size_t p = 0; p < pairs.size(); ++p) b = std::max<size_t>(b, (cum[p + 1] - cum[p]) * pm[nq[p]]);
-    return b;
-  }
-  /// Whole blocks from (p, q) on in file order, before row pe, together at most cap doubles; advances
-  /// (p, q) past them and returns their doubles. `out` (if given) receives the blocks.
-  uint64_t take_blocks(size_t& p, size_t& q, size_t pe, uint64_t cap,
-                       std::vector<std::pair<size_t, size_t>>* out = nullptr) const {
-    uint64_t n = 0;
-    while (p < pe) {
-      if (q >= nq[p]) {
-        ++p;
-        q = 0;
-        continue;
-      }
-      const uint64_t b = block(p, q);
-      if (n + b > cap) break;
-      if (out) out->push_back({p, q});
-      n += b;
-      ++q;
-    }
-    return n;
-  }
-
-  /// cum, rowoff and nval from pairs and nq
-  void finish(const Shells& O) {
-    const size_t np = pairs.size();
-    cum.assign(np + 1, 0);
-    rowoff.assign(np + 1, 0);
-    for (size_t p = 0; p < np; ++p) cum[p + 1] = cum[p] + O.dim[pairs[p].i] * O.dim[pairs[p].j];
-    for (size_t p = 0; p < np; ++p) rowoff[p + 1] = rowoff[p] + (cum[p + 1] - cum[p]) * cum[nq[p]];
-    nval = rowoff[np];
-  }
-  static size_t index_bytes(size_t np) {
-    return np * (sizeof(PairIJ) + sizeof(double) + sizeof(uint64_t)) + 2 * (np + 1) * sizeof(uint64_t);
-  }
-  size_t bytes() const {
-    return index_bytes(pairs.size()) + (file.empty() ? static_cast<size_t>(nval) * sizeof(double) : 0);
-  }
-};
-
+// The AVX2 + FMA copy of this file (core/isa.hpp) compiles only the contraction (drv::sjk::contract and its helpers):
+// planning, computing, saving and loading the stored integrals stay baseline code.
+#if !defined(BITE_ISA_AVX2_TU)
 namespace {
 /// Doubles past the stored values that the row kernels may read (whole vectors of four; never used)
 constexpr size_t kValPad = 3;
@@ -429,6 +373,8 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
   m->buffer_bytes = buffer_bytes;
   return StoredJK(std::move(m));
 }
+
+#endif  // !BITE_ISA_AVX2_TU
 
 namespace {
 inline double dot4(const double* x, const double* y, size_t n) {
@@ -949,9 +895,17 @@ class PartFold {
 };
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace drv::sjk::avx2 {  // the AVX2 + FMA copy (core/isa.hpp)
+void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt);
+}  // namespace drv::sjk::avx2
+#endif
+
+namespace drv::sjk {
+BITE_ISA_BEGIN
 // Fixed accumulation orders per mode: bit-identical per thread count.
-static void contract_impl(const StoredJK::Impl& m, size_t ndens, const double* D, double* J, double* K,
-                          const ExecOptions& opt) {
+void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt) {
+  BITE_ISA_TRY_AVX2(contract(m, ndens, D, J, K, opt));
   const Shells O(m.basis);
   const size_t n = O.nbf, n2 = n * n;
   require_ptr(D, ndens * n2, "density");
@@ -1389,9 +1343,13 @@ static void contract_impl(const StoredJK::Impl& m, size_t ndens, const double* D
   });
 }
 
+BITE_ISA_END
+}  // namespace drv::sjk
+
+#if !defined(BITE_ISA_AVX2_TU)
 void StoredJK::contract(size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt) const {
   drv::check_screening(opt.screening, "bite::StoredJK::contract");
-  contract_impl(*p_, ndens, D, J, K, opt);
+  drv::sjk::contract(*p_, ndens, D, J, K, opt);
 }
 
 void StoredJK::save(const std::filesystem::path& path) const {
@@ -1494,5 +1452,7 @@ std::optional<StoredJK> StoredJK::open_file(const std::filesystem::path& path, c
     if (auto why = buffer_too_small(*m, bytes)) return fail(reason, *why);
   return StoredJK(std::move(m));
 }
+
+#endif  // !BITE_ISA_AVX2_TU
 
 }  // namespace bite

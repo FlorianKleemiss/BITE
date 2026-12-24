@@ -336,8 +336,9 @@ TEST_CASE("linalg: triangular and general products on larger sizes (blocked with
 }
 
 TEST_CASE("linalg: the AVX-512 clone of the built-in products has the bits of the AVX2 kernel") {
-  // Both kernels run only without BLAS, in an AVX2 + FMA build, on a CPU with AVX-512; elsewhere the two calls take
-  // the same path and the comparison holds trivially.
+  // Both kernels run only without BLAS, in an AVX2 + FMA build or the AVX2 + FMA copy of a portable build
+  // (core/isa.hpp), on a CPU with AVX-512; elsewhere the two calls take the same path and the comparison holds
+  // trivially.
   struct Restore {
     ~Restore() { la::set_avx512_products(true); }
   } restore;

@@ -2959,6 +2959,34 @@ One Slurm job, three builds of the same tree (899a0d7 + this change; MKL + Intel
 - Code: `libbite.a` text 6.66 MB (pnd) -> 7.89 MB (pd), +1.22 MB (+18 %); v3 5.90 MB. The x86-64-v3 objects of the
   twelve sources are instruction for instruction those of #52 (no dispatch code in AVX2 builds).
 
+### W52 Q2: AVX2 + FMA copies of ECP, point potentials, StoredJK and the no-BLAS linear algebra (2026-12-24)
+
+Profile first (`bench/20261224-155539-q2-prof1`, `-q2-prof1n`, n = 5, portable with the i52b copies (p0) / x86-64-v3):
+build_jk 1.003 / 1.009 (`jk_direct` not copied), `StoredJK` 1.07 to 1.14, point potentials 1.06 to 1.18, ECP 1.40 to
+1.70; without BLAS B tensor 2.1 to 2.3, inverse root 1.6 to 2.2. New copies: `integrals/ecp_kernel`, `md/hermite_point_batch`,
+`drivers/point_potential`, `drivers/stored_jk`, `drivers/linalg` (`BITE_BLAS=NONE` only; `docs/implementation.md`, build
+section). One Slurm job per BLAS setting, three builds each (clang 22.1.8, Release, Intel OpenMP): x86-64-v3 and p0 of
+709ee3f, portable with the new copies (pd). AKL005 (Xeon Platinum 8160, shared, 16 cpus, pinned), n = 12 interleaved rounds,
+geometric mean of the paired ratios with 95 % interval:
+
+- MKL (`bench/20261224-162654-q2-final`), pd / p0: `ecp` AuClPH3 0.682 [0.674, 0.689] / 0.680 [0.672, 0.688] at 1 / 8
+  threads, `ecp_gradient` 0.590 [0.585, 0.595] / 0.545 [0.531, 0.559]; point potentials contract benzene 4000 points 0.878
+  [0.860, 0.895] / 0.881 [0.820, 0.947], COSX K sucrose (97830 points, 16 threads) 0.837 [0.825, 0.849]; `StoredJK` J+K
+  P1_test 0.884 [0.873, 0.895] / 0.898 [0.883, 0.912], benzene 0.879 [0.874, 0.884] / 0.902 [0.894, 0.911]. pd / v3: 0.950
+  [0.937, 0.964] (`ecp_gradient` @8t) to 1.003 [0.964, 1.044]; 5 of 11 faster, 6 no difference. p0 / v3 was 1.10 to 1.74.
+- `BITE_BLAS=NONE` (`bench/20261224-163328-q2-finaln`), pd / p0: `b_tensor_packed` benzene + jkfit 0.460 [0.459, 0.461],
+  `fitter_setup inverse_root` sucrose 0.483 [0.450, 0.519] / 0.586 [0.554, 0.619] / 0.601 [0.554, 0.653] at 1 / 4 / 8
+  threads; pd / v3 0.938 [0.925, 0.952] (B tensor) and 0.97 to 1.02 (no difference); p0 / v3 was 1.64 to 2.15.
+- Bits (`scratch/w52-q2/bits`): 24 results (ECP CH3I / AuClPH3 with gradients and Hessian; dense, contracted, several
+  densities, with plan, gradient, Hessian and contracted Hessian of the point potentials; `StoredJK` J/K, two densities
+  non-symmetric; built-in gemm, trmm, tiled Cholesky, inverse transpose, eigh, fallback gemm; B tensor, inverse root,
+  `ri_jk_gradient`) memcmp-equal between x86-64-v3 and pd, with BLAS NONE / OpenMP off and with MKL / Intel OpenMP at 1 and
+  8 threads; the x86-64-v3 results are those of 709ee3f (24 of 24, both settings). pd with `BITE_ISA=baseline` differs by at
+  most 1e-15 of the largest element except behind the metric solve (B tensor 1.2e-10, inverse root 2.7e-8,
+  `ri_jk_gradient` 3.9e-12; conditioning, as in the i52b entry).
+- Code: `libbite.a` text 9.79 MB (p0) -> 11.65 MB (pd) with MKL, 9.81 -> 11.79 MB without BLAS (+1.9 / +2.0 MB, +19 / +20 %);
+  x86-64-v3 8.18 / 8.23 MB. `bite_bench` (static) 27.5 -> 29.3 MB.
+
 ## AKL002, 2026-12-24: `multipole_hessian` work distribution (BITE #43 follow-up, backlog row 38)
 
 `bench/scf_cases_mphess.hpp` (new), origin (0.3, -0.2, 0.1), `ab.sh w52-q5-base w52-q5-multipole-par scf --filter mphess

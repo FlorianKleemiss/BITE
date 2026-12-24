@@ -88,7 +88,22 @@ set(BITE_AVX2_DISPATCH_SOURCES
   math/boys.cpp math/boys_simd.cpp math/boys_erfc.cpp
   md/hermite_batch.cpp md/hermite_box.cpp md/hermite_scaled_batch.cpp
   integrals/coulomb_2c3c.cpp integrals/coulomb_3c_batch.cpp integrals/coulomb_4c.cpp integrals/overlap_3c.cpp
-  integrals/deriv_fast_coulomb.cpp integrals/one_body_gh.cpp)
+  integrals/deriv_fast_coulomb.cpp integrals/one_body_gh.cpp
+  integrals/ecp_kernel.cpp md/hermite_point_batch.cpp drivers/point_potential.cpp drivers/stored_jk.cpp)
+# without a BLAS the built-in dense linear algebra (drivers/linalg.cpp) as well (with one, the BLAS dispatches itself)
+if(BITE_BLAS STREQUAL "NONE")
+  list(APPEND BITE_AVX2_DISPATCH_SOURCES drivers/linalg.cpp)
+endif()
+# Internal headers included by a copy before its target region (cmake/isa_avx2_tu.cpp.in): those that define types
+# or inline functions the source shares with the baseline objects (a class defined inside the region would get AVX2
+# inline members under the baseline's names).
+set(BITE_AVX2_PRE_ecp_kernel integrals/ecp_kernel.hpp)
+set(BITE_AVX2_PRE_point_potential core/result_buffer.hpp drivers/contracted_detail.hpp drivers/hessian_bounds.hpp
+  drivers/linalg.hpp drivers/parallel.hpp drivers/options_check.hpp drivers/screening.hpp
+  drivers/point_potential_impl.hpp)
+set(BITE_AVX2_PRE_stored_jk drivers/contracted_detail.hpp drivers/parallel.hpp drivers/options_check.hpp
+  drivers/stored_jk_impl.hpp)
+set(BITE_AVX2_PRE_linalg drivers/linalg.hpp drivers/parallel.hpp)
 set(BITE_AVX2_DISPATCH_ACTIVE OFF)
 set(_bite_portable_sse OFF)  # portable x86-64 build whose own flags give no AVX2 + FMA
 if(BITE_ARCH STREQUAL "portable" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$" AND NOT MSVC)
@@ -104,8 +119,13 @@ endif()
 if(BITE_AVX2_DISPATCH AND _bite_portable_sse AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   set(BITE_AVX2_DISPATCH_ACTIVE ON)
   foreach(_s IN LISTS BITE_AVX2_DISPATCH_SOURCES)
-    string(REGEX REPLACE "^.*/([^/]+)\\.cpp$" "\\1_avx2.cpp" _n "${_s}")
+    string(REGEX REPLACE "^.*/([^/]+)\\.cpp$" "\\1" _stem "${_s}")
+    set(_n "${_stem}_avx2.cpp")
     set(BITE_ISA_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/${_s}")
+    set(BITE_ISA_PRE "")
+    foreach(_h IN LISTS BITE_AVX2_PRE_${_stem})
+      string(APPEND BITE_ISA_PRE "#include \"${_h}\"\n")
+    endforeach()
     set(_g "${CMAKE_CURRENT_BINARY_DIR}/generated/isa_avx2/${_n}")
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/isa_avx2_tu.cpp.in" "${_g}" @ONLY)
     target_sources(bite PRIVATE "${_g}")
@@ -220,8 +240,13 @@ if(BITE_BUILD_TESTS)
       set_tests_properties(unit.cpu_guard_isa PROPERTIES LABELS unit)
       # portable builds: no VEX code outside the AVX2 copies of the dispatched kernels (src/core/isa.hpp)
       if(_bite_portable_sse)
-        if(BITE_AVX2_DISPATCH_ACTIVE)
-          set(_disp 1)
+        if(BITE_AVX2_DISPATCH_ACTIVE)  # the expected copies, by source name
+          set(_disp "")
+          foreach(_s IN LISTS BITE_AVX2_DISPATCH_SOURCES)
+            string(REGEX REPLACE "^.*/([^/]+)\\.cpp$" "\\1" _stem "${_s}")
+            string(APPEND _disp ",${_stem}")
+          endforeach()
+          string(SUBSTRING "${_disp}" 1 -1 _disp)
         else()
           set(_disp 0)
         endif()

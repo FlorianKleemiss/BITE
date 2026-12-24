@@ -18,6 +18,8 @@
 // PointPotentialPlan holds the pair data of EVERY shell pair (packed lower triangle) and the pair envelopes; a
 // call with a plan forms the same surviving-pair list and the same chunk boundaries as a call without one and only
 // takes the pair data from the plan instead of building them, so the arithmetic is the same: bit-identical.
+// Portable builds (core/isa.hpp): the drivers (drv::pp, point_potential_impl.hpp) also have an AVX2 + FMA copy; the
+// public functions, the plan's construction and the test hooks are baseline code and call into it.
 #include "bite/point_potential.hpp"
 
 #include <algorithm>
@@ -36,6 +38,7 @@
 #include "drivers/linalg.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
+#include "drivers/point_potential_impl.hpp"
 #include "drivers/screening.hpp"
 #include "integrals/deriv_kernels.hpp"
 #include "integrals/kernels.hpp"
@@ -45,30 +48,15 @@
 namespace bite {
 
 /// Pair data of every shell pair (i >= j) at packed index i (i + 1) / 2 + j, built once (see file header).
-struct PointPotentialPlan::Impl {
-  Basis basis;
-  drv::ctr::Shells S;  // views into basis (Impl is never moved: it lives behind a unique_ptr)
-  std::vector<drv::PairEnvelope> env;
-  std::vector<drv::hbound::PointGradEnvelope> genv;  // derivative envelopes per packed pair (with_gradient only)
-  // The pair data of the first pd.size() packed pairs (all of them without a budget); the other pairs are built per
-  // call like the calls without a plan. Storage: one arena per fixed chunk of pairs (value data, then gradient
-  // data), starting in a slice of a block of slabs (no budget), or one workspace per pair (budget).
-  std::vector<kernel::Workspace> slabs;  // own the memory the chunk arenas of store start in (counted there)
-  std::vector<kernel::Workspace> store;
-  std::vector<kernel::ShellPairData> pd;
-  std::vector<kernel::ShellPairData> deriv;  // empty unless built with_gradient, else same length as pd
-  bool gradient = false;
-  size_t npairs = 0;
 
-  Impl(const Basis& b, bool with_gradient, const ExecOptions& opt, size_t budget_bytes);
-  const kernel::ShellPairData* pd_at(size_t k) const noexcept { return k < pd.size() ? &pd[k] : nullptr; }
-  const kernel::ShellPairData* deriv_at(size_t k) const noexcept { return k < deriv.size() ? &deriv[k] : nullptr; }
-};
-
+// The AVX2 + FMA copy of this file (core/isa.hpp) compiles only the drivers (drv::pp, their helpers); the public
+// functions, the plan's construction and the test hooks stay baseline code.
+#if !defined(BITE_ISA_AVX2_TU)
 const PointPotentialPlan::Impl& plan_impl(const PointPotentialPlan& p) {
   if (!p.impl_) throw std::invalid_argument("bite::PointPotentialPlan: empty (moved-from) plan");
   return *p.impl_;
 }
+#endif
 
 namespace {
 
@@ -80,10 +68,10 @@ using Plan = PointPotentialPlan::Impl;
 
 constexpr size_t kBlock = drv::kPointPotentialBlock;  // points per task (128)
 constexpr size_t kChunkDoubles = size_t{1} << 25;    // estimated pair-data doubles built at a time (256 MiB)
-std::atomic<size_t> g_chunk_doubles{kChunkDoubles};  // test hook drv::set_point_potential_chunk_doubles
-std::atomic<bool> g_block_tests{true};               // test hook drv::set_point_potential_block_tests
+using drv::pp::g_chunk_doubles;  // test hook drv::set_point_potential_chunk_doubles (shared, point_potential_impl.hpp)
+using drv::pp::g_block_tests;    // test hook drv::set_point_potential_block_tests
 // test hook drv::point_potential_block_stats: (pair, block) outcomes skip / keep / per point, (pair, point)s computed
-std::atomic<size_t> g_block_stats[4] = {};
+using drv::pp::g_block_stats;
 constexpr size_t kPlanChunkDoubles = size_t{1} << 13;  // estimated pair-data doubles per arena of an unlimited plan
 constexpr size_t kPlanChunks = 256;                   // or at most about this many arenas of a kind
 constexpr size_t kPlanSlabDoubles = size_t{1} << 21;   // the arenas' first blocks are slices of blocks of this size
@@ -565,22 +553,64 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   }
 }
 
+#if !defined(BITE_ISA_AVX2_TU)
 size_t npoints(std::span<const double> points) {
   if (points.size() % 3 != 0) throw std::invalid_argument("bite::point_potential: points.size() must be a multiple of 3");
   return points.size() / 3;
 }
+#endif
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace drv::pp::avx2 {  // the AVX2 + FMA copies (core/isa.hpp)
+void potential(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+               const ExecOptions& opt, const Plan* plan);
+void potential_multi(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+                     const ExecOptions& opt, const Plan* plan, size_t ndens);
+void hessian(const Basis& basis, size_t npts, const double* points, double* out, const ExecOptions& opt);
+void contracted_hessian(const Basis& basis, size_t npts, const double* points, const double* D, double* out,
+                        const ExecOptions& opt);
+void gradient(const Basis& basis, std::span<const double> points, std::span<const double> left,
+              std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
+              const ExecOptions& opt, const Plan* plan, size_t nd);
+}  // namespace drv::pp::avx2
+#endif
+
+namespace drv::pp {
+BITE_ISA_BEGIN
+void potential(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+               const ExecOptions& opt, const Plan* plan) {
+  BITE_ISA_TRY_AVX2(potential(basis, npts, points, F, out, opt, plan));
+  run(basis, npts, points, F, out, opt, plan);
+}
+void potential_multi(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+                     const ExecOptions& opt, const Plan* plan, size_t ndens) {
+  BITE_ISA_TRY_AVX2(potential_multi(basis, npts, points, F, out, opt, plan, ndens));
+  run<PointMode::Potential, true>(basis, npts, points, F, out, opt, plan, ndens);
+}
+void hessian(const Basis& basis, size_t npts, const double* points, double* out, const ExecOptions& opt) {
+  BITE_ISA_TRY_AVX2(hessian(basis, npts, points, out, opt));
+  run<PointMode::Hessian>(basis, npts, points, nullptr, out, opt);
+}
+void contracted_hessian(const Basis& basis, size_t npts, const double* points, const double* D, double* out,
+                        const ExecOptions& opt) {
+  BITE_ISA_TRY_AVX2(contracted_hessian(basis, npts, points, D, out, opt));
+  run<PointMode::ContractedHessian>(basis, npts, points, D, out, opt);
+}
+BITE_ISA_END
+}  // namespace drv::pp
+
+#if !defined(BITE_ISA_AVX2_TU)
 void point_potential(const Basis& basis, std::size_t npts, const double* points, double* out, const ExecOptions& opt) {
-  run(basis, npts, points, nullptr, out, opt);
+  drv::pp::potential(basis, npts, points, nullptr, out, opt, nullptr);
 }
 
 void contract_point_potential(const Basis& basis, std::size_t npts, const double* points, const double* F, double* G,
                               const ExecOptions& opt) {
   if (F == nullptr && npts * basis.nbf() != 0) throw std::invalid_argument("bite: F pointer is null");
   if (npts * basis.nbf() == 0) return;
-  run(basis, npts, points, F, G, opt);
+  drv::pp::potential(basis, npts, points, F, G, opt, nullptr);
 }
 
 void contract_point_potential(const Basis& basis, std::size_t npts, const double* points, std::size_t ndens,
@@ -588,7 +618,7 @@ void contract_point_potential(const Basis& basis, std::size_t npts, const double
   const size_t total = detail::result_size({ndens, npts, basis.nbf()});
   if (F == nullptr && total != 0) throw std::invalid_argument("bite: F pointer is null");
   if (total == 0) return;
-  run<PointMode::Potential, true>(basis, npts, points, F, G, opt, nullptr, ndens);
+  drv::pp::potential_multi(basis, npts, points, F, G, opt, nullptr, ndens);
 }
 
 std::vector<double> point_potential(const Basis& basis, std::span<const double> points, const ExecOptions& opt) {
@@ -601,7 +631,7 @@ std::vector<double> point_potential(const Basis& basis, std::span<const double> 
 void point_potential_hessian(const Basis& basis, std::size_t npts, const double* points, double* out,
                              const ExecOptions& opt) {
   (void)detail::result_size({npts, 6, basis.nbf(), basis.nbf()});
-  run<PointMode::Hessian>(basis, npts, points, nullptr, out, opt);
+  drv::pp::hessian(basis, npts, points, out, opt);
 }
 
 std::vector<double> point_potential_hessian(const Basis& basis, std::span<const double> points, const ExecOptions& opt) {
@@ -615,7 +645,7 @@ void contract_point_potential_hessian(const Basis& basis, std::size_t npts, cons
                                       double* out, const ExecOptions& opt) {
   (void)detail::result_size({npts, 6});
   (void)detail::result_size({basis.nbf(), basis.nbf()});
-  run<PointMode::ContractedHessian>(basis, npts, points, D, out, opt);
+  drv::pp::contracted_hessian(basis, npts, points, D, out, opt);
 }
 
 std::vector<double> contract_point_potential_hessian(const Basis& basis, std::span<const double> points,
@@ -637,6 +667,7 @@ std::vector<double> contract_point_potential(const Basis& basis, std::span<const
   contract_point_potential(basis, np, points.data(), F.data(), r.data(), opt);
   return r;
 }
+#endif  // !BITE_ISA_AVX2_TU
 
 namespace {
 
@@ -954,18 +985,34 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
 
 }  // namespace
 
+namespace drv::pp {
+BITE_ISA_BEGIN
+void gradient(const Basis& basis, std::span<const double> points, std::span<const double> left,
+              std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
+              const ExecOptions& opt, const Plan* plan, size_t nd) {
+  BITE_ISA_TRY_AVX2(gradient(basis, points, left, right, basis_gradient, point_gradient, opt, plan, nd));
+  gradient_run(basis, points, left, right, basis_gradient, point_gradient, opt, plan, nd);
+}
+BITE_ISA_END
+}  // namespace drv::pp
+
+#if !defined(BITE_ISA_AVX2_TU)
+std::atomic<size_t> drv::pp::g_chunk_doubles{kChunkDoubles};
+std::atomic<bool> drv::pp::g_block_tests{true};
+std::atomic<size_t> drv::pp::g_block_stats[4] = {};
+
 void contract_point_potential_gradient(const Basis& basis, std::span<const double> points,
                                        std::span<const double> left, std::span<const double> right,
                                        std::span<double> basis_gradient, std::span<double> point_gradient,
                                        const ExecOptions& opt) {
-  gradient_run(basis, points, left, right, basis_gradient, point_gradient, opt, nullptr);
+  drv::pp::gradient(basis, points, left, right, basis_gradient, point_gradient, opt, nullptr, 1);
 }
 
 void contract_point_potential_gradient(const Basis& basis, std::span<const double> points, std::size_t ndens,
                                        std::span<const double> left, std::span<const double> right,
                                        std::span<double> basis_gradient, std::span<double> point_gradient,
                                        const ExecOptions& opt) {
-  gradient_run(basis, points, left, right, basis_gradient, point_gradient, opt, nullptr, ndens);
+  drv::pp::gradient(basis, points, left, right, basis_gradient, point_gradient, opt, nullptr, ndens);
 }
 
 // ---- PointPotentialPlan ------------------------------------------------------------------------------------------
@@ -1147,7 +1194,7 @@ std::size_t PointPotentialPlan::memory_bytes() const noexcept {
 void point_potential(const PointPotentialPlan& plan, std::size_t npts, const double* points, double* out,
                      const ExecOptions& opt) {
   const Plan& p = plan_impl(plan);
-  run(p.basis, npts, points, nullptr, out, opt, &p);
+  drv::pp::potential(p.basis, npts, points, nullptr, out, opt, &p);
 }
 
 std::vector<double> point_potential(const PointPotentialPlan& plan, std::span<const double> points,
@@ -1163,7 +1210,7 @@ void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, 
   const Plan& p = plan_impl(plan);
   if (F == nullptr && npts * p.basis.nbf() != 0) throw std::invalid_argument("bite: F pointer is null");
   if (npts * p.basis.nbf() == 0) return;
-  run(p.basis, npts, points, F, G, opt, &p);
+  drv::pp::potential(p.basis, npts, points, F, G, opt, &p);
 }
 
 void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, const double* points,
@@ -1172,7 +1219,7 @@ void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, 
   const size_t total = detail::result_size({ndens, npts, p.basis.nbf()});
   if (F == nullptr && total != 0) throw std::invalid_argument("bite: F pointer is null");
   if (total == 0) return;
-  run<PointMode::Potential, true>(p.basis, npts, points, F, G, opt, &p, ndens);
+  drv::pp::potential_multi(p.basis, npts, points, F, G, opt, &p, ndens);
 }
 
 std::vector<double> contract_point_potential(const PointPotentialPlan& plan, std::span<const double> points,
@@ -1192,7 +1239,7 @@ void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span
   const Plan& p = plan_impl(plan);
   if (!p.gradient)
     throw std::invalid_argument("bite::contract_point_potential_gradient: plan built without with_gradient");
-  gradient_run(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p);
+  drv::pp::gradient(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p, 1);
 }
 
 void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span<const double> points,
@@ -1202,7 +1249,7 @@ void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span
   const Plan& p = plan_impl(plan);
   if (!p.gradient)
     throw std::invalid_argument("bite::contract_point_potential_gradient: plan built without with_gradient");
-  gradient_run(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p, ndens);
+  drv::pp::gradient(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p, ndens);
 }
 
 void drv::set_point_potential_chunk_doubles(std::size_t doubles) {
@@ -1216,5 +1263,6 @@ drv::PointPotentialBlockStats drv::point_potential_block_stats(bool reset) {
   for (int k = 0; k < 4; ++k) v[k] = reset ? g_block_stats[k].exchange(0) : g_block_stats[k].load();
   return {v[0], v[1], v[2], v[3]};
 }
+#endif  // !BITE_ISA_AVX2_TU
 
 }  // namespace bite

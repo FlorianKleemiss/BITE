@@ -24,6 +24,26 @@
 #include <stdexcept>
 #include <string>
 
+#include "bite/config.hpp"
+#include "core/isa.hpp"
+
+// Without a BLAS the routines below are BITE's own loops, and a portable build compiles linalg.cpp a second time as
+// an AVX2 + FMA copy like the integral kernels (core/isa.hpp): its routines then live in the inline namespace avx2.
+// With a BLAS there is no copy (the BLAS chooses its own code at run time) and the macros are empty.
+#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)
+#define BITE_LA_ISA_BEGIN BITE_ISA_BEGIN
+#define BITE_LA_ISA_END BITE_ISA_END
+#define BITE_LA_TRY_AVX2(call) BITE_ISA_TRY_AVX2(call)
+#define BITE_LA_DISPATCH BITE_ISA_DISPATCH
+#else
+#define BITE_LA_ISA_BEGIN
+#define BITE_LA_ISA_END
+#define BITE_LA_TRY_AVX2(call) \
+  do {                         \
+  } while (0)
+#define BITE_LA_DISPATCH 0
+#endif
+
 namespace bite::la {
 
 /// `n` as the int of the LP64 BLAS / LAPACK interface. Throws std::length_error naming `what` if n > INT_MAX.
@@ -49,13 +69,16 @@ bool have_mkl() noexcept;
 /// Test hook: enables (default) or disables, for the whole process, the AVX-512 clone of the built-in (no BLAS)
 /// product kernel of trmm_right_upper* and gemm (run only on CPUs with AVX-512, in AVX2 + FMA builds). The clone gives
 /// the same bits as the AVX2 kernel; the hook lets a test compare the two. Returns the previous setting (false where
-/// the clone is not compiled in, e.g. with a BLAS). Not for concurrent use with running products.
+/// the clone is not compiled in, e.g. with a BLAS). Not for concurrent use with running products. In a portable build
+/// without a BLAS the clone belongs to the AVX2 + FMA copy of linalg.cpp (core/isa.hpp); the setting is shared.
 bool set_avx512_products(bool enabled) noexcept;
 
 /// Frees the work buffers the BLAS keeps between calls. MKL: mkl_free_buffers(), which releases the idle
 /// buffers of its memory manager on every thread (the packing buffers of the level-3 routines, a few MiB
 /// per thread that ran one); a buffer in use by a running call is kept. No-op for the other back ends.
 void release_buffers() noexcept;
+
+BITE_LA_ISA_BEGIN  // the routines below: AVX2 + FMA copies without a BLAS in portable builds (core/isa.hpp)
 
 /// Cholesky factorisation A = L L^T of a symmetric positive definite n x n matrix (row-major).
 /// Reads the LOWER triangle; on success the lower triangle holds L, the strict upper triangle is set
@@ -124,7 +147,9 @@ double cholesky_condition(int n, const double* L, double anorm1, int nthreads = 
 /// ||A||_1 (max column sum of |a_ij|) of a row-major n x n matrix.
 double norm1(int n, const double* A);
 
+BITE_LA_ISA_END
 namespace fallback {
+BITE_LA_ISA_BEGIN
 int cholesky(int n, double* A);
 void cholesky_solve(int n, int nrhs, const double* L, double* B);
 void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
@@ -135,6 +160,7 @@ int invert_lower(int n, double* A);
 /// Householder tridiagonalisation + implicit QL with Wilkinson shifts (EISPACK tred2/tql2 lineage).
 int eigh(int n, double* A, double* w);
 double cholesky_condition(int n, const double* L, double anorm1);
+BITE_LA_ISA_END
 }  // namespace fallback
 
 }  // namespace bite::la
