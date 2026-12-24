@@ -970,6 +970,8 @@ std::vector<ShellPair> overlap_3c_significant_pairs(const Basis& orb, const Basi
 }
 
 std::size_t pair_blocks_size(const Basis& orb, const Basis& aux, std::span<const ShellPair> pairs) {
+  if (orb.angular() != aux.angular())
+    throw std::invalid_argument("bite::pair_blocks_size: orbital and auxiliary basis must have the same angular type");
   size_t total = 0;
   for (const ShellPair& p : pairs) {
     if (p.i >= orb.nshell() || p.j > p.i) throw std::invalid_argument("bite: shell pair list entry needs j <= i < nshell");
