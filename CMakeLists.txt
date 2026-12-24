@@ -167,8 +167,19 @@ if(BITE_BUILD_TESTS)
   endfunction()
 
   bite_add_test_exe(unit)
-  # the load-time CPU guard object must be free of AVX/BMI/AVX-512 code (disassembly check)
-  if(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  # the load-time CPU guard object must be free of AVX/BMI/AVX-512 code (disassembly check). Not under LTO / IPO:
+  # the objects are then LLVM bitcode or GIMPLE, which objdump cannot disassemble (the machine code exists only in
+  # the linked binary), so both checks below would fail without testing anything.
+  get_target_property(_bite_ipo bite INTERPROCEDURAL_OPTIMIZATION)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _bite_bt)
+  get_target_property(_bite_ipo_cfg bite INTERPROCEDURAL_OPTIMIZATION_${_bite_bt})
+  if(_bite_ipo OR _bite_ipo_cfg OR "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_bite_bt}}" MATCHES "-flto")
+    set(_bite_lto ON)
+    message(STATUS "BITE: LTO / IPO build: unit.cpu_guard_isa and unit.isa_dispatch_objs not registered (objdump cannot read bitcode objects)")
+  else()
+    set(_bite_lto OFF)
+  endif()
+  if(UNIX AND NOT APPLE AND NOT _bite_lto AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     find_program(BITE_OBJDUMP NAMES objdump llvm-objdump)
     if(BITE_OBJDUMP)
       add_test(NAME unit.cpu_guard_isa COMMAND ${CMAKE_COMMAND} -DOBJDUMP=${BITE_OBJDUMP}

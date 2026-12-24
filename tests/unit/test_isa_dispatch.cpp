@@ -41,6 +41,15 @@ ExecOptions threads(int n, double omega = 0.0) {
 
 }  // namespace
 
+TEST_CASE("isa dispatch: BITE_ISA values") {
+  CHECK(isa::parse_env(nullptr) == 0);
+  for (const char* a : {"", "  ", "auto", "AVX2", "avx2", " Auto ", "1", "ON"}) CHECK(isa::parse_env(a) == 0);
+  for (const char* b : {"baseline", "Baseline", "BASELINE", " baseline\n", "sse2", "SSE2", "0", "off"})
+    CHECK(isa::parse_env(b) == 1);
+  for (const char* u : {"basline", "avx512", "x86-64-v3", "base line", "a-very-long-unknown-value"})
+    CHECK(isa::parse_env(u) == -1);
+}
+
 TEST_CASE("isa dispatch: mode switch and bookkeeping") {
   ModeReset reset;
   CHECK(isa::set_mode(0) == 0);

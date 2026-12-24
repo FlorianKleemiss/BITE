@@ -2501,6 +2501,9 @@ One Slurm job, three builds of the same tree (899a0d7 + this change; MKL + Intel
   coulomb_3c_packed benzene + jkfit with 1/r, erf, erfc, coulomb_2c, overlap_3c, overlap + kinetic, build_jk,
   coulomb_4c_gradient, coulomb_3c_gradient, coulomb_2c_deriv, coulomb_3c_deriv_orb) memcmp-equal between the v3
   build and the portable build with the dispatch on this CPU; the portable build with `BITE_ISA=baseline` differs in
-  8 % to 47 % of the values, at most 2.9e-16 of the largest element.
+  8 % to 47 % of the values, at most 2.9e-16 of the largest element. On the review's wider set (R14, 53 results)
+  Hessians reach 4.6e-15 and the density-fitted results 3.4e-14 (`coulomb_matrix_ri`) and 1.7e-12
+  (`ri_jk_gradient`); a one-ulp change of the density moves those two by 2.4e-14 and 6.6e-12 in one build (metric
+  condition 2.2e9), so this is the conditioning of the fit (`docs/implementation.md`, "Error").
 - Code: `libbite.a` text 6.66 MB (pnd) -> 7.89 MB (pd), +1.22 MB (+18 %); v3 5.90 MB. The x86-64-v3 objects of the
   twelve sources are instruction for instruction those of #52 (no dispatch code in AVX2 builds).

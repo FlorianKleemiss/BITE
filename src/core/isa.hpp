@@ -74,9 +74,14 @@ inline bool avx2() noexcept {
 /// 1 if this build contains the AVX2 + FMA copies of the kernels (portable x86-64 build with the dispatch on)
 bool avx2_compiled() noexcept;
 /// The kernel set in use: 1 = AVX2 + FMA copies, 0 = baseline (also when the copies are not compiled in, the CPU or
-/// OS lacks AVX2 / FMA, the environment variable BITE_ISA=baseline was set at the first kernel call, or the test hook
-/// below forced it).
+/// OS lacks AVX2 / FMA, the environment variable BITE_ISA selected the baseline at the first kernel call, or the test
+/// hook below forced it).
 int active() noexcept;
+/// Meaning of a BITE_ISA value (read once, at the first kernel call, in builds with the copies): 0 = automatic
+/// (unset, empty, "auto", "avx2", "1", "on": the AVX2 copies where the CPU has AVX2 + FMA), 1 = baseline ("baseline",
+/// "sse2", "0", "off"), -1 = unknown. Case and surrounding white space are ignored. An unknown value selects the
+/// baseline (the kernels that run everywhere) with one line on stderr.
+int parse_env(const char* value) noexcept;
 /// Test hook: mode 0 forces the baseline kernels, 1 the AVX2 copies (only if compiled in and the CPU has them),
 /// -1 returns to the automatic choice. Not thread-safe against running kernels: call it between computations.
 /// Returns active() after the change.

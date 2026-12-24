@@ -3,8 +3,11 @@
 #include "core/isa.hpp"
 
 #include <atomic>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "core/cpu_features.h"
 
@@ -22,12 +25,35 @@ int cpu_avx2() noexcept {
 int env_baseline() noexcept {
   static const int v = [] {
     const char* e = std::getenv("BITE_ISA");
-    return e != nullptr && std::strcmp(e, "baseline") == 0 ? 1 : 0;
+    const int r = parse_env(e);
+    if (r < 0)  // a typo must not silently run the other kernel set: say so once, take the baseline
+      std::fprintf(stderr,
+                   "BITE: unknown BITE_ISA value \"%s\" (expected auto, avx2, baseline or sse2); using the "
+                   "baseline kernels\n",
+                   e);
+    return r == 0 ? 0 : 1;
   }();
   return v;
 }
 #endif
 }  // namespace
+
+int parse_env(const char* value) noexcept {
+  if (value == nullptr) return 0;
+  while (std::isspace(static_cast<unsigned char>(*value))) ++value;
+  std::size_t n = std::strlen(value);
+  while (n > 0 && std::isspace(static_cast<unsigned char>(value[n - 1]))) --n;
+  if (n == 0) return 0;
+  char low[16];
+  if (n >= sizeof low) return -1;
+  for (std::size_t i = 0; i < n; ++i) low[i] = char(std::tolower(static_cast<unsigned char>(value[i])));
+  low[n] = '\0';
+  for (const char* a : {"auto", "avx2", "1", "on"})
+    if (std::strcmp(low, a) == 0) return 0;
+  for (const char* b : {"baseline", "sse2", "0", "off"})
+    if (std::strcmp(low, b) == 0) return 1;
+  return -1;
+}
 
 #if BITE_ISA_DISPATCH
 std::atomic<int> g_avx2{-1};
