@@ -74,9 +74,11 @@ void scf_cases_hess4c(Ctx& c) {
   // DUSK-like (hessian/analytic.cpp, RKS B3LYP exact K): one term, D = core-Hamiltonian density for both, cj = 1/2,
   // ck = -ax/4 with ax = 0.2, default ExecOptions (screening, buffer), all atoms; heptane and decane def2-SVP, 1 and
   // 16 threads (W52 Q13)
-  for (const int nchain : {7, 10})
+  // (propane: a quick case of the same kind, 1 thread only)
+  for (const int nchain : {3, 7, 10})
     for (const int nt : {1, 16}) {
-      const std::string label = nchain == 7 ? "heptane/def2-SVP" : "decane/def2-SVP";
+      if (nchain == 3 && nt != 1) continue;
+      const std::string label = nchain == 3 ? "propane/def2-SVP" : nchain == 7 ? "heptane/def2-SVP" : "decane/def2-SVP";
       const std::string name = "hess4c dusk coulomb_4c_hessian " + label + " " + std::to_string(nt) + "t";
       if (!c.opt.filter.empty() && ("scf/" + name).find(c.opt.filter) == std::string::npos) continue;
       const std::vector<Atom> atoms = testing::alkane(nchain);
