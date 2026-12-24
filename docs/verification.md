@@ -153,6 +153,7 @@ element unless said otherwise.
 | `coulomb_2c_hessian` (omega 0 / erf / erfc, spherical and Cartesian, contracted, l = 0..8) | libcint `int2c2e_ipip1` (both centres) and `int2c2e_ip1ip2`, every ordered shell pair, contracted in the test; 5-point central differences (h = 1e-3 bohr) of `coulomb_2c_gradient` | `ref.test_ref_hessian_2c`, `properties.test_hessian_coulomb_2c` | libcint 1.6e-12, FD 1.1e-11 (below) |
 | `coulomb_3c_hessian` (omega 0 / erf / erfc, spherical and Cartesian, contracted, orbital s-g, aux to l = 8, coincident atoms) and its (ab\|c) second-derivative blocks (internal) | libcint `int3c2e_ipip1` / `ipvip1` / `ip1ip2` / `ipip2`, every ordered pair and aux shell, contracted in the test; 5-point central differences of `coulomb_3c_gradient`; blocks: libcint per block (l <= 4/4/5) and 5-point FD of `DerivEngine::coulomb` (l = 5..8) | `ref.test_ref_hessian_3c`, `ref.test_ref_hess_3c_blocks`, `properties.test_hessian_coulomb_3c`, `properties.test_hess_3c_blocks_fd` | libcint 1.7e-13, FD 1.4e-11; blocks 1.1e-12 / 2.2e-10 (below) |
 | `coulomb_3c_hessian` screening (default 1e-14, 1e-10, 1e-7, 1e-4; off) | the unscreened result of the same driver; screening off also against the code before screening (3b5a79f), bit for bit | `properties.test_hessian_3c_screening` | <= skipped triples x threshold per element (measured 0.002 to 1.9 threshold); off: identical bits |
+| `coulomb_3c_hessian_general`, `coulomb_2c_hessian_general` (general weights, BITE #50; omega 0 / erf / erfc, spherical and Cartesian, dense and callback form, screening 1e-14 .. 1e-4, off) | rank 1 against `coulomb_3c_hessian` / `coulomb_2c_hessian`; rank-3 non-symmetric weights against 5-point central differences of the sum of factorised gradients; random dense weights against the plain-loop contraction of the 45-component blocks (3c) and against `sum_P coulomb_2c_hessian(e_P, G[P])` (2c); callback against dense; screened against unscreened | `properties.test_hessian_general_weights` | rank 1: 3c 4.3e-15, 2c identical bits; FD 2.5e-12; blocks 1.2e-14; callback identical bits (off); screening <= skipped x threshold (below) |
 | `coulomb_4c_hessian` (J, K, J+K, omega 0 / erf / erfc, spherical and Cartesian, contracted, coincident atoms; screening 1e-14 .. 1e-4, off) and its (ab\|cd) second-derivative blocks (internal) | 5-point central differences (h = 1e-3 bohr) of `coulomb_4c_gradient`; plain-loop contraction of the 78-component blocks over every ordered quartet; blocks: libcint `int2e_ipip1` / `ipvip1` / `ip1ip2` per block (l <= 3), 5-point FD of `DerivEngine::coulomb` (l = 4..8); screening: the unscreened driver | `properties.test_hessian_coulomb_4c`, `ref.test_ref_hess_4c_blocks`, `properties.test_hess_4c_blocks_fd` | FD 6.7e-12, blocks contraction 1.1e-14; blocks libcint 1.4e-12 / FD 8.2e-11; screening <= skipped quartets x threshold (below) |
 | `multipole_hessian` (orders 0..4; spherical and Cartesian, l = 0..8) | 5-point central differences (h = 1e-3 bohr) of the gradient contracted from `multipole_deriv` (ip1, l+-1 method); row sums against the gradient of the order - 1 multipole (origin derivative); order 0 against `overlap_hessian`; dipole: libcint `int1e_ipipr`, `int1e_iprip` with the common origin, every block directly; see the section below | `properties.test_hessian_multipole`, `ref.test_ref_hessian_multipole` | FD: 5.3e-11; row sums 4.2e-14; libcint molecules 9.9e-14, l <= 8: 1.2e-10 |
 | `multipole_deriv_atoms` (orders 0..4) | 5-point central differences (h = 1e-3 bohr) of `multipole()`; `multipole_deriv` (ip1) + transpose; sum over atoms against `e_x(c) multipole(order - 1)`; `sum D out` against the `multipole_deriv` gradient | `properties.test_hessian_multipole` | FD: 3.5e-11; ip1 3.0e-14; origin term 7.3e-14 |
@@ -484,6 +485,31 @@ unscreened one by at most (skipped triples) x threshold. `properties.test_hessia
   coefficients): decane 19.8 % of 3.05 M triples skipped, max|H - H_off| = 1.4e-14 (max|H| 73); eicosane (62 atoms)
   49.5 % of 22.8 M triples, 4.1e-13 (max|H| 97), of which the summation order alone (threshold 1e-300, which only cuts
   the chunks differently) gives 4.2e-13; decane with random D and c: 14.2 %, 1.4e-14.
+
+### General weights: `coulomb_3c_hessian_general`, `coulomb_2c_hessian_general` (W52 i50, AKL007, 2026-12-23)
+
+`properties.test_hessian_general_weights`, relative to max|H|:
+
+* rank 1, `Gamma = D (x) c` against `coulomb_3c_hessian`: water def2-SVP + jkfit (omega 0 / 0.3 / -0.3, spherical and
+  cartesian, screening off and default) 1.3e-15 to 1.8e-15; synthetic contracted orb l <= 4 / aux l <= 8 with two
+  coincident atoms 1.0e-15 (spherical), 4.3e-15 (cartesian). `G = c c2^T` against `coulomb_2c_hessian`: identical bits
+  (water jkfit, synthetic aux l <= 8, omega 0 / 0.3 / -0.3, 1 / 3 / 8 threads).
+* non-factorisable weights: rank-3 non-symmetric `Gamma = sum_t D_t (x) c_t` against a 5-point central difference
+  (h = 1e-3 bohr) of `sum_t coulomb_3c_gradient` (screening off): 1.1e-12 to 2.5e-12 (water def2-SVP + jkfit, omega
+  0 / 0.3 / -0.3, spherical and cartesian), against `sum_t coulomb_3c_hessian` 1.2e-15 to 3.8e-15; rank-3 `G` against
+  FD of `sum_t coulomb_2c_gradient` 5.4e-13 to 1.1e-12. Random dense `Gamma` against the 45-component blocks of
+  `kernel::coulomb_3c_hess` over every ordered pair (synthetic system) 8.1e-15 / 1.2e-14 (spherical omega 0 / cartesian
+  omega -0.3); random dense `G` against `sum_P coulomb_2c_hessian(e_P, G[P][.])` 3.7e-16 to 8.6e-16.
+* callback form: identical bits to the dense form without screening (symmetric RI-K weights through
+  `symmetric = true`, random non-symmetric weights through `symmetric = false`, 1 / 3 / 8 threads); screened with and
+  without a pair bound within (skipped triples) x tau of the unscreened result (water dimer RI-K: 74 / 932 / 5322 of
+  21006 triples skipped at 1e-14 / 1e-8 / 1e-5, max deviation 5.6e-17 / 2.2e-9 / 3.7e-6); a zero bound never calls
+  `block`; exceptions of `block` propagate.
+* screening with RI-K weights (butane def2-SVP + jkfit, core-guess orbitals, fitted `d_ij`): see
+  implementation.md part 2 section 5.5; 1 / 3 / 8 threads identical bits at every threshold.
+* the existing `coulomb_2c_hessian` and `coulomb_3c_hessian` against the base a442c42 (installed libraries, one consumer
+  program, (H2O)6 def2-SVP + jkfit, spherical and cartesian, omega 0 / -0.3, 1 / 8 threads, 3c screened and off):
+  identical bytes (cmp).
 
 ### `coulomb_4c_hessian` and the (ab|cd) second-derivative blocks (S6-15/16, AKL007, 2026-12-12)
 

@@ -395,6 +395,28 @@ int bite_coulomb_3c_hessian(const bite_basis* orb, const int64_t* orb_shell_atom
     bite::coulomb_3c_hessian(*o.b, *x.b, D, c, static_cast<int>(natom), out, op);
   });
 }
+int bite_coulomb_2c_hessian_general(const bite_basis* aux, const int64_t* shell_atom, int64_t natom, const double* G,
+                                    int64_t nG, double* out, int64_t nout, const bite_exec_options* opts) {
+  return guard([&] {
+    const AtomBasis x(B(aux), shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(G, nG, mul(nbf_of(*x.b), nbf_of(*x.b)), "G");
+    natom_checked_hessian(natom, nout, out);
+    bite::coulomb_2c_hessian_general(*x.b, G, static_cast<int>(natom), out, op);
+  });
+}
+int bite_coulomb_3c_hessian_general(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                    const int64_t* aux_shell_atom, int64_t natom, const double* Gamma, int64_t nGamma,
+                                    double* out, int64_t nout, const bite_exec_options* opts) {
+  return guard([&] {
+    const AtomBasis o(B(orb, "orb"), orb_shell_atom, natom);
+    const AtomBasis x(B(aux, "aux"), aux_shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(Gamma, nGamma, mul(mul(nbf_of(*o.b), nbf_of(*o.b)), nbf_of(*x.b)), "Gamma");
+    natom_checked_hessian(natom, nout, out);
+    bite::coulomb_3c_hessian_general(*o.b, *x.b, Gamma, static_cast<int>(natom), out, op);
+  });
+}
 int bite_overlap_hessian(const bite_basis* basis, const int64_t* shell_atom, int64_t natom, const double* W,
                          int64_t nW, double* out, int64_t nout, const bite_exec_options* opts) {
   return guard([&] {
