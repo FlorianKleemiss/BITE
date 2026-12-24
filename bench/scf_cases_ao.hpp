@@ -244,9 +244,9 @@ void scf_cases_ao_dn(Ctx& c, const int hi) {
 //      is 2 consecutive radii around one atom: 192 blocks for benzene), shell list per block from
 //      ao_shell_radii(1e-10, deriv) (every shell whose cutoff sphere reaches the block's bounding sphere around the
 //      atom), called from N = 1 and 16 OpenMP threads over the blocks (schedule(dynamic, 1), one output buffer per
-//      thread; 1 pass over the blocks at 1 thread, 8 at 16 threads), minimum of 7 runs. Systems: benzene
-//      def2-TZVP (l <= 3) and def2-QZVPPD (g on C, f on H; data/basis/def2-qzvppd.gbs), spherical and cartesian,
-//      deriv 0..4. Printed: a 64-bit hash of the output bytes of all blocks (compare two builds for bit-identical
+//      thread; 1 pass over the blocks at 1 thread, 8 at 16 threads, 10 times as many under prof.sh), minimum of 7
+//      runs. Systems: benzene def2-TZVP (l <= 3) and def2-QZVPPD (g on C, f on H; data/basis/def2-qzvppd.gbs),
+//      spherical and cartesian, deriv 0..4. Printed: a 64-bit hash of the output bytes of all blocks (compare two builds for bit-identical
 //      results) and whether the 16-thread pass gives the same bytes as the 1-thread pass (memcmp per block).
 //      16 threads need OpenMP (skipped otherwise). "libcint" fields 0 (no alternative).
 void scf_cases_ao_q4(Ctx& c) {
@@ -341,7 +341,9 @@ void scf_cases_ao_q4(Ctx& c) {
               run(blocks[static_cast<std::size_t>(k)], mt.data() + off[static_cast<std::size_t>(k)]);
             same = std::memcmp(mt.data(), all.data(), all.size() * sizeof(double)) == 0;
           }
-          const int passes = nt == 1 ? 1 : 8;
+          // under the gperftools profiler (CPUPROFILE set, as prof.sh runs it) 10 times the passes
+          const char* prof = std::getenv("CPUPROFILE");
+          const int passes = (nt == 1 ? 1 : 8) * (prof != nullptr && *prof != 0 ? 10 : 1);
           const int reps = c.opt.quick ? 2 : 7;
           std::vector<std::vector<double>> bufs(static_cast<std::size_t>(nt), std::vector<double>(maxsz));
           const auto pass = [&]() {
