@@ -37,6 +37,7 @@ How to find the commit you built against: the commit hash of the BITE checkout y
   suite 1.00), with the bits of an `x86-64-v3` build. The advice above still holds for GCC and MSVC builds, which get no copies,
   and the environment variable `BITE_ISA=baseline` or `sse2` (new; an unknown value warns and selects them too)
   selects the SSE2 kernels.
+- **New option `BITE_AVX2` (not breaking, W52 q11).** Default `OFF`: the portable default of issue #52 is unchanged. `-DBITE_AVX2=ON` builds for AVX2 + FMA, the same code as `-DBITE_ARCH=x86-64-v3` (which keeps working): `BITE_ARCH` unset or `portable` becomes `x86-64-v3`, `x86-64-v3` / `v4` / `native` are kept, `x86-64` / `x86-64-v2` is a configure error. Only with `ON`, configure checks the compiler flags and the build machine (warning when the machine lacks AVX2 + FMA, error with `BITE_AVX2_STRICT=ON`, skipped when cross-compiling). Default portable; pass `-DBITE_AVX2=ON` for AVX2 speed (recommended for DUSK builds on modern x86); with clang the portable build already selects AVX2 kernels at run time. Nothing changes for installed packages (`biteConfig.cmake` carries no ISA flags, as before).
 - **Load-time CPU check.** A library compiled for any ISA extension of `src/core/cpu_isa_table.txt` (SSE3 ... SSE4.2,
   POPCNT, AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE, AVX-512 and its sub-extensions, GFNI, VAES, VPCLMULQDQ, ADX, SHA, ...;
   from `BITE_ARCH=x86-64-v2`/`v3`/`v4`/`native` or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) verifies CPU and OS support when it

@@ -198,6 +198,13 @@ if(BITE_BUILD_TESTS)
       "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cpu_isa_table_test" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_isa_table.cmake")
     set_tests_properties(unit.cpu_isa_table PROPERTIES LABELS unit)
   endif()
+  # configure matrix of BITE_AVX2 / BITE_AVX2_STRICT (each case configures a copy of the project in a scratch directory)
+  if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    add_test(NAME unit.avx2_option_matrix COMMAND ${CMAKE_COMMAND} "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}"
+      "-DCXX=${CMAKE_CXX_COMPILER}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/avx2_option_matrix"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/avx2_option_matrix.cmake")
+    set_tests_properties(unit.avx2_option_matrix PROPERTIES LABELS unit)
+  endif()
   # Linux: objdump / llvm-objdump; Windows with clang-cl: llvm-objdump from the compiler's directory (reads COFF objects;
   # verified on a clang-cl-compiled cpu_guard.obj from Linux). cl.exe objects are not covered (its /arch:SSE2 flag is).
   if(((UNIX AND NOT APPLE) OR (WIN32 AND BITE_CLANG_CL)) AND NOT _bite_lto AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")

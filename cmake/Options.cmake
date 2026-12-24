@@ -29,11 +29,12 @@ set(BITE_OPENMP "${_default_omp}" CACHE STRING "OpenMP runtime: OFF | SYSTEM (co
 set_property(CACHE BITE_OPENMP PROPERTY STRINGS OFF SYSTEM LLVM IOMP)
 set(BITE_BLAS "${_default_blas}" CACHE STRING "BLAS: NONE | MKL | ACCELERATE | OPENBLAS")
 set_property(CACHE BITE_BLAS PROPERTY STRINGS NONE MKL ACCELERATE OPENBLAS)
-set(BITE_ARCH "${_default_arch}" CACHE STRING "Target arch: portable | x86-64-v2 | x86-64-v3 | x86-64-v4 | native")
+set(BITE_ARCH "${_default_arch}" CACHE STRING "Target arch: portable (default, safest; with clang it already selects AVX2 kernels at run time) | x86-64-v2 | x86-64-v3 | x86-64-v4 | native. For AVX2 speed prefer -DBITE_AVX2=ON")
 set_property(CACHE BITE_ARCH PROPERTY STRINGS portable x86-64-v2 x86-64-v3 x86-64-v4 native)
 if(NOT BITE_ARCH MATCHES "^(portable|x86-64-v[234]|native)$")
   message(WARNING "BITE_ARCH '${BITE_ARCH}' is not one of portable, x86-64-v2, x86-64-v3, x86-64-v4, native: treated as portable")
 endif()
+include(Avx2Option)   # BITE_AVX2 / BITE_AVX2_STRICT: may turn BITE_ARCH portable into x86-64-v3 (normal variable), checks only when ON
 # shared library: BITE_BUILD_SHARED, defaulting to BUILD_SHARED_LIBS when that is set (else OFF)
 set(_default_shared OFF)
 if(DEFINED BUILD_SHARED_LIBS)
