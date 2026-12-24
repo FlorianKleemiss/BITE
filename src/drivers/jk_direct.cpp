@@ -21,6 +21,7 @@
 #include <array>
 #include <cmath>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <cstddef>
 #include <cstdint>
@@ -100,8 +101,12 @@ class SlicedFold {
     std::vector<unsigned char> dj, dk;  // rows of shell s written (J part, K part)
   };
 
-  SlicedFold(size_t nchunks, size_t len, double* target, const RowLayout& lay, size_t nslices)
-      : len_(len), target_(target), lay_(lay), slot_(nchunks, nullptr), remaining_(nchunks, 0) {
+  /// on_folded: called (outside the fold's own lock) every time a chunk becomes folded in every slice, i.e. every
+  /// time folded() grows, by whichever thread folded its last slice; build_jk wakes its window waiters there.
+  SlicedFold(size_t nchunks, size_t len, double* target, const RowLayout& lay, size_t nslices,
+             std::function<void()> on_folded)
+      : len_(len), target_(target), lay_(lay), on_folded_(std::move(on_folded)), slot_(nchunks, nullptr),
+        remaining_(nchunks, 0) {
     // slices of consecutive shells with about equal numbers of rows
     const size_t ns = lay.O->size(), nbf = lay.O->nbf;
     nslices = std::clamp<size_t>(nslices, 1, std::max<size_t>(ns, 1));
@@ -189,12 +194,18 @@ class SlicedFold {
           if (b->dj[sh]) lay_.ranges(0, sh, add);
           if (b->dk[sh]) lay_.ranges(1, sh, add);
         }
-        std::lock_guard<std::mutex> lk(m_);
-        next_[s] = c + 1;
-        if (--remaining_[c] == 0) {
-          slot_[c] = nullptr;
-          free_.push_back(b);
+        bool whole = false;
+        {
+          std::lock_guard<std::mutex> lk(m_);
+          next_[s] = c + 1;
+          if (--remaining_[c] == 0) {
+            slot_[c] = nullptr;
+            free_.push_back(b);
+            whole = true;
+          }
         }
+        // folded() just grew: whatever path got here (a submit, a waiting thread's finish), the waiters must hear it
+        if (whole && on_folded_) on_folded_();
       }
       smtx_[s].unlock();
       std::lock_guard<std::mutex> lk(m_);
@@ -205,6 +216,7 @@ class SlicedFold {
   size_t len_;
   double* target_;
   RowLayout lay_;
+  std::function<void()> on_folded_;
   std::mutex m_;
   std::vector<Buf*> slot_;
   std::vector<size_t> remaining_;  // slices still to fold, per chunk
@@ -360,17 +372,23 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
 
   const size_t lenJ = wantJ ? ndens * n2 : 0, lenK = wantK ? ndk * n2 : 0;
   std::vector<double> acc(lenJ + lenK, 0.0);
-  // slices: about one per 32768 doubles of a buffer (one for a single small density), at most 64
+  std::mutex wmtx;
+  std::condition_variable wcv;
+  // slices: about one per 32768 doubles of a buffer (one for a single small density), at most 64. Every growth of
+  // fold.folded() -- the only state besides `aborted` that a window waiter tests -- notifies: lock / unlock wmtx
+  // first, so a waiter between its test and its wait cannot miss it. (2026-12-24, R21: the pre-wait fold below
+  // advanced folded() without a notify and build_jk could hang.)
   SlicedFold fold(nch, lenJ + lenK, acc.data(), RowLayout{n, lenJ, ndens, ndk, inter, wantJ, wantK, &O},
-                  std::min<size_t>(64, (lenJ + lenK) / 32768 + 1));
+                  std::min<size_t>(64, (lenJ + lenK) / 32768 + 1), [&] {
+                    { std::lock_guard<std::mutex> lk(wmtx); }
+                    wcv.notify_all();
+                  });
   // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
   // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
   // increasing order, so the oldest unfolded chunk is always running or being folded (never waiting): no
   // deadlock. The window decides only WHEN a chunk runs, never what it adds or in which order buffers are folded.
   const size_t buf_bytes = std::max<size_t>(1, (lenJ + lenK) * sizeof(double));
   const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
-  std::mutex wmtx;
-  std::condition_variable wcv;
   bool aborted = false;
   auto chunk_body = [&](size_t c, ThreadState& st) {
     // shortcut: every chunk zeroes and folds the whole rows its quartets wrote (SlicedFold; before 2026-12-24 whole
@@ -449,8 +467,6 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
       wcv.notify_all();
       throw;
     }
-    { std::lock_guard<std::mutex> lk(wmtx); }  // a waiter between its test and its wait sees the fold of submit
-    wcv.notify_all();
   });
   fold.finish();
 

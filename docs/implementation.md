@@ -1861,7 +1861,7 @@ Check for a quartet with four different shells ($f = 8$): the true contribution 
 
 **Code.** The update of one quartet:
 
-Source: `src/drivers/jk_direct.cpp` lines 399–414
+Source: `src/drivers/jk_direct.cpp` lines 417–432
 ```cpp
         const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
         if (deg != 1.0)
@@ -1918,7 +1918,7 @@ Each quartet block comes from `kernel::coulomb_4c` on pair data built once per c
 
 **Ordered fold and the memory cap (defect D8).** Every chunk has a buffer of $n_d n^2$ doubles per requested matrix, folded in chunk order by `SlicedFold` (`jk_direct.cpp`; the order of `OrderedFold`, section 6.3, see "Many densities" below). Before defect D8 was fixed, the number of buffers was unbounded (one per chunk in flight, up to 512). Now a chunk may start only when the chunk `window` places earlier has been folded:
 
-Source: `src/drivers/jk_direct.cpp` lines 366–371
+Source: `src/drivers/jk_direct.cpp` lines 386–391
 ```cpp
   // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
   // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
@@ -1928,7 +1928,7 @@ Source: `src/drivers/jk_direct.cpp` lines 366–371
   const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
 ```
 
-Source: `src/drivers/jk_direct.cpp` lines 433–441
+Source: `src/drivers/jk_direct.cpp` lines 451–459
 ```cpp
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
     // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);
@@ -1941,9 +1941,9 @@ Source: `src/drivers/jk_direct.cpp` lines 433–441
     }
 ```
 
-A thread waits on a condition variable until `c < fold.folded() + window`, where `fold.folded()` is the number of leading chunks whose buffers are folded in every slice (free again); before it waits it folds what is ready itself. After a chunk has handed in its buffer (and folded what it could), all waiters are woken. Since 2026-12-24 (W52 Q12) the bound counts folded buffers; before, it counted finished chunks, so buffers that waited for the serial fold came on top (decane def2-SVP, 69 densities, 48 threads: 6.3 GB RSS at a 6 GB cap; folding by slices without the new bound 7.9 GB). If a chunk throws, `aborted` releases the waiters and `parallel_tasks` rethrows. With `buffer_bytes` below $n_t \times$ buffer size some threads idle; the values do not change (`docs/verification.md`, limitations).
+A thread waits on a condition variable until `c < fold.folded() + window`, where `fold.folded()` is the number of leading chunks whose buffers are folded in every slice (free again); before it waits it folds what is ready itself. Every time `fold.folded()` grows (the only state besides `aborted` that the waiters test), the thread that folded the chunk's last slice, in a submit or in such a pre-wait fold, locks and unlocks the window mutex and wakes all waiters (the `on_folded` callback of `SlicedFold`). A first version woke them only after a chunk's submit, so a fold completed in the pre-wait call was never announced and `build_jk` could hang (review R21, 2026-12-24: 5 of 420 calls at 16 threads, 15 at 7; `tests/unit/test_jk_window_stress.cpp`). Since 2026-12-24 (W52 Q12) the bound counts folded buffers; before, it counted finished chunks, so buffers that waited for the serial fold came on top (decane def2-SVP, 69 densities, 48 threads: 6.3 GB RSS at a 6 GB cap; folding by slices without the new bound 7.9 GB). If a chunk throws, `aborted` releases the waiters and `parallel_tasks` rethrows. With `buffer_bytes` below $n_t \times$ buffer size some threads idle; the values do not change (`docs/verification.md`, limitations).
 
-After the loop (and `fold.finish()`), lines 457–490 form $J = \frac14(J^{\mathrm{acc}} + (J^{\mathrm{acc}})^T)$ and $K = \frac18(K^{\mathrm{acc}} + (K^{\mathrm{acc}})^T)$ element by element. The `omega` of the call reaches `coulomb_4c` and the Schwarz factors, so range-separated exchange is `build_jk` with $\omega \ne 0$ (`fock.hpp`).
+After the loop (and `fold.finish()`), lines 473–506 form $J = \frac14(J^{\mathrm{acc}} + (J^{\mathrm{acc}})^T)$ and $K = \frac18(K^{\mathrm{acc}} + (K^{\mathrm{acc}})^T)$ element by element. The `omega` of the call reaches `coulomb_4c` and the Schwarz factors, so range-separated exchange is `build_jk` with $\omega \ne 0$ (`fock.hpp`).
 
 **Many densities (W52 Q12, 2026-12-24).** A call with $n_d$ densities (DUSK's exact-K CPHF: one call per batch of up to $3 n_{\mathrm{atom}}$ response densities) computes each kept quartet once and applies it to every density; the screening weight is the block maximum over all densities, so a quartet is skipped only if every density would skip it. Two parts of the call grew with $n_d$ and are now changed, both bit-exact:
 
