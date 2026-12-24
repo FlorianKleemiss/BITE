@@ -233,10 +233,11 @@ void scf_cases_pointpot(Ctx& c) {
     const std::size_t per_atom = c.opt.quick ? 400 : 2174, natom = mol.size(), np = per_atom * natom;
     const std::string tag = "pointpot cosx K sucrose/def2-SVP " + std::to_string(np) + "pt ";
     const std::string kfull = tag + "D tau 1e-11", kdiff = tag + "dD 1e-5 tau 1e-11";
+    const std::string kuhf = tag + "UHF nd 2 tau 1e-11", knsym = tag + "nonsym UHF nd 4 tau 1e-11";
     auto sel = [&](const std::string& s) {
       return c.opt.filter.empty() || ("scf/" + s).find(c.opt.filter) != std::string::npos;
     };
-    if (sel(kfull) || sel(kdiff)) {
+    if (sel(kfull) || sel(kdiff) || sel(kuhf) || sel(knsym)) {
       const Basis b = load_basis(mol, "def2-svp");
       const PointPotentialPlan plan(b);
       const std::size_t n = b.nbf(), batch = 8192;
@@ -330,6 +331,77 @@ void scf_cases_pointpot(Ctx& c) {
       };
       scf_case(c, kfull, np, static_cast<double>(np), "pt", {16}, [&](int nt, double* out) { kbuild(Ff, nt, out); }, {});
       scf_case(c, kdiff, np, static_cast<double>(np), "pt", {16}, [&](int nt, double* out) { kbuild(Fd, nt, out); }, {});
+      // Several densities per batch (issue #46), same grid, plan and threshold: UHF (D_alpha, D_beta = D / 2 +- a
+      // spin-density-like Sp / 10: nd 2) and a non-symmetric UHF build (DUSK's build_nonsymmetric: D_s + N_s and its
+      // transpose per spin, N_s a non-symmetric 5e-2 pattern: nd 4). Factors per call stacked [s][point][function]
+      // (F_s = w X D_s; held per 8192-point batch, batch g at nd * g * n). Output per point:
+      // sum_s (s + 1) sum_mu X[g][mu] G_s[g][mu].
+      if (sel(kuhf) || sel(knsym)) {
+        std::vector<double> Sp(n * n), N0(n * n), N1(n * n);
+        for (std::size_t mu = 0; mu < n; ++mu)
+          for (std::size_t nu = 0; nu < n; ++nu) {
+            const double dx = pos[mu][0] - pos[nu][0], dy = pos[mu][1] - pos[nu][1], dz = pos[mu][2] - pos[nu][2];
+            const double e = std::exp(-0.5 * std::sqrt(dx * dx + dy * dy + dz * dz));
+            const double m = static_cast<double>(std::max(mu, nu)), q = static_cast<double>(std::min(mu, nu));
+            const double mm = static_cast<double>(mu), qq = static_cast<double>(nu);
+            Sp[mu * n + nu] = e * std::cos(0.53 * m + 0.17 * q + 1.1);
+            N0[mu * n + nu] = 5e-2 * e * std::sin(0.23 * mm - 0.41 * qq + 0.3);
+            N1[mu * n + nu] = 5e-2 * e * std::sin(0.31 * mm + 0.19 * qq - 0.7);
+          }
+        // M[s]: the densities; F_s[g][mu] = sum_nu x_nu M_s[nu][mu] (x = w X)
+        std::vector<std::vector<double>> M(6, std::vector<double>(n * n));
+        for (std::size_t mu = 0; mu < n; ++mu)
+          for (std::size_t nu = 0; nu < n; ++nu) {
+            const std::size_t k = mu * n + nu, kt = nu * n + mu;
+            const double da = 0.5 * D[k] + 0.1 * Sp[k], db = 0.5 * D[k] - 0.1 * Sp[k];
+            M[0][k] = da;
+            M[1][k] = db;
+            M[2][k] = da + N0[k];
+            M[3][kt] = da + N0[k];
+            M[4][k] = db + N1[k];
+            M[5][kt] = db + N1[k];
+          }
+        // stacked per batch: F2 densities {0, 1}, F4 densities {2, 3, 4, 5}
+        std::vector<double> F2(2 * np * n, 0.0), F4(4 * np * n, 0.0);
+#pragma omp parallel for schedule(static)
+        for (std::ptrdiff_t gi = 0; gi < static_cast<std::ptrdiff_t>(np); ++gi) {
+          const std::size_t g = static_cast<std::size_t>(gi), g0 = g / batch * batch, k = std::min(batch, np - g0);
+          for (std::size_t s = 0; s < 6; ++s) {
+            const std::size_t nd = s < 2 ? 2 : 4, ss = s < 2 ? s : s - 2;
+            double* f = (s < 2 ? F2.data() : F4.data()) + nd * g0 * n + (ss * k + (g - g0)) * n;
+            for (std::size_t nu = 0; nu < n; ++nu) {
+              const double x = w[g] * X[g * n + nu];
+              if (x == 0.0) continue;
+              const double* d = &M[s][nu * n];
+              for (std::size_t mu = 0; mu < n; ++mu) f[mu] += x * d[mu];
+            }
+          }
+        }
+        std::vector<double> Gm(4 * batch * n);
+        auto kmulti = [&](const std::vector<double>& Fm, std::size_t nd, int nt, double* out) {
+          ExecOptions o = opt_nt(nt);
+          o.screening.threshold = 1e-11;
+          for (std::size_t g = 0; g < np; g += batch) {
+            const std::size_t k = std::min(batch, np - g);
+            const double* f = Fm.data() + nd * g * n;
+            for (std::size_t s = 0; s < nd; ++s)  // one call per density
+              contract_point_potential(plan, k, P.data() + 3 * g, f + s * k * n, Gm.data() + s * k * n, o);
+            for (std::size_t i = 0; i < k; ++i) {
+              const double* x = &X[(g + i) * n];
+              double t = 0.0;
+              for (std::size_t s = 0; s < nd; ++s) {
+                const double* gr = &Gm[(s * k + i) * n];
+                double u = 0.0;
+                for (std::size_t mu = 0; mu < n; ++mu) u += x[mu] * gr[mu];
+                t += static_cast<double>(s + 1) * u;
+              }
+              out[g + i] = t;
+            }
+          }
+        };
+        scf_case(c, kuhf, np, static_cast<double>(np), "pt", {16}, [&](int nt, double* out) { kmulti(F2, 2, nt, out); }, {});
+        scf_case(c, knsym, np, static_cast<double>(np), "pt", {16}, [&](int nt, double* out) { kmulti(F4, 4, nt, out); }, {});
+      }
     }
   }
 }
