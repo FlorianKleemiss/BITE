@@ -102,7 +102,12 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
   // thread count; many small tasks keep every thread busy, memory is ntask 21 nmp doubles (a few MB).
   constexpr size_t kTaskTarget = 2048, kSlotBudget = size_t{1} << 22;  // slot doubles at most (32 MiB)
   // natom <= 400: more atom pairs than kSlotBudget allows slots for are refused below anyway (and the key table stays small)
-  const bool key_ok = natom <= 400;
+  // Small problems (total estimated cost below kMinCost, e.g. water, C15H32 at order 1: a few ms) are faster with the
+  // fixed chunks (no planning, one parallel region); the choice depends on the problem only, never on the thread count.
+  constexpr double kMinCost = 4.0e6;  // between C15H32 order 1 (2.2e6, chunks faster) and order 2 (5.6e6, tasks faster)
+  double total = 0.0;
+  for (double c : cost) total += c;
+  const bool key_ok = natom <= 400 && total >= kMinCost;
   std::vector<unsigned> key(key_ok ? items.size() : 0);
   std::vector<size_t> perm;  // pair indices ordered by atom-pair key (counting sort, stable: original order within a key)
   std::vector<size_t> tb;    // task bounds into perm
@@ -120,8 +125,6 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
     for (size_t k = 0; k < nkey; ++k) start[k + 1] += start[k];
     perm.resize(items.size());
     for (size_t t = 0; t < items.size(); ++t) perm[start[key[t]]++] = t;
-    double total = 0.0;
-    for (double c : cost) total += c;
     const double target = total / static_cast<double>(kTaskTarget);
     double acc = 0.0;
     tb.push_back(0);
@@ -203,7 +206,7 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
     return;
   }
 
-  // Scheme B (fallback when the slots would exceed the budget, natom above a few hundred): fixed chunks of pairs, one
+  // Scheme B (fallback: small problems, or slots above the budget, natom above a few hundred): fixed chunks of pairs, one
   // upper-triangle buffer per chunk (hessian_accum.hpp (1)); at most 128 chunks, fewer for large natom.
   drv::HessianAccumulator acc(natom, cost, nmp);
   drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t ch, drv::ThreadState& st) {
