@@ -427,7 +427,11 @@ Library threads are OpenMP threads (`BITE_OPENMP` != `OFF`).
 * **Your OpenMP.** The drivers open their own `omp parallel num_threads(nt)` region. Called from inside
   one of your parallel regions they follow the ordinary OpenMP nesting rules (by default a nested region is
   executed by a single thread), so call them from serial code or pass `nthreads = 1` when you parallelise
-  over geometries or densities yourself. `Engine`/`DerivEngine` do no threading: use one per thread (OpenMP or
+  over geometries or densities yourself. The bits do not depend on the team a call actually gets (nested levels,
+  `omp_set_dynamic(1)` shrinking a team): no driver reads `omp_get_num_threads()`; the work split and every reduction
+  order depend on the problem size only (`tests/unit/test_nested_determinism.cpp`). With `OMP_DYNAMIC=true` the *outer*
+  team can be smaller than you asked for, so index per-call results by loop iteration, not by `omp_get_thread_num()`.
+  `Engine`/`DerivEngine` do no threading: use one per thread (OpenMP or
   `std::thread`, section 4.2).
 * **MKL threads** (`BITE_BLAS=MKL`) are used only by the linear algebra of the density fitter. With
   `nthreads > 0` the library sets MKL's *thread-local* thread count to `nthreads` for the duration of each
