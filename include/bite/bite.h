@@ -230,6 +230,13 @@ BITE_API int bite_contract_point_potential_hessian(const bite_basis* basis, int6
 BITE_API int bite_contract_point_potential(const bite_basis* basis, int64_t npts, const double* xyz,
                                           const double* F, int64_t nF, double* G, int64_t nG,
                                           const bite_exec_options* opts);
+/* ndens densities in one call (bite::contract_point_potential with ndens, issue #46): F and G hold ndens
+ * [point][mu] matrices one after another (nF = ndens*npts*nbf exactly, nG >= ndens*npts*nbf); the potential
+ * integrals are evaluated once for all densities. A (pair, point) is skipped only if it would be skipped for every
+ * density, so each G_s keeps the error bound of bite_contract_point_potential; ndens = 1 gives its bits. */
+BITE_API int bite_contract_point_potential_multi(const bite_basis* basis, int64_t npts, const double* xyz,
+                                                int64_t ndens, const double* F, int64_t nF, double* G, int64_t nG,
+                                                const bite_exec_options* opts);
 
 /* Point-potential plan (bite::PointPotentialPlan): the shell-pair data of bite_point_potential and
  * bite_contract_point_potential, built once per basis for many calls with few points each. The plan copies the
@@ -261,6 +268,10 @@ BITE_API int bite_point_potential_plan_evaluate(const bite_point_potential_plan*
 BITE_API int bite_point_potential_plan_contract(const bite_point_potential_plan* plan, int64_t npts, const double* xyz,
                                                 const double* F, int64_t nF, double* G, int64_t nG,
                                                 const bite_exec_options* opts);
+/* ndens densities [s][point][mu] (nF = ndens*npts*nbf exactly, nG >= that), as bite_contract_point_potential_multi. */
+BITE_API int bite_point_potential_plan_contract_multi(const bite_point_potential_plan* plan, int64_t npts,
+                                                      const double* xyz, int64_t ndens, const double* F, int64_t nF,
+                                                      double* G, int64_t nG, const bite_exec_options* opts);
 
 /* ---- effective core potentials -------------------------------------------------------------- */
 typedef struct bite_ecp_set bite_ecp_set;

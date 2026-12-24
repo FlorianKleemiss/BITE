@@ -334,7 +334,8 @@ void scf_cases_pointpot(Ctx& c) {
       // Several densities per batch (issue #46), same grid, plan and threshold: UHF (D_alpha, D_beta = D / 2 +- a
       // spin-density-like Sp / 10: nd 2) and a non-symmetric UHF build (DUSK's build_nonsymmetric: D_s + N_s and its
       // transpose per spin, N_s a non-symmetric 5e-2 pattern: nd 4). Factors per call stacked [s][point][function]
-      // (F_s = w X D_s; held per 8192-point batch, batch g at nd * g * n). Output per point:
+      // (F_s = w X D_s; held per 8192-point batch, batch g at nd * g * n), one call per batch for all densities (until
+      // issue #46: one call per density). Output per point:
       // sum_s (s + 1) sum_mu X[g][mu] G_s[g][mu].
       if (sel(kuhf) || sel(knsym)) {
         std::vector<double> Sp(n * n), N0(n * n), N1(n * n);
@@ -384,8 +385,7 @@ void scf_cases_pointpot(Ctx& c) {
           for (std::size_t g = 0; g < np; g += batch) {
             const std::size_t k = std::min(batch, np - g);
             const double* f = Fm.data() + nd * g * n;
-            for (std::size_t s = 0; s < nd; ++s)  // one call per density
-              contract_point_potential(plan, k, P.data() + 3 * g, f + s * k * n, Gm.data() + s * k * n, o);
+            contract_point_potential(plan, k, P.data() + 3 * g, nd, f, Gm.data(), o);  // all densities in one call
             for (std::size_t i = 0; i < k; ++i) {
               const double* x = &X[(g + i) * n];
               double t = 0.0;
