@@ -2617,3 +2617,55 @@ copy (`audit/w52/i52/scripts/ab.sh`, new side with `NEW_ARCH` / `NEW_XF` env) bu
   geometric mean **0.981**, per case 0.970 [0.967, 0.973] to 0.988 [0.984, 0.991]; 5 faster, 0 slower, 2 no difference
   (4c water cc-pVTZ, 4c water def2-SVP). So the parent's `-mavx2 -mfma` recovers the whole speed: 4-wide AVX2 and FMA are what matters. The 2 % in favour of the new side is not explained by missing features (that side has fewer BMI/F16C instructions, not more); it is a small effect, probably code layout or scheduling of a build without the `x86-64-v3` tuning, and was not investigated. `-march=x86-64-v3` is not needed for speed when the parent already sets AVX2/FMA.
 - build_jk (scf suite) was not measured. Not measured here: results of the two ISA settings differ in the last digits.
+
+## AKL005, 2026-12-23: condition estimate thread-count independent with every back end (W52 i41c, backlog F2)
+
+The #41 review (`audit/w52/R5_I41.md`) found the MKL build's condition estimate different between thread counts in 22 of
+144 test matrices (1, 2, 3, 5, 8, 16 threads), with L and X identical. Cause: the estimator's solves were
+`LAPACKE_dpotrs` with one right-hand side and the caller's MKL thread count, and MKL's threaded triangular solves sum in
+a different order from 2 threads on: on the sucrose / def2-universal-jkfit factor (naux 2143) the solution differs
+from the 1-thread one by 1.3e-12 and 5e-13 of max\|x\| for the two estimator vectors at every count >= 2
+(`scratch-w52-i41b/r5/potrs.cpp`). BITE's 1-norm and the Hager / Higham iteration were already serial. Now
+`cholesky_condition` uses BITE's blocked solves (`cholesky_solve_blocked`, 256 diagonal blocks, off-diagonal updates in
+pieces fixed by n; n <= 128 the per-vector solves) with every back end. The review harness on this tree's MKL build: 144
+of 144 matrices thread-identical (before 122), failing columns, L and X unchanged, estimates changed by at most 9.5e-16
+relative (sucrose: 9795186966.5384598 at 1 / 4 / 8 threads, before ...5532 at 1 and ...5475 at 4 / 8; the B tensor is
+memcmp-equal to a442c42). Cost, `ab.sh` config A, AKL005 exclusive, n = 12
+(`bench/20261223-223814-w52-i41b-base-vs-w52-i41b-noblas-btensor-scf`), `fitter_setup construct` (metric, Cholesky,
+estimate) against 019481d: 0.985 [0.980, 0.990] at 1 thread (0.163 -> 0.161 s), 0.981 [0.969, 0.992] at 4 (0.084 ->
+0.081 s), 0.982 [0.971, 0.993] at 8 (0.067 -> 0.064 s): no cost, slightly faster than the MKL solves.
+
+## AKL006, 2026-12-23: built-in blocked B-tensor product without BLAS (W52 i41b, backlog F7)
+
+DUSK issue #41 (config B, BITE built with `BITE_BLAS=NONE`): the B tensor took 18 s before DUSK's own LAPACK / `dtrmm`
+path and 1.7 s after. In BITE the no-BLAS `trmm_right_upper*` was `fallback::trmm_right_upper`, one axpy per row of U
+and row of B. Profile (gperftools; own harness `scratch-w52-i41b/bt.cpp`: `DensityFitter::b_tensor_packed` on sucrose
+def2-SVP + def2-universal-jkfit, nbf 432, naux 2143, 93528 packed rows, X outside the timing; AKL006, Xeon 8160):
+without OpenMP 88 % of the samples in `fallback::trmm_right_upper` (B 62.6 s, of it 2.3 s three-index integrals), at 4
+threads 78 % (15.7 s). Other BLAS fallbacks on the RI paths without BLAS: `la::gemm` (eigen path of the B tensor, RI-J/K
+gradients, `mo_eri`, point potentials) was a plain k-blocked axpy loop; the per-vector solves of `apply_inverse` / `fit`
+and the `FitResult` gemv are O(naux^2) per density and stay (the same code as with MKL); `StoredJK` uses no BLAS. Now
+`trmm_right_upper*` and `gemm` (m n k > 32^3) of the no-BLAS build share one packed, register-tiled kernel (6 x 8 tiles
+of `simd::fmadd` chains, k chunks of 256, 128-row passes; the triangular product stays in place by running the chunks
+from the last to the first) with an 8 x 16 AVX-512 clone chosen by CPUID (as `StoredJK`) that runs the same per-element
+chains. The parallelism is where it was, in the callers' fixed row blocks (`apply_inverse_root`, the batches of
+`b_tensor_pairs`). Profile after (AVX2 kernel, without OpenMP): the tiles 53 % of the samples, packing and copies 8 %,
+the three-index integrals most of the rest.
+
+Timing: own interleaved loop (`ab.sh` builds MKL only), one Slurm job on AKL006 (shared, 16 cpus), n = 12 rounds, the
+order old / new alternating, one `b_tensor_packed` per process; binaries and rounds in
+`bench/20261223-220854-i41b-noblas-btensor` (`summary.txt`, from `scratch-w52-i41b/summ.py`: geometric mean of the paired
+ratios with a 95 % t-interval). Old = 019481d (#41), MKL = a442c42 in config A; median times:
+
+| Build | old | new | new / old | MKL | new / MKL (old / MKL) |
+|---|---|---|---|---|---|
+| OpenMP (IOMP), 4 threads | 15.92 s | 2.60 s | 0.163 [0.148, 0.180] | 2.04 s | 1.27 [1.20, 1.35] (7.8) |
+| OpenMP (IOMP), 8 threads | 8.71 s | 1.57 s | 0.180 [0.171, 0.188] | 1.15 s | 1.38 [1.32, 1.44] (7.7) |
+| OpenMP off | 67.2 s | 8.66 s | 0.131 [0.126, 0.136] | 7.45 s (1 thread) | 1.17 [1.13, 1.21] (8.9) |
+
+Rounding: new against old no-BLAS max\|dB\| 1.7e-12 (8.0e-13 of max\|B\| 2.18); new against MKL 4.4e-10 (2.0e-10), the
+same as old against MKL (from X). Bit-identical: OpenMP at 1 / 4 / 8 threads and the OpenMP-off build (one hash),
+the AVX-512 and the AVX2 kernel (`-DBITE_NO_AVX512_DISPATCH`), `b_tensor_pairs` over Q [600, 1600) against the
+columns of the full two-pass tensor. The MKL B tensor of this tree is memcmp-equal to a442c42 at 1 / 4 / 8 threads.
+The rest of the gap to MKL: its product runs faster per core (AVX-512 `dtrmm` / `dgemm` tiles). Not done: the no-BLAS
+eigen decomposition (`fallback::eigh`).

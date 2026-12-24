@@ -3,8 +3,10 @@
 #include "drivers/linalg.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -14,6 +16,16 @@
 #include "bite/config.hpp"
 #include "drivers/parallel.hpp"
 #include "math/simd.hpp"
+
+// AVX-512 clone of the built-in product kernel (no BLAS only): x86-64 with clang or GCC, an AVX2 + FMA build
+#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE) && defined(__x86_64__) && \
+    (defined(__clang__) || defined(__GNUC__)) && !defined(_MSC_VER) && !defined(__AVX512F__) && \
+    !defined(BITE_NO_AVX512_DISPATCH) && BITE_SIMD_WIDTH == 4 && BITE_SIMD_HW_FMA
+#define BITE_LA_AVX512 1
+#include <cpuid.h>
+#else
+#define BITE_LA_AVX512 0
+#endif
 
 #if BITE_HAVE_MKL
 #include <mkl_cblas.h>
@@ -152,6 +164,50 @@ double inverse_norm1_estimate(int n, Solve&& solve) {
   return std::max(est, 2.0 * nx / (3.0 * n));
 }
 
+
+// Blocked triangular solves of the condition estimate, used with every back end: the off-diagonal updates are spread
+// over threads in pieces fixed by n, and each element is updated in the same order whatever the thread count (a
+// threaded LAPACK dpotrs is not: with MKL the estimate changed with the thread count, docs/pitfalls.md).
+// shortcut: block sizes chosen for the caches of one CPU type (Xeon 8160), not swept (docs/benchmarks.md
+// "built-in blocked Cholesky"); other values change only speed and rounding
+constexpr int kCondSerial = 128;  // up to this n the plain per-vector solves (fallback::cholesky_condition)
+constexpr int kSolveTile = 256;   // diagonal blocks of the blocked triangular solves (condition estimate)
+constexpr int kSolveRows = 256;   // rows per task of the forward solve update
+constexpr int kSolveCols = 512;   // columns per task of the backward solve update
+
+/// x <- (L L^T)^-1 x in diagonal blocks of kSolveTile; the updates outside the diagonal blocks spread over threads.
+void cholesky_solve_blocked(int n, const double* L, double* x, int nthreads) {
+  const int nb = kSolveTile, nt = (n + nb - 1) / nb;
+  for (int k = 0; k < nt; ++k) {  // L y = x
+    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
+    for (int i = k0; i < k1; ++i) x[i] = (x[i] - dot(L + at(i, k0, n), x + k0, i - k0)) / L[at(i, i, n)];
+    if (k1 == n) break;
+    drv::parallel_tasks(static_cast<size_t>((n - k1 + kSolveRows - 1) / kSolveRows), nthreads,
+                        [&](size_t t, drv::ThreadState&) {
+                          const int i0 = k1 + static_cast<int>(t) * kSolveRows, i1 = std::min(n, i0 + kSolveRows);
+                          for (int i = i0; i < i1; ++i) x[i] -= dot(L + at(i, k0, n), x + k0, k1 - k0);
+                        });
+  }
+  for (int k = nt - 1; k >= 0; --k) {  // L^T x = y
+    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
+    for (int i = k1 - 1; i >= k0; --i) {
+      const double xi = x[i] / L[at(i, i, n)];
+      x[i] = xi;
+      const double* r = L + at(i, 0, n);
+      for (int c = k0; c < i; ++c) x[c] -= r[c] * xi;
+    }
+    if (k0 == 0) break;
+    drv::parallel_tasks(static_cast<size_t>((k0 + kSolveCols - 1) / kSolveCols), nthreads,
+                        [&](size_t t, drv::ThreadState&) {
+                          const int c0 = static_cast<int>(t) * kSolveCols, c1 = std::min(k0, c0 + kSolveCols);
+                          for (int i = k0; i < k1; ++i) {
+                            const double xi = x[i];
+                            const double* r = L + at(i, 0, n);
+                            for (int c = c0; c < c1; ++c) x[c] -= r[c] * xi;
+                          }
+                        });
+  }
+}
 }  // namespace
 
 // =================================================================================================
@@ -596,11 +652,6 @@ int eigh(int n, double* A, double* w, int nthreads) {
   return static_cast<int>(info);
 }
 
-double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
-  require_size(n);
-  return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve(n, 1, L, x, nthreads); });
-}
-
 namespace {
 // shortcut: tile sizes of the thread-count independent factorisation and inversion from one sweep on one CPU type
 // (AKL007 Xeon 8160, docs/benchmarks.md "fixed-tile metric factorisation"); any value keeps the bits independent of
@@ -699,9 +750,6 @@ constexpr int kSubTile = 32;      // tiles of the sequential diagonal-tile facto
 constexpr int kPanelRows = 64;    // rows per task of the panel solve
 constexpr int kInvRows = 64;      // rows of X = L^-T per task
 constexpr int kKc = 256;          // k blocking of the tile product (packed panel of 8 x 256 doubles in L1)
-constexpr int kSolveTile = 256;   // diagonal blocks of the blocked triangular solves (condition estimate)
-constexpr int kSolveRows = 256;   // rows per task of the forward solve update
-constexpr int kSolveCols = 512;   // columns per task of the backward solve update
 constexpr int kNR = 8;            // columns of a register tile
 constexpr int kNV = kNR / sd::width < 1 ? 1 : kNR / sd::width;  // vectors per tile row
 constexpr int kMR = std::clamp(12 / kNV, 1, 6);  // rows of a register tile: 12 accumulator vectors with AVX2
@@ -845,37 +893,273 @@ int potrf_serial(int n, double* A, int lda, std::vector<double>& buf) {
   return 0;
 }
 
-/// x <- (L L^T)^-1 x in diagonal blocks of kSolveTile; the updates outside the diagonal blocks spread over threads.
-void cholesky_solve_blocked(int n, const double* L, double* x, int nthreads) {
-  const int nb = kSolveTile, nt = (n + nb - 1) / nb;
-  for (int k = 0; k < nt; ++k) {  // L y = x
-    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
-    for (int i = k0; i < k1; ++i) x[i] = (x[i] - dot(L + at(i, k0, n), x + k0, i - k0)) / L[at(i, i, n)];
-    if (k1 == n) break;
-    drv::parallel_tasks(static_cast<size_t>((n - k1 + kSolveRows - 1) / kSolveRows), nthreads,
-                        [&](size_t t, drv::ThreadState&) {
-                          const int i0 = k1 + static_cast<int>(t) * kSolveRows, i1 = std::min(n, i0 + kSolveRows);
-                          for (int i = i0; i < i1; ++i) x[i] -= dot(L + at(i, k0, n), x + k0, k1 - k0);
-                        });
-  }
-  for (int k = nt - 1; k >= 0; --k) {  // L^T x = y
-    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
-    for (int i = k1 - 1; i >= k0; --i) {
-      const double xi = x[i] / L[at(i, i, n)];
-      x[i] = xi;
-      const double* r = L + at(i, 0, n);
-      for (int c = k0; c < i; ++c) x[c] -= r[c] * xi;
+
+// ---- products without BLAS: B <- B U (U upper triangular) and the general product ------------------------------------
+// C = A Bp in register tiles kMR x kNR over k chunks of kKc (Bp: a packed panel of kNR columns): per element one fused
+// chain over the chunk, added to the element after the chunk (stored by its first chunk). The chunk boundaries depend
+// on k alone, never on the rows, columns or column range of a call, so the bits of an element do not depend on how the
+// rows are split into calls or tasks (nor on the thread count).
+// shortcut: block sizes chosen for the caches of one CPU type (Xeon 8160: 32 KiB L1, 1 MiB L2), one setting timed
+// (docs/benchmarks.md "built-in B-tensor product"); other values change only speed (kKc also the rounding)
+constexpr int kProdRows = 128;    // rows per pass (A block kProdRows x kKc in L2)
+constexpr int kGemmCols = 2048;   // columns of op(B) packed per pass of the general product (kKc x 2048 in L2 / L3)
+constexpr double kGemmSmall = 32.0 * 32.0 * 32.0;  // m n k up to this: fallback::gemm (packing would dominate)
+
+/// C[r][c] = (first ? 0 : C[r][c]) + sum_p A[r][p] Bp[p][c] for r < MR, c < nc.
+template <int MR>
+void tile_nn(int kc, const double* A, int lda, const double* Bp, double* C, int ldc, int nc, bool first) {
+  sd::vd acc[MR][kNV];
+  BITE_UNROLL_FULL for (int r = 0; r < MR; ++r)
+    BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) acc[r][v] = sd::set1(0.0);
+  for (int p = 0; p < kc; ++p) {
+    sd::vd b[kNV];
+    BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) b[v] = sd::load(Bp + p * kNR + v * sd::width);
+    BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) {
+      const sd::vd a = sd::set1(A[at(r, p, lda)]);
+      BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) acc[r][v] = sd::fmadd(a, b[v], acc[r][v]);
     }
-    if (k0 == 0) break;
-    drv::parallel_tasks(static_cast<size_t>((k0 + kSolveCols - 1) / kSolveCols), nthreads,
-                        [&](size_t t, drv::ThreadState&) {
-                          const int c0 = static_cast<int>(t) * kSolveCols, c1 = std::min(k0, c0 + kSolveCols);
-                          for (int i = k0; i < k1; ++i) {
-                            const double xi = x[i];
-                            const double* r = L + at(i, 0, n);
-                            for (int c = c0; c < c1; ++c) x[c] -= r[c] * xi;
-                          }
-                        });
+  }
+  if (nc == kNR) {
+    BITE_UNROLL_FULL for (int r = 0; r < MR; ++r)
+      BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) {
+        double* c = C + at(r, v * sd::width, ldc);
+        sd::store(c, first ? acc[r][v] : sd::load(c) + acc[r][v]);
+      }
+  } else {
+    for (int r = 0; r < MR; ++r) {
+      double t[kNV * sd::width];
+      for (int v = 0; v < kNV; ++v) sd::store(t + v * sd::width, acc[r][v]);
+      for (int c = 0; c < nc; ++c) C[at(r, c, ldc)] = first ? t[c] : C[at(r, c, ldc)] + t[c];
+    }
+  }
+}
+
+template <int R>
+void tile_nn_rows(int rows, int kc, const double* A, int lda, const double* Bp, double* C, int ldc, int nc, bool first) {
+  if constexpr (R >= 1) {
+    if (rows == R)
+      tile_nn<R>(kc, A, lda, Bp, C, ldc, nc, first);
+    else
+      tile_nn_rows<R - 1>(rows, kc, A, lda, Bp, C, ldc, nc, first);
+  }
+}
+
+/// tile_nn over rows [0, m): the kNR columns of one packed panel.
+void panel_nn(int m, int kc, const double* A, int lda, const double* Bp, double* C, int ldc, int nc, bool first) {
+  int i = 0;
+  for (; i + kMR <= m; i += kMR) tile_nn<kMR>(kc, A + at(i, 0, lda), lda, Bp, C + at(i, 0, ldc), ldc, nc, first);
+  if (i < m) tile_nn_rows<kMR - 1>(m - i, kc, A + at(i, 0, lda), lda, Bp, C + at(i, 0, ldc), ldc, nc, first);
+}
+
+// AVX-512 clone of the product kernel, chosen at run time by CPUID as the StoredJK row kernels (stored_jk.cpp), only
+// in an AVX2 + FMA build (BITE_LA_AVX512 at the top; else, or with BITE_AVX512_DISPATCH=OFF, the kernel above alone),
+// whose simd::fmadd is the same fused operation. A register tile of 8 rows covers two adjacent full panels (16
+// columns, one 512-bit vector each), and every element is the same fused chain over the same rows of the same chunk
+// as in tile_nn (the first panel stops at its own last row), so the bits equal those of tile_nn, also for non-finite
+// inputs. la::set_avx512_products(false) switches the clone off (test hook).
+#if BITE_LA_AVX512
+#if defined(__clang__)
+#define BITE_LA_TARGET_V4 __attribute__((target("arch=x86-64-v4")))
+#else
+#define BITE_LA_TARGET_V4 __attribute__((target("avx512f,avx512cd,avx512bw,avx512dq,avx512vl")))
+#endif
+typedef double v8d __attribute__((vector_size(64)));
+
+BITE_LA_TARGET_V4 inline v8d v8_fma(v8d a, v8d b, v8d c) {
+#if BITE_SIMD_HAS_BUILTIN(__builtin_elementwise_fma)
+  return __builtin_elementwise_fma(a, b, c);
+#else
+  v8d r;
+  for (int l = 0; l < 8; ++l) r[l] = __builtin_fma(a[l], b[l], c[l]);
+  return r;
+#endif
+}
+
+/// tile_nn for MR rows and the 2 kNR columns of the panels B0 (rows [0, kc0)) and B1 (rows [0, kc)), both full,
+/// kc0 <= kc
+template <int MR>
+BITE_LA_TARGET_V4 void tile2_v4(int kc0, int kc, const double* A, int lda, const double* B0, const double* B1, double* C,
+                                int ldc, bool first) {
+  static_assert(kNR == 8, "one 512-bit vector per panel row");
+  v8d acc0[MR], acc1[MR];
+  BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) acc0[r] = acc1[r] = v8d{0, 0, 0, 0, 0, 0, 0, 0};
+  int p = 0;
+  for (; p < kc0; ++p) {
+    v8d b0, b1;
+    std::memcpy(&b0, B0 + p * kNR, sizeof b0);
+    std::memcpy(&b1, B1 + p * kNR, sizeof b1);
+    BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) {
+      const double x = A[at(r, p, lda)];
+      const v8d a = {x, x, x, x, x, x, x, x};
+      acc0[r] = v8_fma(a, b0, acc0[r]);
+      acc1[r] = v8_fma(a, b1, acc1[r]);
+    }
+  }
+  for (; p < kc; ++p) {  // the diagonal rows of the second panel only (at most kNR)
+    v8d b1;
+    std::memcpy(&b1, B1 + p * kNR, sizeof b1);
+    BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) {
+      const double x = A[at(r, p, lda)];
+      const v8d a = {x, x, x, x, x, x, x, x};
+      acc1[r] = v8_fma(a, b1, acc1[r]);
+    }
+  }
+  BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) {
+    double* c = C + at(r, 0, ldc);
+    v8d c0 = acc0[r], c1 = acc1[r];
+    if (!first) {
+      v8d o0, o1;
+      std::memcpy(&o0, c, sizeof o0);
+      std::memcpy(&o1, c + kNR, sizeof o1);
+      c0 = o0 + acc0[r];
+      c1 = o1 + acc1[r];
+    }
+    std::memcpy(c, &c0, sizeof c0);
+    std::memcpy(c + kNR, &c1, sizeof c1);
+  }
+}
+
+template <int R>
+BITE_LA_TARGET_V4 void tile2_v4_rows(int rows, int kc0, int kc, const double* A, int lda, const double* B0,
+                                     const double* B1, double* C, int ldc, bool first) {
+  if constexpr (R >= 1) {
+    if (rows == R)
+      tile2_v4<R>(kc0, kc, A, lda, B0, B1, C, ldc, first);
+    else
+      tile2_v4_rows<R - 1>(rows, kc0, kc, A, lda, B0, B1, C, ldc, first);
+  }
+}
+
+/// panel_nn for the two full panels B0 (rows [0, kc0)) and B1 (rows [0, kc)): columns [0, 2 kNR) of C
+BITE_LA_TARGET_V4 void panel2_v4(int m, int kc0, int kc, const double* A, int lda, const double* B0, const double* B1,
+                                 double* C, int ldc, bool first) {
+  int i = 0;
+  for (; i + 8 <= m; i += 8) tile2_v4<8>(kc0, kc, A + at(i, 0, lda), lda, B0, B1, C + at(i, 0, ldc), ldc, first);
+  if (i < m) tile2_v4_rows<7>(m - i, kc0, kc, A + at(i, 0, lda), lda, B0, B1, C + at(i, 0, ldc), ldc, first);
+}
+
+/// AVX-512 F/CD/BW/DQ/VL on this CPU with their register state enabled by the OS (as stored_jk.cpp)
+bool cpu_x86_64_v4() {
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 27))) return false;  // OSXSAVE
+  unsigned lo = 0, hi = 0;
+  __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+  (void)hi;
+  if ((lo & 0xE6u) != 0xE6u) return false;
+  if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+  const unsigned need = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+  return (b & need) == need;
+}
+std::atomic<bool> g_v4_enabled{true};  // la::set_avx512_products (test hook)
+bool cpu_v4() {
+  static const bool v4 = cpu_x86_64_v4();
+  return v4;
+}
+bool use_v4() { return cpu_v4() && g_v4_enabled.load(std::memory_order_relaxed); }
+#else
+bool use_v4() { return false; }
+void panel2_v4(int, int, int, const double*, int, const double*, const double*, double*, int, bool) {}
+#endif
+
+/// Bp[p][cc] = U[p0 + p][c0 + cc] for p < kk, cc < nc and p0 + p <= c0 + cc (upper triangle), else exactly 0.
+void pack_upper(int kk, const double* U, int n, int p0, int c0, int nc, double* Bp) {
+  if (nc == kNR && p0 + kk - 1 <= c0) {  // above the diagonal block: whole rows
+    for (int p = 0; p < kk; ++p) std::copy(U + at(p0 + p, c0, n), U + at(p0 + p, c0 + kNR, n), Bp + p * kNR);
+    return;
+  }
+  for (int p = 0; p < kk; ++p) {
+    const double* u = U + at(p0 + p, c0, n);
+    double* d = Bp + p * kNR;
+    for (int cc = 0; cc < kNR; ++cc) d[cc] = cc < nc && p0 + p <= c0 + cc ? u[cc] : 0.0;
+  }
+}
+
+/// B (m x n, row-major) <- B U for the upper-triangular n x n U (only the upper triangle is read). Only the kNR-column
+/// blocks intersecting [q0, q1) are computed. The k chunks run from the last to the first: chunk [p0, p1) reads input
+/// columns [p0, p1) (copied first) and adds into columns >= p0, which no later (lower) chunk reads, so the product is in
+/// place. An element q sums its chunks from the one containing q downwards.
+void trmm_rn_blocked(int m, int n, const double* U, double* B, int q0, int q1) {
+  const bool v4 = use_v4();
+  std::vector<double> a, bp(2 * static_cast<size_t>(kKc) * kNR);
+  double* const bp1 = bp.data() + static_cast<size_t>(kKc) * kNR;
+  for (int i0 = 0; i0 < m; i0 += kProdRows) {
+    const int mb = std::min(kProdRows, m - i0);
+    double* Bi = B + at(i0, 0, n);
+    for (int c = (q1 - 1) / kKc; c >= 0; --c) {
+      const int p0 = c * kKc, p1 = std::min(n, p0 + kKc), kw = p1 - p0;
+      a.resize(static_cast<size_t>(mb) * static_cast<size_t>(kw));
+      for (int r = 0; r < mb; ++r) std::copy(Bi + at(r, p0, n), Bi + at(r, p1, n), a.data() + at(r, 0, kw));
+      for (int j0 = std::max(p0, q0) / kNR * kNR; j0 < q1;) {
+        // AVX-512: panel pairs starting at an even panel (a pair never straddles a chunk), both full and needed
+        const bool pair = v4 && j0 % (2 * kNR) == 0 && j0 + kNR < q1 && n - j0 >= 2 * kNR;
+        const int nc = std::min(kNR, n - j0), kk0 = std::min(p1, j0 + nc) - p0;
+        pack_upper(kk0, U, n, p0, j0, nc, bp.data());
+        if (pair) {  // the second panel runs over up to kNR more rows (its diagonal block), the first one does not
+          const int kk1 = std::min(p1, j0 + 2 * kNR) - p0;
+          pack_upper(kk1, U, n, p0, j0 + kNR, kNR, bp1);
+          panel2_v4(mb, kk0, kk1, a.data(), kw, bp.data(), bp1, Bi + j0, n, j0 < p1);
+          j0 += 2 * kNR;
+        } else {
+          panel_nn(mb, kk0, a.data(), kw, bp.data(), Bi + j0, n, nc, j0 < p1);
+          j0 += kNR;
+        }
+      }
+    }
+  }
+}
+
+/// trmm_rn_blocked in tasks of kProdRows rows (the same bits for every nthreads).
+void trmm_rn(int m, int n, const double* U, double* B, int q0, int q1, int nthreads) {
+  if (m == 0 || q0 == q1) return;
+  const int nblk = (m + kProdRows - 1) / kProdRows;
+  if (nblk == 1 || nthreads == 1) {
+    trmm_rn_blocked(m, n, U, B, q0, q1);
+    return;
+  }
+  drv::parallel_tasks(static_cast<size_t>(nblk), nthreads, [&](size_t b, drv::ThreadState&) {
+    const int i0 = static_cast<int>(b) * kProdRows;
+    trmm_rn_blocked(std::min(kProdRows, m - i0), n, U, B + at(i0, 0, n), q0, q1);
+  });
+}
+
+/// C += alpha op(A) op(B) (C m x n, ldc): op(B) packed in kNR-column panels of kGemmCols columns and kKc rows,
+/// alpha op(A) in blocks of kProdRows x kKc; the chunks of k in ascending order.
+void gemm_blocked(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
+                  int ldb, double* C, int ldc) {
+  const bool v4 = use_v4();
+  std::vector<double> a, b;
+  for (int j0 = 0; j0 < n; j0 += kGemmCols) {
+    const int nw = std::min(kGemmCols, n - j0), njb = (nw + kNR - 1) / kNR;
+    for (int p0 = 0; p0 < k; p0 += kKc) {
+      const int kw = std::min(kKc, k - p0);
+      b.resize(static_cast<size_t>(njb) * static_cast<size_t>(kw) * kNR);
+      for (int jb = 0; jb < njb; ++jb) {
+        double* d = b.data() + static_cast<size_t>(jb) * static_cast<size_t>(kw) * kNR;
+        const int c0 = j0 + jb * kNR, nc = std::min(kNR, n - c0);
+        for (int p = 0; p < kw; ++p)
+          for (int cc = 0; cc < kNR; ++cc)
+            d[p * kNR + cc] = cc >= nc ? 0.0 : transB ? B[at(c0 + cc, p0 + p, ldb)] : B[at(p0 + p, c0 + cc, ldb)];
+      }
+      for (int i0 = 0; i0 < m; i0 += kProdRows) {
+        const int mb = std::min(kProdRows, m - i0);
+        a.resize(static_cast<size_t>(mb) * static_cast<size_t>(kw));
+        for (int r = 0; r < mb; ++r)
+          for (int p = 0; p < kw; ++p)
+            a[at(r, p, kw)] = alpha * (transA ? A[at(p0 + p, i0 + r, lda)] : A[at(i0 + r, p0 + p, lda)]);
+        const double* bj = b.data();
+        const size_t panel = static_cast<size_t>(kw) * kNR;
+        for (int jb = 0; jb < njb;) {
+          const int c0 = j0 + jb * kNR;
+          if (v4 && n - c0 >= 2 * kNR && jb + 1 < njb) {
+            panel2_v4(mb, kw, kw, a.data(), kw, bj + jb * panel, bj + (jb + 1) * panel, C + at(i0, c0, ldc), ldc, false);
+            jb += 2;
+          } else {
+            panel_nn(mb, kw, a.data(), kw, bj + jb * panel, C + at(i0, c0, ldc), ldc, std::min(kNR, n - c0), false);
+            ++jb;
+          }
+        }
+      }
+    }
   }
 }
 }  // namespace
@@ -884,19 +1168,39 @@ int cholesky(int n, double* A, int) { return fallback::cholesky(n, A); }
 void cholesky_solve(int n, int nrhs, const double* L, double* B, int) { fallback::cholesky_solve(n, nrhs, L, B); }
 void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
           int ldb, double beta, double* C, int ldc, int) {
-  fallback::gemm(transA, transB, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+  require_size(m);
+  require_size(n);
+  require_size(k);
+  if (static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) <= kGemmSmall) {
+    fallback::gemm(transA, transB, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+    return;
+  }
+  for (int i = 0; i < m; ++i) {
+    double* c = C + at(i, 0, ldc);
+    if (beta == 0.0)
+      std::fill(c, c + n, 0.0);
+    else if (beta != 1.0)
+      for (int j = 0; j < n; ++j) c[j] *= beta;
+  }
+  if (alpha != 0.0) gemm_blocked(transA, transB, m, n, k, alpha, A, lda, B, ldb, C, ldc);
 }
 void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y,
           int) {
   fallback::gemv(trans, m, n, alpha, A, lda, x, beta, y);
 }
-void trmm_right_upper(int m, int n, const double* U, double* B, int) { fallback::trmm_right_upper(m, n, U, B); }
-void trmm_right_upper_tiled(int m, int n, const double* U, double* B, int, int) { fallback::trmm_right_upper(m, n, U, B); }
-void trmm_right_upper_tiled_range(int m, int n, const double* U, double* B, int, int q0, int q1, int) {
+void trmm_right_upper(int m, int n, const double* U, double* B, int nthreads) {
+  require_size(m);
+  require_size(n);
+  trmm_rn(m, n, U, B, 0, n, nthreads);
+}
+void trmm_right_upper_tiled(int m, int n, const double* U, double* B, int, int nthreads) {
+  trmm_right_upper(m, n, U, B, nthreads);
+}
+void trmm_right_upper_tiled_range(int m, int n, const double* U, double* B, int, int q0, int q1, int nthreads) {
   require_size(m);
   require_size(n);
   if (q0 < 0 || q0 > q1 || q1 > n) throw std::invalid_argument("bite::la: invalid triangular product column range");
-  if (q0 != q1) fallback::trmm_right_upper(m, n, U, B);
+  trmm_rn(m, n, U, B, q0, q1, nthreads);
 }
 int invert_lower(int n, double* A, int) { return fallback::invert_lower(n, A); }
 
@@ -963,12 +1267,22 @@ int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthread
 }
 
 int eigh(int n, double* A, double* w, int) { return fallback::eigh(n, A, w); }
+
+#endif
+
 double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
   require_size(n);
-  if (n <= kTile) return fallback::cholesky_condition(n, L, anorm1);
+  if (n <= kCondSerial) return fallback::cholesky_condition(n, L, anorm1);
   return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve_blocked(n, L, x, nthreads); });
 }
 
+bool set_avx512_products(bool enabled) noexcept {
+#if BITE_LA_AVX512
+  return g_v4_enabled.exchange(enabled);
+#else
+  (void)enabled;
+  return false;
 #endif
+}
 
 }  // namespace bite::la

@@ -413,11 +413,13 @@ Library threads are OpenMP threads (`BITE_OPENMP` != `OFF`).
   the order in which partial sums are folded do not depend on the thread count, so these are bit-identical
   too. `DensityFitter` factorises the metric and builds the inverse root in fixed tiles (one BLAS thread per
   tile, the tiles depend on naux only), so the B tensor and the fit coefficients are bit-identical for every
-  thread count on the Cholesky path. The eigen path of an ill-conditioned metric uses MKL `dsyevd`, which
+  thread count on the Cholesky path; so are the condition estimate and with it the Auto choice of the
+  solver. The eigen path of an ill-conditioned metric uses MKL `dsyevd`, which
   may vary in the last bits when the MKL thread count changes. Use `DensityFitter(aux, opts, 1)` or
   `bite_fitter_create_with_metric_threads(&fitter, aux, &opts, 1)` to run it on one MKL thread while the
   integrals and B-tensor transforms use `opts.exec.nthreads`. Solves
-  run one vector at a time, so batching densities gives the same coefficients.
+  run one vector at a time, so batching densities gives the same coefficients. These bit-identities hold within
+  one build: builds with and without hardware FMA (`BITE_ARCH`) differ in the last bits.
 * **Your OpenMP.** The drivers open their own `omp parallel num_threads(nt)` region. Called from inside
   one of your parallel regions they follow the ordinary OpenMP nesting rules (by default a nested region is
   executed by a single thread), so call them from serial code or pass `nthreads = 1` when you parallelise

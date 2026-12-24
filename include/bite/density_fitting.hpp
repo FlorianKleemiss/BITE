@@ -133,10 +133,10 @@ struct FitResult {
 /// Reproducibility: gamma is bit-identical for every thread count and the solves are done per vector
 /// (independent of how many densities are fitted together). The Cholesky factorisation and the inverse
 /// root X = L^-T run in fixed tiles (single-threaded BLAS per tile), so on the Cholesky path X and the
-/// B tensor are bit-identical for every thread count and every metric_threads. The eigen path (LAPACK
-/// dsyevd) and the condition estimate may still differ in the last bits between MKL thread counts;
-/// setting metric_threads to 1 fixes these operations to one thread while leaving the integrals and
-/// tensor transforms free to use exec.nthreads.
+/// B tensor are bit-identical for every thread count and every metric_threads, and so is the condition
+/// estimate (BITE's own blocked solves, also with MKL). The eigen path (LAPACK dsyevd) may still differ in
+/// the last bits between MKL thread counts; setting metric_threads to 1 fixes it to one thread while
+/// leaving the integrals and tensor transforms free to use exec.nthreads.
 /// Robustness: Cholesky failure or a condition estimate above max_condition switches (Solver::Auto) to
 /// the eigen-decomposition pseudo-inverse; info() reports method, condition, dropped eigenvectors, reason.
 class DensityFitter {
