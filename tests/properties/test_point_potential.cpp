@@ -336,6 +336,50 @@ TEST_CASE("point potential block tests (issue #47): bit-identical to the per-poi
   CHECK(st.per_point > 0);
 }
 
+TEST_CASE("point potential block tests (issue #47): non-finite point coordinates give the per-point rule's bits") {
+  // Review R8 reproducer: a tight far cluster of 256 points (blocks skipped by distance) with one NaN or infinite
+  // coordinate, not only on the first point of its block. Block tests must not change the result (NaN propagation).
+  struct HookReset {
+    ~HookReset() { drv::set_point_potential_block_tests(true); }
+  } reset;
+  std::mt19937_64 rng(5);
+  auto U = [&] { return static_cast<double>(rng() >> 11) / 9007199254740992.0; };
+  const double bad[3] = {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity()};
+  int cases = 0;
+  for (int c = 0; c < 240; ++c) {
+    std::vector<Shell> sh;
+    for (int s = 0; s < 6; ++s) {
+      Shell x;
+      x.l = s % 3;
+      x.exponents = {0.3 + 2 * U()};
+      x.coefficients = {1.0};
+      x.center = {4 * U(), 4 * U(), 4 * U()};
+      sh.push_back(x);
+    }
+    const Basis b(sh, Angular::Spherical);
+    const std::size_t np = 256, n = b.nbf();
+    Vec p(3 * np), F(np * n);
+    for (std::size_t g = 0; g < np; ++g) {
+      for (std::size_t d = 0; d < 3; ++d) p[3 * g + d] = 30 + 0.5 * U();
+      for (std::size_t f = 0; f < n; ++f) F[g * n + f] = std::pow(10.0, -9 + 12 * (c % 40) / 40.0) * (U() - 0.5);
+    }
+    const std::size_t k = c % 5 == 0 ? 0 : 1 + static_cast<std::size_t>(U() * 250);
+    p[3 * k + static_cast<std::size_t>(c / 3) % 3] = bad[c % 3 == 2 ? 1 + (c / 9) % 2 : 0];
+    ExecOptions o;
+    o.nthreads = 2;
+    o.screening.threshold = 1e-11;
+    drv::set_point_potential_block_tests(true);
+    const Vec G = contract_point_potential(b, p, F, o);
+    drv::set_point_potential_block_tests(false);
+    const Vec G0 = contract_point_potential(b, p, F, o);
+    INFO("case " << c << " point " << k);
+    CHECK(bit_equal(G, G0));
+    ++cases;
+  }
+  CHECK(cases == 240);
+}
+
 TEST_CASE("point-potential gradient: the derivative envelope bounds every derivative element (random shells)") {
   // Two shells on atoms 0 and 1; left = e_mu (mu in shell 0), right = e_nu (nu in shell 1) at one point: the call
   // returns d(mu nu|w_g)/dA_x on atom 0 and d/dB_x on atom 1 (the diagonal pairs contribute zero).

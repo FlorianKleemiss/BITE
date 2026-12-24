@@ -112,7 +112,8 @@ struct PairInfo {
 // so Skip / Keep imply the per-point rule's outcome at every point of the block: the kept (pair, point) set and hence
 // the results are BIT-IDENTICAL to the per-point rule alone. dn and df are moved outwards by kBlockMargin (relative)
 // and the distance clauses compared with that margin, far more than the rounding of either side (a few ulps of
-// tau^2 r^2); the cap clause needs none (fl(S f) is monotone in f). Below kBlockTestMinTau (tau^2 towards the
+// tau^2 r^2); the cap clause needs none (fl(S f) is monotone in f). A block with a NaN or infinite coordinate takes
+// the per-point rule alone, so the bits match for every input. Below kBlockTestMinTau (tau^2 towards the
 // subnormal range, where the per-point comparison loses its relative accuracy) only the per-point rule runs.
 constexpr double kBlockMargin = 1e-12;
 constexpr double kBlockTestMinTau = 1e-100;
@@ -122,12 +123,20 @@ constexpr size_t kBlockTestMinPoints = 8;
 
 struct BlockSphere {
   double c[3] = {0.0, 0.0, 0.0};
-  double r = 0.0;  // every point is within r of c (inflated by kBlockMargin)
+  double r = 0.0;       // every point is within r of c (inflated by kBlockMargin)
+  bool finite = true;   // every coordinate finite; else no block tests (std::min / max skip a NaN: the sphere
+                        // would miss that point, review R8)
 };
 
-/// Centre of the bounding box of the points (xyz per point) and the largest distance from it.
+/// Centre of the bounding box of the points (xyz per point) and the largest distance from it; finite = false if a
+/// coordinate is NaN or infinite (then the sphere is meaningless).
 BlockSphere bounding_sphere(const double* p, size_t np) {
   BlockSphere s;
+  for (size_t k = 0; k < 3 * np; ++k)
+    if (!std::isfinite(p[k])) {
+      s.finite = false;
+      return s;
+    }
   double lo[3] = {p[0], p[1], p[2]}, hi[3] = {p[0], p[1], p[2]};
   for (size_t i = 1; i < np; ++i)
     for (int x = 0; x < 3; ++x) lo[x] = std::min(lo[x], p[3 * i + x]), hi[x] = std::max(hi[x], p[3 * i + x]);
@@ -282,12 +291,15 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
       }
       // Block tests (issue #47): the block's bounding sphere and, per shell, the largest and smallest fsh over its
       // points ([max, min][shell]; 1 without F). See block_screen for the rule.
-      const bool block_tests = tau >= kBlockTestMinTau && i47 && nb >= kBlockTestMinPoints;
+      bool block_tests = tau >= kBlockTestMinTau && i47 && nb >= kBlockTestMinPoints;
       size_t stats[4] = {0, 0, 0, 0};
       BlockSphere sphere;
       double* fext = nullptr;
       if (block_tests) {
         sphere = bounding_sphere(pts + 3 * g0, nb);
+        block_tests = sphere.finite;  // a non-finite coordinate: the per-point rule alone for this block
+      }
+      if (block_tests) {
         fext = ws.alloc(2 * ns);
         for (size_t s = 0; s < ns; ++s) {
           double hi = 1.0, lo = 1.0;

@@ -33,9 +33,9 @@
 // at every point without a per-point test if its bound at the farthest distance times the smallest factors is not. Each
 // outcome implies the per-point rule's outcome at every point of the block (compared with a 1e-12 relative margin, far
 // above the rounding), so the skipped (pair, point)s and the results are exactly those of the per-point rule
-// (bit-identical to the code before issue #47 for every threshold). The block tests pay off for points in spatial
-// order, consecutive points close together (a grid sorted into spatial blocks); scattered points fall through to the
-// per-point test.
+// (bit-identical to the code before issue #47 for every threshold and every input; a block with a NaN or infinite
+// coordinate takes the per-point test). The block tests pay off for points in spatial order, consecutive points close
+// together (a grid sorted into spatial blocks); scattered points fall through to the per-point test.
 //
 // REPRODUCIBILITY. Tasks are blocks of points; each G row (A slice) is owned by one task and accumulated over the
 // shell pairs in a fixed order: results are BIT-IDENTICAL for every thread count.

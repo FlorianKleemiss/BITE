@@ -758,7 +758,8 @@ On a COSX gradient shaped like DUSK's (eicosane / def2-SVP, 16 threads, threshol
 block of 128 consecutive points before they test single points (issue #47). From the block's bounding sphere and the
 largest and smallest factor maxima over its points, a shell pair is skipped for the whole block or kept at all its
 points when that already decides the per-point rule at every point; otherwise each point is tested as before. The
-skipped (pair, point)s and the results are exactly those of the per-point rule, bit for bit, for every threshold.
+skipped (pair, point)s and the results are exactly those of the per-point rule, bit for bit, for every threshold
+and every input (a block with a NaN or infinite coordinate is tested point by point).
 Pass the points in spatial order, consecutive points close together (as a grid sorted into spatial blocks of a few
 hundred points): then the spheres are small and most decisions are made per block. On a COSX K build shaped like
 DUSK's (sucrose / def2-SVP, 97830 points in calls of 8192 with a plan, 16 threads, threshold 1e-11) the
