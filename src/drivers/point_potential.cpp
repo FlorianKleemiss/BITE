@@ -221,13 +221,17 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
     const size_t g0 = b * kBlock, g1 = std::min(npts, g0 + kBlock);
     for (size_t s = 0; s < nd; ++s) std::fill(out + s * mstride + g0 * ldo, out + s * mstride + g1 * ldo, 0.0);
+    double fm = 0.0;
+    bool bad = false;  // local accumulators: a store through the uint8_t flag could alias F
     if (!dense)
       for (size_t s = 0; s < nd; ++s)
         for (size_t k = s * mstride + g0 * n; k < s * mstride + g1 * n; ++k) {
           const double a = std::fabs(F[k]);
-          fblk[b] = std::max(fblk[b], a);
-          fbad[b] |= !(a <= std::numeric_limits<double>::max());
+          fm = std::max(fm, a);
+          bad |= !(a <= std::numeric_limits<double>::max());
         }
+    fblk[b] = fm;
+    fbad[b] = bad;
   });
   // A non-finite F entry must reach the output as in an unscreened call: every screening bound formed with std::max
   // / std::min ignores a NaN, so the whole call then runs unscreened (finite input: unchanged).
