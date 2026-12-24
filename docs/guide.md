@@ -659,8 +659,9 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   callback, one list entry at a time and in list order, on the calling thread. `ExecOptions::buffer_bytes` caps the
   intermediate blocks and the atoms held per batch (default 4 GiB, which these functions fill; 2 GiB is the
   recommended setting: decane 0.83 of the dense route's time at 1870 MiB; the cap bounds the work buffers, not the
-  RSS, and changes results at the rounding level only; the per-thread workspace cap of BITE #44 does not cover these
-  functions). Atom lists, omega, screening (rigorous: element bound times the coefficient weights of the
+  RSS, and changes results at the rounding level only; `ExecOptions::workspace_bytes_max` (BITE #44, section 11.2)
+  covers these functions too: under it the blocks and the pair-data phases take what the cap leaves beyond the
+  estimate, so a smaller cap changes the rounding in the same way as a smaller `buffer_bytes`). Atom lists, omega, screening (rigorous: element bound times the coefficient weights of the
   shells) and the bit-identical results over thread counts follow the forms above. For all atoms of decane, the
   streamed call takes 0.78 of the time of the dense route (dense tensors, DUSK's transformations and per-atom
   assembly) at the default cap, which it fills (4.0 GiB peak against 3.6 GiB); with `buffer_bytes` = 512 MiB it takes
@@ -842,7 +843,8 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
   one call, summed over its threads. 0 (default) is no cap and changes nothing. With a cap, `build_jk`,
   `coulomb_3c_packed` / `_pairs`, `DensityFitter::b_tensor_*` (and the drivers built on them), `contract_3c_*`
   with the Coulomb metric, `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`),
-  `mo_eri` and `mo_eri_half` run on at most `floor(cap / one thread's estimate)` threads (results are
+  `mo_eri`, `mo_eri_half` and the drivers of the table below run on at most
+  `floor((cap - fixed part) / one thread's estimate)` threads (results are
   bit-identical for every thread count, so only the time changes), start every thread they use from fresh
   scratch (its kept thread state from earlier calls is replaced, since it may carry doubled capacities; the kept
   states of threads the call does not use stay, see `retained_bytes()` and `release_memory()`), reserve the
@@ -857,7 +859,30 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 
 Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
-(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap (merged after #44 and not covered: `coulomb_3c_hessian_general` / `coulomb_2c_hessian_general` (#50), `coulomb_4c_deriv_jk` (#49), the per-atom derivative drivers of #45, #48 and #51 including the MO-transformed forms of i51b, and `multipole_hessian`, whose per-task slots of up to 32 MiB are not in the estimate).
+(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+
+Drivers that honour `workspace_bytes_max` (`Workload` is the value for `bite::workspace_bytes` / `args`; `shared` is
+counted once in the estimate and taken off the cap before the threads, the rest is per thread):
+
+| entry points | `Workload` (args) | per thread | `shared` (once) | when the cap is tight |
+|---|---|---|---|---|
+| `build_jk`, `coulomb_3c_packed` / `_pairs`, `b_tensor_*`, `contract_3c_*` (Coulomb), `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`), `mo_eri`, `mo_eri_half` | `BuildJK`, `ThreeCenter`, ..., `MoEri` (#44) | probe + `nbf` parts | 0 | fewer threads, then `workspace_limit_error` |
+| `nuclear_deriv_atoms`, `multipole_deriv_atoms`, `pnucp_deriv_atoms`, `pnucp_gradient` (#45) | `NuclearDerivAtoms` (`natoms` listed atoms, `order`) | probe (buffers grow with `natoms`) | 0 | fewer threads, error |
+| `coulomb_3c_deriv_atoms_density` / `_coefficients`, `coulomb_2c_deriv_atoms` (#48) | `CoulombDerivAtoms` (`aux`, `ndens`, `natoms`; no `aux`: the 2c form on `orb`) | probe | pair weights `ndens n^2 / 2` (3c) | fewer threads; the pair-data phases (256 MiB) shrink to what is left (bit-identical); error |
+| `coulomb_3c_deriv_atoms_mo` / `_half` (i51b) | `CoulombDerivAtomsMo` (`aux`, `natoms`, `nmo` = {nmo1, nmo2}, nmo1 = 0 for `_half`) | probe | one auxiliary shell of work blocks R, T1, T2, Y, W | fewer threads; blocks and phases take what is left (like a smaller `buffer_bytes`: rounding-level deviation about 1e-14); error |
+| `coulomb_4c_deriv_jk` (#49) | `Coulomb4cDerivJK` (`ndens`, `natoms`) | probe on four centres | reduction buffer + one accumulation slot (`2 x 2 ndens natoms 3 nbf^2` doubles) | fewer threads; the accumulation window shrinks to what is left (bit-identical: chunks are folded in order); error |
+| `coulomb_3c_hessian_general` / `_lowrank`, `coulomb_2c_hessian_general` (#50) | `HessianGeneral` (`aux`, `ndens` = rank, `natoms` = natom; no `aux`: the 2c form on `orb`) | probe over every route | chunk accumulators (`<= 128` upper triangles of `3 natom`, at most 128 MiB), transposed c, rank-1 density | fewer threads; error (the chunk plan is fixed: results are bit-identical, so it cannot shrink) |
+| `multipole_hessian` | `MultipoleHessian` (`order`, `natoms` = natom) | probe | the larger of the slot array (`<= 32 MiB`) and the chunk accumulators | fewer threads; error |
+
+The C estimate for these is `bite_workspace_bytes_atoms` (`bite_workload_atoms`). Capped results are byte-identical to
+uncapped ones for every driver of the table except `coulomb_3c_deriv_atoms_mo` / `_half`, where a smaller cap shrinks
+the blocks of their blocked matrix products and so changes the rounding (documented for `buffer_bytes`; the tests allow
+1e-11 of the largest element, measured about 1e-14). Under a cap these drivers set the work buffers of an uncapped
+call (`buffer_bytes`, the 256 MiB pair-data phases) to what the cap leaves beyond the estimate, never above the
+uncapped value, and never below one unit (one auxiliary shell of blocks, one pair, one accumulation slot); the
+estimate counts that minimum, so a cap equal to the estimate runs, slowly. Not counted for these drivers: the
+output, shell-pair data (`dp` of `coulomb_4c_deriv_jk`, the one-centre data), the per-call weights and bound
+tables of the screening, and the pair data of one pair.
 
 How tight: estimate per thread / measured high-water mark of the busiest thread (issue #44 evaluation, Xeon 8160,
 1, 8 and 16 threads, def2-universal-jkfit, 1000 points, 8 MOs; ranges over the thread counts):
