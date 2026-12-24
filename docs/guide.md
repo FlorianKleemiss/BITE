@@ -561,6 +561,10 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   0.38 of the time. C: `bite_coulomb_3c_deriv_atoms_density`, `bite_coulomb_3c_deriv_atoms_coefficients`,
   `bite_coulomb_2c_deriv_atoms` (the arguments of `bite_coulomb_3c_gradient` / `bite_coulomb_2c_gradient` with
   `ndens`/`nvec` and `atoms[natoms_list]`).
+  These forms replace the dense derivative tensors only for the RI-J terms. RI-K and the erfc (range-separated)
+  exchange need the half-transformed `b^{pi,x} = sum_nu d(mu nu|P)/dR C_{nu i}`, which is not provided, so Hessians
+  and CPHF right-hand sides of hybrid functionals still need `coulomb_3c_deriv_orb/aux`; the memory saving above
+  applies to pure (non-hybrid) DFT.
 
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:

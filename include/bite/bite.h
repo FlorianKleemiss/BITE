@@ -530,8 +530,9 @@ BITE_API int bite_coulomb_3c_deriv_bounds(const bite_basis* orb, const int64_t* 
  *   coefficients  out[v][k][x][mu][nu] = sum_P c[v][P] d(mn|P)/dR_{atoms[k],x}   nout >= nvec*K*3*n*n, nc = nvec*m
  *   2c            out[v][k][x][P]      = sum_Q d(P|Q)/dR_{atoms[k],x} c[v][Q]   nout >= nvec*K*3*m, nc = nvec*m
  * orb / aux shell atoms and natom as bite_coulomb_3c_gradient (2c: as bite_coulomb_2c_gradient); atoms[natoms_list]
- * in [0, natom), any order, repeats allowed. omega and screening (3c forms: a triple is skipped when its rigorous
- * element bound times the largest weight sum is below the threshold) from opts. Shells l <= 9. */
+ * in [0, natom), any order, repeats allowed. omega and screening from opts (3c forms: decided per density / vector,
+ * a triple is skipped for density d (vector v) when its rigorous element bound times the weight sum of d (v) over the
+ * triple is below the threshold, so each result equals that of a call with it alone; 2c: exact). Shells l <= 9. */
 BITE_API int bite_coulomb_3c_deriv_atoms_density(const bite_basis* orb, const int64_t* orb_shell_atom,
                                                  const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
                                                  int64_t ndens, const double* D, int64_t nD, const int64_t* atoms,
