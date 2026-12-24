@@ -2602,3 +2602,18 @@ itself is 3 natom times that of `pnucp`): under one `pnucp` call per atom. For c
 X2C term takes 6 natom rebuilds of the whole decoupling (DUSK `docs/x2c.md`). `pnucp` itself (code unchanged) in the
 same run, new/old: 5 of 8 cases inside the interval, 0.994 [0.991, 0.997] twice (def2-TZVP, 1 thread) and 1.020
 [1.008, 1.033] once (def2-SVP, 8 threads): code-layout noise.
+
+### Issue #52: `BITE_ARCH` default `portable` (2026-12-23)
+
+Suites 3c and 4c (7 cases: 3c water/benzene def2-SVP + jkfit, benzene def2-TZVP + jkfit; 4c water/benzene def2-SVP,
+water cc-pVTZ), 1 thread, Release, clang 22.1.8, Xeon Platinum 8160 (AVX-512 node AKL005, shared, pinned), `ab.sh` n = 10
+paired rounds, old = a442c42 built as before (`x86-64-v3`). The stock `ab.sh` builds both sides with `x86-64-v3`, so a
+copy (`audit/w52/i52/scripts/ab.sh`, new side with `NEW_ARCH` / `NEW_XF` env) built the new side as stated:
+
+- (a) new = `BITE_ARCH=portable`, no extra flags (`bench/20261223-174527-i52-a-portable`): geometric mean new/old
+  **1.477**, per case 1.159 [1.154, 1.164] (3c benzene `<abP>`) to 1.832 [1.791, 1.874] (4c water cc-pVTZ); 0 faster,
+  7 slower. This is what a standalone build that does not pass `-DBITE_ARCH=x86-64-v3` loses (SSE2 only: 2-wide SIMD, no FMA).
+- (b) new = `BITE_ARCH=portable` + `CMAKE_CXX_FLAGS="-mavx2 -mfma"` (`bench/20261223-175038-i52-b-portable-avx2`):
+  geometric mean **0.981**, per case 0.970 [0.967, 0.973] to 0.988 [0.984, 0.991]; 5 faster, 0 slower, 2 no difference
+  (4c water cc-pVTZ, 4c water def2-SVP). So the parent's `-mavx2 -mfma` recovers the whole speed: 4-wide AVX2 and FMA are what matters. The 2 % in favour of the new side is not explained by missing features (that side has fewer BMI/F16C instructions, not more); it is a small effect, probably code layout or scheduling of a build without the `x86-64-v3` tuning, and was not investigated. `-march=x86-64-v3` is not needed for speed when the parent already sets AVX2/FMA.
+- build_jk (scf suite) was not measured. Not measured here: results of the two ISA settings differ in the last digits.

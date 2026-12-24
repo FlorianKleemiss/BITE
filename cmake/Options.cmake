@@ -21,10 +21,9 @@ if(NOT PROJECT_IS_TOP_LEVEL AND TARGET MKL::MKL)
     set(_default_omp IOMP)
   endif()
 endif()
+# portable everywhere: BITE compiles with whatever flags the build or the parent project sets (a hard -march=x86-64-v3
+# would override a parent's ISA choice and give SIGILL on hosts without AVX2). x86-64-v3 and native are opt-in.
 set(_default_arch portable)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x64)$" AND NOT APPLE)
-  set(_default_arch x86-64-v3)
-endif()
 
 set(BITE_OPENMP "${_default_omp}" CACHE STRING "OpenMP runtime: OFF | SYSTEM (compiler's own, find_package(OpenMP)) | LLVM | IOMP")
 set_property(CACHE BITE_OPENMP PROPERTY STRINGS OFF SYSTEM LLVM IOMP)

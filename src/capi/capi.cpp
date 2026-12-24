@@ -11,6 +11,9 @@
 
 #include "capi/capi_common.hpp"
 
+#include "core/cpu_features.h"
+BITE_CPU_GUARD_ANCHOR  // pulls cpu_guard.cpp (load-time CPU check) into every static link of this file
+
 using namespace bite::capi;
 
 namespace {
@@ -71,6 +74,7 @@ int bite_version(int* major, int* minor, int* patch) {
   });
 }
 const char* bite_version_string(void) { return bite::version_string(); }
+int bite_cpu_supported(void) { return bite::cpu_supported() ? 1 : 0; }
 const char* bite_build_info(void) { return bite::build_info(); }
 const char* bite_last_error(void) { return last_error().c_str(); }
 int bite_release_memory(void) {

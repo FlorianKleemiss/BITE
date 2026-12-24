@@ -9,6 +9,9 @@
 
 #include "core/indexing.hpp"
 
+#include "core/cpu_features.h"
+BITE_CPU_GUARD_ANCHOR  // pulls cpu_guard.cpp (load-time CPU check) into every static link of this file
+
 namespace bite {
 
 int cart_index(int i, int j, int k) {
