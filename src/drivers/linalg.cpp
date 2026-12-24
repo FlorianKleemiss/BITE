@@ -17,7 +17,8 @@
 #include "drivers/parallel.hpp"
 #include "math/simd.hpp"
 
-// AVX-512 clone of the built-in product kernel (no BLAS only): x86-64 with clang or GCC, an AVX2 + FMA build
+// AVX-512 clone of the built-in product kernel (no BLAS only): x86-64 with clang or GCC, an AVX2 + FMA build or the
+// AVX2 + FMA copy of this file in a portable build (core/isa.hpp)
 #if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE) && defined(__x86_64__) && \
     (defined(__clang__) || defined(__GNUC__)) && !defined(_MSC_VER) && !defined(__AVX512F__) && \
     !defined(BITE_NO_AVX512_DISPATCH) && BITE_SIMD_WIDTH == 4 && BITE_SIMD_HW_FMA
@@ -42,6 +43,48 @@ static_assert(sizeof(blasint) == sizeof(int) && sizeof(lapack_int) == sizeof(int
 #endif
 
 namespace bite::la {
+
+namespace detail {
+/// la::set_avx512_products (test hook). One flag for the baseline and the AVX2 + FMA copy of this file (core/isa.hpp):
+/// defined in the baseline object only.
+extern std::atomic<bool> g_avx512_products;
+}  // namespace detail
+#if !defined(BITE_ISA_AVX2_TU)
+std::atomic<bool> detail::g_avx512_products{true};
+#endif
+
+#if BITE_LA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the routines of this file (core/isa.hpp; no BLAS only)
+int cholesky(int n, double* A, int nthreads);
+void cholesky_solve(int n, int nrhs, const double* L, double* B, int nthreads);
+void trsv_lower(int n, const double* L, bool trans, double* b);
+void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
+          int ldb, double beta, double* C, int ldc, int nthreads);
+void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y,
+          int nthreads);
+void trmm_right_upper(int m, int n, const double* U, double* B, int nthreads);
+void trmm_right_upper_tiled(int m, int n, const double* U, double* B, int tile, int nthreads);
+void trmm_right_upper_tiled_range(int m, int n, const double* U, double* B, int tile, int q0, int q1, int nthreads);
+int invert_lower(int n, double* A, int nthreads);
+int cholesky_fixed_tiles(int n, double* A, int nthreads);
+int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthreads);
+int eigh(int n, double* A, double* w, int nthreads);
+double cholesky_condition(int n, const double* L, double anorm1, int nthreads);
+double norm1(int n, const double* A);
+}  // namespace avx2
+namespace fallback::avx2 {
+int cholesky(int n, double* A);
+void cholesky_solve(int n, int nrhs, const double* L, double* B);
+void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
+          int ldb, double beta, double* C, int ldc);
+void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y);
+void trmm_right_upper(int m, int n, const double* U, double* B);
+int invert_lower(int n, double* A);
+int eigh(int n, double* A, double* w);
+double cholesky_condition(int n, const double* L, double anorm1);
+}  // namespace fallback::avx2
+#endif
+
 namespace {
 
 using std::size_t;
@@ -214,8 +257,10 @@ void cholesky_solve_blocked(int n, const double* L, double* x, int nthreads) {
 // fallback (plain C++)
 // =================================================================================================
 namespace fallback {
+BITE_LA_ISA_BEGIN
 
 int cholesky(int n, double* A) {
+  BITE_LA_TRY_AVX2(cholesky(n, A));
   require_size(n);
   for (int i = 0; i < n; ++i) {
     double* Li = A + at(i, 0, n);
@@ -236,6 +281,7 @@ int cholesky(int n, double* A) {
 }
 
 void cholesky_solve(int n, int nrhs, const double* L, double* B) {
+  BITE_LA_TRY_AVX2(cholesky_solve(n, nrhs, L, B));
   require_size(n);
   require_size(nrhs);
   for (int r = 0; r < nrhs; ++r) {
@@ -247,6 +293,7 @@ void cholesky_solve(int n, int nrhs, const double* L, double* B) {
 
 void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
           int ldb, double beta, double* C, int ldc) {
+  BITE_LA_TRY_AVX2(gemm(transA, transB, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc));
   require_size(m);
   require_size(n);
   require_size(k);
@@ -285,6 +332,7 @@ void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const dou
 }
 
 void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y) {
+  BITE_LA_TRY_AVX2(gemv(trans, m, n, alpha, A, lda, x, beta, y));
   require_size(m);
   require_size(n);
   if (!trans) {
@@ -304,6 +352,7 @@ void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, cons
 }
 
 int eigh(int n, double* A, double* w) {
+  BITE_LA_TRY_AVX2(eigh(n, A, w));
   require_size(n);
   if (n == 0) return 0;
   const size_t un = static_cast<size_t>(n);
@@ -427,11 +476,13 @@ int eigh(int n, double* A, double* w) {
 }
 
 double cholesky_condition(int n, const double* L, double anorm1) {
+  BITE_LA_TRY_AVX2(cholesky_condition(n, L, anorm1));
   require_size(n);
   return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve(n, 1, L, x); });
 }
 
 int invert_lower(int n, double* A) {
+  BITE_LA_TRY_AVX2(invert_lower(n, A));
   require_size(n);
   // rows by forward substitution, Y_i = (e_i - sum_{k<i} L_ik Y_k) / L_ii; rows k < i already hold Y_k
   std::vector<double> y(static_cast<size_t>(n));
@@ -452,6 +503,7 @@ int invert_lower(int n, double* A) {
 }
 
 void trmm_right_upper(int m, int n, const double* U, double* B) {
+  BITE_LA_TRY_AVX2(trmm_right_upper(m, n, U, B));
   require_size(m);
   require_size(n);
   // row by row: out[Q] = sum_{P <= Q} b[P] U[P][Q], as axpys along the rows of U (contiguous)
@@ -468,12 +520,14 @@ void trmm_right_upper(int m, int n, const double* U, double* B) {
   }
 }
 
+BITE_LA_ISA_END
 }  // namespace fallback
 
 // =================================================================================================
 // dispatching front end
 // =================================================================================================
 
+#if !defined(BITE_ISA_AVX2_TU)  // baseline only (no arithmetic)
 bool have_mkl() noexcept { return BITE_HAVE_MKL != 0; }
 
 void release_buffers() noexcept {
@@ -482,7 +536,19 @@ void release_buffers() noexcept {
 #endif
 }
 
+bool set_avx512_products(bool enabled) noexcept {
+#if BITE_LA_AVX512 || BITE_LA_DISPATCH
+  return detail::g_avx512_products.exchange(enabled);
+#else
+  (void)enabled;
+  return false;
+#endif
+}
+#endif
+
+BITE_LA_ISA_BEGIN
 void trsv_lower(int n, const double* L, bool trans, double* b) {
+  BITE_LA_TRY_AVX2(trsv_lower(n, L, trans, b));
   require_size(n);
   if (!trans) {
     for (int i = 0; i < n; ++i) b[i] = (b[i] - dot(L + at(i, 0, n), b, i)) / L[at(i, i, n)];
@@ -497,6 +563,7 @@ void trsv_lower(int n, const double* L, bool trans, double* b) {
 }
 
 double norm1(int n, const double* A) {
+  BITE_LA_TRY_AVX2(norm1(n, A));
   require_size(n);
   std::vector<double> col(static_cast<size_t>(n), 0.0);
   for (int i = 0; i < n; ++i)
@@ -1050,12 +1117,11 @@ bool cpu_x86_64_v4() {
   const unsigned need = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
   return (b & need) == need;
 }
-std::atomic<bool> g_v4_enabled{true};  // la::set_avx512_products (test hook)
 bool cpu_v4() {
   static const bool v4 = cpu_x86_64_v4();
   return v4;
 }
-bool use_v4() { return cpu_v4() && g_v4_enabled.load(std::memory_order_relaxed); }
+bool use_v4() { return cpu_v4() && detail::g_avx512_products.load(std::memory_order_relaxed); }
 #else
 bool use_v4() { return false; }
 void panel2_v4(int, int, int, const double*, int, const double*, const double*, double*, int, bool) {}
@@ -1164,10 +1230,17 @@ void gemm_blocked(bool transA, bool transB, int m, int n, int k, double alpha, c
 }
 }  // namespace
 
-int cholesky(int n, double* A, int) { return fallback::cholesky(n, A); }
-void cholesky_solve(int n, int nrhs, const double* L, double* B, int) { fallback::cholesky_solve(n, nrhs, L, B); }
+int cholesky(int n, double* A, int) {
+  BITE_LA_TRY_AVX2(cholesky(n, A, 0));
+  return fallback::cholesky(n, A);
+}
+void cholesky_solve(int n, int nrhs, const double* L, double* B, int) {
+  BITE_LA_TRY_AVX2(cholesky_solve(n, nrhs, L, B, 0));
+  fallback::cholesky_solve(n, nrhs, L, B);
+}
 void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
           int ldb, double beta, double* C, int ldc, int) {
+  BITE_LA_TRY_AVX2(gemm(transA, transB, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc, 0));
   require_size(m);
   require_size(n);
   require_size(k);
@@ -1186,25 +1259,33 @@ void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const dou
 }
 void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y,
           int) {
+  BITE_LA_TRY_AVX2(gemv(trans, m, n, alpha, A, lda, x, beta, y, 0));
   fallback::gemv(trans, m, n, alpha, A, lda, x, beta, y);
 }
 void trmm_right_upper(int m, int n, const double* U, double* B, int nthreads) {
+  BITE_LA_TRY_AVX2(trmm_right_upper(m, n, U, B, nthreads));
   require_size(m);
   require_size(n);
   trmm_rn(m, n, U, B, 0, n, nthreads);
 }
 void trmm_right_upper_tiled(int m, int n, const double* U, double* B, int, int nthreads) {
+  BITE_LA_TRY_AVX2(trmm_right_upper_tiled(m, n, U, B, 0, nthreads));
   trmm_right_upper(m, n, U, B, nthreads);
 }
 void trmm_right_upper_tiled_range(int m, int n, const double* U, double* B, int, int q0, int q1, int nthreads) {
+  BITE_LA_TRY_AVX2(trmm_right_upper_tiled_range(m, n, U, B, 0, q0, q1, nthreads));
   require_size(m);
   require_size(n);
   if (q0 < 0 || q0 > q1 || q1 > n) throw std::invalid_argument("bite::la: invalid triangular product column range");
   trmm_rn(m, n, U, B, q0, q1, nthreads);
 }
-int invert_lower(int n, double* A, int) { return fallback::invert_lower(n, A); }
+int invert_lower(int n, double* A, int) {
+  BITE_LA_TRY_AVX2(invert_lower(n, A, 0));
+  return fallback::invert_lower(n, A);
+}
 
 int cholesky_fixed_tiles(int n, double* A, int nthreads) {
+  BITE_LA_TRY_AVX2(cholesky_fixed_tiles(n, A, nthreads));
   require_size(n);
   if (n <= kTile) return fallback::cholesky(n, A);
   // right-looking over kTile tiles: diagonal tile (sequential, blocked), panel solve in pieces of kPanelRows rows,
@@ -1236,6 +1317,7 @@ int cholesky_fixed_tiles(int n, double* A, int nthreads) {
 }
 
 int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthreads) {
+  BITE_LA_TRY_AVX2(inverse_transpose_lower_fixed(n, L, X, nthreads));
   require_size(n);
   for (int i = 0; i < n; ++i) {
     const double d = L[at(i, i, n)];
@@ -1266,23 +1348,20 @@ int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthread
   return 0;
 }
 
-int eigh(int n, double* A, double* w, int) { return fallback::eigh(n, A, w); }
+int eigh(int n, double* A, double* w, int) {
+  BITE_LA_TRY_AVX2(eigh(n, A, w, 0));
+  return fallback::eigh(n, A, w);
+}
 
 #endif
 
 double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
+  BITE_LA_TRY_AVX2(cholesky_condition(n, L, anorm1, nthreads));
   require_size(n);
   if (n <= kCondSerial) return fallback::cholesky_condition(n, L, anorm1);
   return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve_blocked(n, L, x, nthreads); });
 }
 
-bool set_avx512_products(bool enabled) noexcept {
-#if BITE_LA_AVX512
-  return g_v4_enabled.exchange(enabled);
-#else
-  (void)enabled;
-  return false;
-#endif
-}
+BITE_LA_ISA_END
 
 }  // namespace bite::la

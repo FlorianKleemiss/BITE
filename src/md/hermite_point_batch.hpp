@@ -11,6 +11,7 @@
 
 #include <cstddef>
 
+#include "core/isa.hpp"
 #include "md/hermite.hpp"
 #include "md/hermite_scaled_batch.hpp"
 
@@ -22,7 +23,9 @@ constexpr std::size_t hermite_r_point_box_scratch(int L, std::size_t n) noexcept
 }
 
 /// See header. 0 <= L <= 40, alpha > 0.
+BITE_ISA_BEGIN  // AVX2 copy in the inline namespace avx2 (core/isa.hpp)
 void hermite_r_point_box(int L, std::size_t n, double alpha, double scale, double omega, const double* P, const double* rx,
                          const double* ry, const double* rz, double* R, std::size_t ldr, double* scratch) noexcept;
+BITE_ISA_END
 
 }  // namespace bite::md

@@ -8,7 +8,8 @@
 #     namespace avx2; a weak or global symbol with VEX code outside it could be picked by the linker for the baseline
 #     (COMDAT folding of inline functions / template instantiations). No static initialiser section.
 #     The copies together must contain FMA instructions (they really are the AVX2 + FMA code).
-# Usage: isa_dispatch_objs.sh <objdump> <dispatch 0|1> '<obj>|<obj>|...'
+#   * Dispatch on: exactly the expected copies exist (one <name>_avx2.cpp.o per source of BITE_AVX2_DISPATCH_SOURCES).
+# Usage: isa_dispatch_objs.sh <objdump> <0 | comma-separated source names of the copies> '<obj>|<obj>|...'
 set -u
 OBJDUMP=$1
 DISPATCH=$2
@@ -67,9 +68,22 @@ for o in "$@"; do
   echo "$out" | grep '^FAIL' && bad=1
   [ $kind = avx2 ] && nfma=$((nfma + $(echo "$out" | sed -n 's/^FMA //p')))
 done
-if [ "$DISPATCH" = 1 ]; then
+if [ "$DISPATCH" != 0 ]; then
   [ $navx2 -gt 0 ] || { echo "FAIL: dispatch on but no *_avx2.cpp.o object"; bad=1; }
   [ $nfma -gt 0 ] || { echo "FAIL: the AVX2 copies contain no FMA instruction"; bad=1; }
+  nexp=0
+  OLDIFS=$IFS
+  IFS=","
+  for name in $DISPATCH; do
+    nexp=$((nexp + 1))
+    found=0
+    for o in "$@"; do
+      case "$o" in */"$name"_avx2.cpp.o) found=1 ;; esac
+    done
+    [ $found = 1 ] || { echo "FAIL: no AVX2 copy of $name (expected ${name}_avx2.cpp.o)"; bad=1; }
+  done
+  IFS=$OLDIFS
+  [ $navx2 -eq $nexp ] || { echo "FAIL: $navx2 *_avx2.cpp.o objects, $nexp expected ($DISPATCH)"; bad=1; }
 else
   [ $navx2 -eq 0 ] || { echo "FAIL: dispatch off but $navx2 *_avx2.cpp.o objects"; bad=1; }
 fi
