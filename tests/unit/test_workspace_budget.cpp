@@ -138,7 +138,8 @@ struct Setup {
            bg.insert(bg.end(), pg.begin(), pg.end());
            return bg;
          }},
-        {"contract_point_potential x4 densities", Workload::PointPotential, wd4,
+        // four densities (issue #46)
+        {"contract_point_potential", Workload::PointPotential, wd4,
          [this](const ExecOptions& o) {
            Vec F4;
            for (int d = 0; d < 4; ++d) F4.insert(F4.end(), F.begin(), F.end());
@@ -146,7 +147,7 @@ struct Setup {
            contract_point_potential(orb, pts.size() / 3, pts.data(), 4, F4.data(), G4.data(), o);
            return G4;
          }},
-        {"contract_point_potential_gradient x4 densities", Workload::PointPotential, wg4,
+        {"contract_point_potential_gradient", Workload::PointPotential, wg4,
          [this](const ExecOptions& o) {
            Vec F4;
            for (int d = 0; d < 4; ++d) F4.insert(F4.end(), F.begin(), F.end());
