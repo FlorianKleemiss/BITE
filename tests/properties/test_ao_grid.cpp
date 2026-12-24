@@ -485,10 +485,10 @@ TEST_CASE("ao_values deriv 3 and 4: closed form for single s, p and d primitives
 }
 
 TEST_CASE("ao_values deriv 4: one-primitive shells (separable form) equal the same shell as two half primitives") {
-  // Shells of one primitive and l >= 2 take the separable form for components 20..34 (shell_ang_d4sep); the same
+  // Shells of one primitive and l >= 1 take the separable form for components 20..34 (shell_ang_d4sep); the same
   // function written as two primitives of the same exponent with half the coefficient each takes the Leibniz sum
   // (identical radial sums: (c/2) e + (c/2) e = c e exactly). Components 0..19 must agree bit for bit, 20..34 within
-  // 1e-14 of each component's largest value over the points. l = 2..8 (7 and 8: run-time-l path, Leibniz on both sides),
+  // 1e-14 of each component's largest value over the points. l = 1..8 (7 and 8: run-time-l path, Leibniz on both sides),
   // one and two contractions, cartesian and spherical, points near, on and far from the centre.
   const std::array<double, 3> ctr{0.2, -0.1, 0.4};
   std::mt19937_64 rng(77);
@@ -501,7 +501,7 @@ TEST_CASE("ao_values deriv 4: one-primitive shells (separable form) equal the sa
   const std::size_t np = pts.size() / 3;
   double worst = 0.0;
   for (Angular ang : {Angular::Cartesian, Angular::Spherical})
-    for (int l = 2; l <= 8; ++l)
+    for (int l = 1; l <= 8; ++l)
       for (int nc : {1, 2}) {
         const double a = 0.37 + 0.21 * l;
         const std::vector<double> c1 = nc == 1 ? std::vector<double>{1.3} : std::vector<double>{1.3, -0.7};

@@ -2858,9 +2858,38 @@ to the base and 16 threads equal to 1 thread in all 40 cases.
 
 Step 2, deriv 4 separable form: shells of one primitive with 1 <= l <= 6 take components 20..34 from
 d^alpha (x^i y^j z^k e^(-a r^2)) = P_i^(ax)(x) P_j^(ay)(y) P_k^(az)(z) e^(-a r^2) (`shell_ang_d4sep`), so the Leibniz
-sum and the 35 radial derivatives per contraction drop out there. Deviation from the Leibniz form: at most 3.8e-16 of
-each component's maximum over the points (C API dump of benzene def2-TZVP / def2-QZVPPD / cc-pVQZ, water cc-pV6Z and
-random shells l <= 10, spherical and cartesian, 2.1e7 of 1.1e8 doubles differ); components 0..19 and orders 0 to 3
-bit-identical. First look (n = 3, `bench/20261224-133027-q4-try2`, l >= 2 only): d4 at 1 thread 0.870 to 0.918; p
+sum and the 35 radial derivatives per contraction drop out there. Deviation from the Leibniz form, relative to each
+component's maximum over the points: at most 4.7e-15 in `properties.test_ao_grid` (one-primitive shell against the
+same shell as two half primitives, l = 1..6, points down to 0.2 bohr from the centre; criterion 1e-14) and 3.8e-16 in
+a C API dump (benzene def2-TZVP / def2-QZVPPD / cc-pVQZ, water cc-pV6Z, random shells l <= 10, spherical and
+cartesian; 2.1e7 of 1.1e8 doubles differ); components 0..19 and orders 0 to 3 bit-identical. First look (n = 3, `bench/20261224-133027-q4-try2`, l >= 2 only): d4 at 1 thread 0.870 to 0.918; p
 shells added: a further 0.963 to 0.971 (`bench/20261224-q4-sepL1`, n = 6, d4 cases, 1 thread).
+
+Result, both steps against the base (f0b9903 library with the same bench), exclusive AKL006 (Xeon Platinum 8160), the
+binaries of `ab.sh` (`bench/20261224-143219-q4-final`) run by its job script with OMP_PLACES=cores OMP_PROC_BIND=close
+and without `--pin` (the `ao_q4` cases run after the pin is released), n = 10, `ab.sh --summary`
+(`bench/20261224-q4-final-excl`): 33 faster / 0 slower / 7 no difference. Ratio new / base, 95 % interval in the full
+table:
+
+| case (benzene) | d0 1t | d0 16t | d1 1t | d1 16t | d2 1t | d2 16t | d3 1t | d3 16t | d4 1t | d4 16t |
+|---|---|---|---|---|---|---|---|---|---|---|
+| def2-TZVP sph | 0.890 | 0.909 | 0.920 | 0.926 | 0.975 | 0.975 | 0.988 = | 0.990 = | 0.867 | 0.948 |
+| def2-TZVP cart | 0.897 | 0.905 | 0.921 | 0.920 | 0.972 | 0.969 | 0.991 | 1.001 = | 0.847 | 0.951 |
+| def2-QZVPPD sph | 0.927 | 0.921 | 0.945 | 0.938 | 0.976 | 0.991 | 0.996 = | 1.002 = | 0.842 | 0.955 |
+| def2-QZVPPD cart | 0.911 | 0.906 | 0.942 | 0.939 | 0.978 | 0.991 | 0.999 = | 0.996 = | 0.828 | 0.948 |
+
+(= no difference.) Orders 0 to 3: output hashes equal to the base in every case and round; order 4 differs (step 2).
+16 threads give the bytes of 1 thread in all 40 cases (memcmp per block), and the C API dump at 16 threads equals the
+one at 1 thread at every order. The same binaries under plain `ab.sh` on a shared node (AKL003G, n = 12,
+`bench/20261224-143219-q4-final`) agree at 1 thread (d0 0.90 to 0.93, d1 0.94 to 0.97, d2 0.97 to 0.98, d4 0.86 to
+0.90); its 16-thread cases from d2 on were bimodal in both builds (d3, unchanged code: 42 or 110 ns per point and
+function from round to round), so most of them came out "no difference" with wide intervals, and one, def2-TZVP sph
+d4 @16t, "slower" at 1.235 [1.006, 1.515] (the exclusive run: 0.948 [0.943, 0.954]). The 16-thread gain is smaller from d2 on because the
+stores of the output (35 components at d4) then share the memory bandwidth.
+
+Profile after both steps (1 thread, def2-QZVPPD spherical): d1 exponentials 28 %, stores 29 %; d4 stores 36 %, the rest
+spread over the deriv-3 part, cart->sph and the separable products. Not done: non-temporal stores (they would save the
+read-for-ownership traffic of the output, but leave the block out of cache for the consumer that reads it next, and
+need 32-byte aligned rows, which the [comp][point][function] layout does not give); the separable form for contracted
+shells (one table set per primitive); anything that changes the bits of orders 0 to 3.
 

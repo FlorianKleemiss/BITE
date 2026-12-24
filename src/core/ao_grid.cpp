@@ -59,8 +59,8 @@
 // 20 components, d3_out recomputes the Kronecker sums per function.
 // deriv 4 (fourth derivatives, 2026-12-23, issue #48, for Hessians of Laplacian meta-GGAs): since W52 Q4 (2026-12-24)
 // shells of one primitive with 1 <= l <= 6 form components 20..34 from the separable form c e P_i(x) P_j(y) P_k(z)
-// (shell_ang_d4sep in ao_grid_kernels.hpp; within 4e-16 of the component maximum of the Leibniz sum, components 0..19
-// unchanged), d4 0.87 to 0.92 of the time before at 1 thread (docs/benchmarks.md).
+// (shell_ang_d4sep in ao_grid_kernels.hpp; within 5e-15 of the component maximum of the Leibniz sum, components 0..19
+// unchanged), d4 0.83 to 0.87 of the time before at 1 thread, 0.95 at 16 threads (docs/benchmarks.md).
 // shortcut: deriv 4 for s shells, contracted shells and l > 6 keeps the Leibniz sum: the 35 radial derivatives
 // d^gamma g per contraction also for shells whose functions need only some of them (only the Leibniz terms of zero
 // angular derivatives, |beta| > l, are left out, for l <= 6); cart->sph over all 35 components; the l > 6 path keeps
