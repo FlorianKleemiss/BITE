@@ -106,7 +106,9 @@ inherits is C++20, the include directories and the OpenMP compile flag.
   `opts = NULL` means the defaults (all threads, `omega = 0`, rigorous screening, threshold 1e-14); to change
   something call `bite_exec_options_init(&o)` and set `o.nthreads`, `o.omega`, `o.screening`, `o.threshold`,
   `o.buffer_bytes` (= `ExecOptions::buffer_bytes`: cap on the accumulation buffers of `bite_build_jk` and on the
-  derivative pair views of `bite_coulomb_4c_hessian`, default 4 GiB, must be >= 0). Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
+  derivative pair views of `bite_coulomb_4c_hessian`, default 4 GiB, must be >= 0). The cap on the per-thread
+  scratch of a call (section 11.2) is not a field: `bite_set_workspace_bytes_max(bytes)` sets it for the later
+  calls of the calling thread (0 = none, the default), so the layout of `bite_exec_options` stays fixed. Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
   Shell-block engine functions have no options and take a plain `omega` where they have one.
 * **Lengths.** Outputs carry their capacity in doubles (`nout`, `nJ`, `nc`, ...): too small gives
   `BITE_ERR_BUFFER_TOO_SMALL`, nothing is written, and `out = NULL, nout = 0` is a size query. Inputs whose
@@ -757,6 +759,73 @@ frees all of it (in MKL builds also MKL's idle per-thread work buffers, via `mkl
 thread-safe, but call it while no driver is running (a buffer that a concurrent call is using is skipped and
 stays allocated). Per-call buffers (outputs, `build_jk` accumulators and `coulomb_4c_hessian` pair views capped
 by `ExecOptions::buffer_bytes`, the contracted drivers' partial sums) are always freed before a driver returns.
+
+### 11.2 Per-thread scratch: estimate and cap
+
+Besides its output, every thread of a driver call holds scratch: an integral workspace arena (primitive and
+recursion intermediates, kept between calls as in 11.1) and block / row buffers. It does not depend on the
+system size but on the largest shells (l, primitives, contractions) and, for some drivers, on `nbf`, `naux` or the
+number of MOs. Two functions in `drivers.hpp` let a program count it against its own memory limit:
+
+* `bite::workspace_bytes(Workload, orb, opt, args)` (C: `bite_workspace_bytes`, `bite_workload`): an estimate, before
+  the call, of that scratch summed over the threads of `opt` (`opt.nthreads = 1`: one thread). `Workload` names the
+  entry point (`Engine`, `DerivEngine`, `BuildJK`, `ThreeCenter`, `ContractThreeCenter`, `Coulomb4cHessian`,
+  `PointPotential`, `AOValues`, `MoEri`); `WorkspaceArgs` carries the auxiliary basis, `ndens`, the `ao_values`
+  derivative order, the MO counts and `q_slice` (C: `BITE_WORKLOAD_B_TENSOR_Q_SLICE`) for the Q-slice
+  `DensityFitter::b_tensor_pairs`, whose two batch buffers per thread add 4 x (2^17 + one pair block of `naux`)
+  doubles (each buffer holds up to 2^17 doubles plus one pair block and may double once). It runs the entry point
+  once on one thread for a small basis made of the envelope shells of `orb` (per l the most primitives and the most
+  contractions, on two centres) and records the high-water marks, then adds the parts that grow with `nbf` /
+  `naux` / `nmo`. The first call per basis and options pays for that probe, then it is cached: milliseconds for d
+  shells, about a second for g; with i shells (water cc-pV6Z) about 31 s for `Coulomb4cHessian`,
+  4.5 s for `MoEri` and 2.2 s for `BuildJK`, single-threaded. A program that sets a cap on such bases should
+  compute the estimate once, outside its timed region.
+* `ExecOptions::workspace_bytes_max` (C: `bite_set_workspace_bytes_max`, thread-local): a cap on the same quantity for
+  one call, summed over its threads. 0 (default) is no cap and changes nothing. With a cap, `build_jk`,
+  `coulomb_3c_packed` / `_pairs`, `DensityFitter::b_tensor_*` (and the drivers built on them), `contract_3c_*`
+  with the Coulomb metric, `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`),
+  `mo_eri` and `mo_eri_half` run on at most `floor(cap / one thread's estimate)` threads (results are
+  bit-identical for every thread count, so only the time changes), start every thread they use from fresh
+  scratch (its kept thread state from earlier calls is replaced, since it may carry doubled capacities; the kept
+  states of threads the call does not use stay, see `retained_bytes()` and `release_memory()`), reserve the
+  estimate in one block per thread and keep every thread within `cap / threads`. A cap below one thread's
+  estimate throws `bite::workspace_limit_error` (a `std::bad_alloc`; C: `BITE_ERR_OUT_OF_MEMORY` with the
+  message) before any work and before the output is touched; so does, after its task, a thread that needed more
+  than its share (the estimate was too low: a bug, raise the cap). It is a total, not a per-thread value, because a memory limit is a total and a total can always be met
+  with fewer threads, while one thread's need cannot be cut.
+* `bite::retained_bytes()` (C: `bite_retained_bytes`): what is held between calls now (11.1);
+  `Engine::workspace_bytes()` / `workspace_peak_bytes()` and the `DerivEngine` ones (C: `bite_engine_workspace_bytes`,
+  `bite_deriv_engine_workspace_bytes`): what an engine holds and its high-water mark.
+
+Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
+`coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
+(`memory_bytes()`) and MKL's buffers. The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+
+How tight: estimate per thread / measured high-water mark of the busiest thread (issue #44 evaluation, Xeon 8160,
+1, 8 and 16 threads, def2-universal-jkfit, 1000 points, 8 MOs; ranges over the thread counts):
+
+| entry point | water def2-SVP (l 2) | butane def2-TZVP (l 3) | water cc-pVQZ (l 4) | MB per thread (QZ) |
+|---|---|---|---|---|
+| `build_jk` | 1.00 | 1.00 | 1.00-1.05 | 0.83 |
+| `b_tensor_packed` | 1.9-3.4 | 1.24 | 1.24-1.29 | 0.59 |
+| `contract_3c_*` | 1.00 | 1.00-1.01 | 1.00 | 0.24 |
+| `coulomb_4c_hessian` | 1.50 | 1.00 | 1.27 | 1.90 |
+| `point_potential` / `contract_` / `_gradient` | 1.95 / 1.25 / 1.25 | 3.95 / 1.11 / 2.03 | 1.85 / 1.16 / 1.34 | 0.84 / 0.84 / 1.08 |
+| `mo_eri` | 1.13 | 1.06 | 1.09-1.27 | 1.62 |
+| `ao_values` (deriv 1, 3) | 1.00 | 1.00 | 1.00 | 0.04, 0.10 |
+| `Engine` / `DerivEngine` | 1.03 / 1.01 | 1.01 / 1.01 | 1.01 / 1.01 | 0.95 / 5.7 |
+
+The estimate was never below these measurements. It is what a capped call needs, and a capped call (fresh
+scratch, the arena reserved in one block, buffers sized exactly) ran within it in every case tried, including a
+cap of exactly the estimate after uncapped calls. An uncapped call grows its arena and vectors by doubling, so its
+high-water mark can pass the estimate slightly (`build_jk`, water cc-pV6Z, 16 threads: ratio 0.98) and what a
+thread holds can reach about twice the high-water mark. With a cap of a quarter of the uncapped estimate every
+covered driver gave memcmp-identical results on a quarter of the threads, each within its share. The table shows that BITE's own
+scratch is small: a few MB per thread up to g functions; the 0.28 GB DUSK saw for `coulomb_4c_hessian` at 16 threads
+(butane def2-TZVP, `buffer_bytes` 64 MB) is not per-thread scratch but freed pair-view memory that glibc keeps
+mapped (RSS high-water mark +398 MB, against 64 MB of views alive at a time and 19 MB of thread states; +130 MB with
+`MALLOC_MMAP_THRESHOLD_=131072`). Lower `buffer_bytes` bounds the views alive at a time, not what the allocator
+keeps.
 
 ## 12. Accuracy
 

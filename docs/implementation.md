@@ -944,7 +944,7 @@ Source: `src/integrals/one_body_gh.cpp` lines 160–167
 
 `Workspace` is a per-thread pointer-bump arena with stack discipline: take a mark, allocate, release to the mark (`Workspace::Scope` does this RAII-style). Growth adds a block and never moves existing allocations. When the arena is released completely and consists of several blocks, they are merged into one block of the combined size, so after warm-up no heap allocation happens. Every allocation is 64-byte aligned and rounded up to a multiple of 8 doubles. Memory is not initialised; a debug build with `-DBITE_POISON_WORKSPACE` fills every allocation with a NaN (`=2`: the finite value −1.35e250), so that a read of workspace memory no kernel wrote gives a wrong result instead of passing by chance (used for backlog F3).
 
-Source: `src/integrals/workspace.hpp` lines 51–78
+Source: `src/integrals/workspace.hpp` lines 103–111
 ```cpp
   double* alloc(std::size_t n) {
     // sizes beyond any addressable arena (e.g. a negative int cast to size_t) must not wrap around in the
@@ -952,16 +952,12 @@ Source: `src/integrals/workspace.hpp` lines 51–78
     if (n > kMaxDoubles) throw std::bad_alloc();
     n = (n + 7) & ~std::size_t{7};
     if (n == 0) n = 8;
-    if (blocks_.empty() || blocks_[cur_].size - used_ < n) {
-      // blocks after cur_ are unused (stack discipline): reuse the next one or replace them
-      if (!blocks_.empty() && cur_ + 1 < blocks_.size() && blocks_[cur_ + 1].size >= n) {
-        ++cur_;
-      } else {
-// ...
+    if (blocks_.empty() || blocks_[cur_].size - used_ < n) return alloc_slow(n);
     double* p = blocks_[cur_].ptr + used_;
     used_ += n;
-    return p;
 ```
+
+`alloc_slow` moves to the next block if it is large enough, else drops the blocks after the current one and adds one of twice the current capacity (at least 128 KiB, at least the request). An arena may track its high-water mark (`set_tracking`, or constructed under a `kernel::TrackPeaks`, as in the probe of the scratch estimate `bite::workspace_bytes`): then a block's fast-path `size` is the highest end reached in it (`real` is its true size), so only an allocation that raises the mark takes `alloc_slow`, which records it; `filled` keeps what was allocated from a block when the arena moved on, so unused tails do not count. An untracked arena runs exactly the code above and the unchanged `release()`: a compare per `alloc()` or per `release()` made the three-centre kernel benchmarks 1–2 % slower; `alloc_slow` is kept out of line (inlined, the water (ab|P) benchmark was 3–5 % slower). Under `set_limit(n)` (a call with `ExecOptions::workspace_bytes_max`) the arena grows only by about the request and never beyond `n` doubles, else it throws `workspace_limit_error` (guide section 11.2).
 
 Kernels usually make one allocation and carve it into all buffers, each part rounded up to 8 doubles (`r8`) so that 64-byte alignment is kept (e.g. `coulomb_2c3c.cpp` lines 223–227).
 
@@ -1487,7 +1483,7 @@ $$ w(s) = (K_s + 0.5\, n^{\mathrm{contr}}_s)\cdot 1.7^{\,l_s}, $$
 
 with $K_s$ primitives and $n^{\mathrm{contr}}_s$ contractions. The estimated cost of a pair, triple or quartet is the product of its shells' weights. A screened block (only zero-filled) costs $10^{-3}$ of its full cost in the tensor drivers and $10^{-2}$ in `build_jk`.
 
-Source: `src/drivers/parallel.hpp` lines 246–253
+Source: `src/drivers/parallel.hpp` lines 377–384
 ```cpp
 /// Relative cost weight of a shell for task planning: the cost of a shell tuple (pair, triple, quartet) is
 /// estimated as the product of its shells' weights. Fitted to measured times of the Hermite kernels (one
@@ -1503,21 +1499,23 @@ The comment says the model was fitted to measured kernel times (one shell pair a
 
 #### 6.2 Task granularity, ordering and dispatch
 
-`plan_tasks` (`parallel.hpp` lines 332–384) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
+`plan_tasks` (`parallel.hpp` lines 537–588) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
 
 Tasks are handed out by one atomic counter inside an OpenMP `parallel` region; there is no `omp for` and no OpenMP `schedule` clause:
 
-Source: `src/drivers/parallel.hpp` lines 280–295
+Source: `src/drivers/parallel.hpp` lines 482–499
 ```cpp
   auto work = [&]() {
     try {
-      detail::StateLease lease;
+      detail::StateLease lease(probe);
       ThreadState& st = lease.get();
       st.tid = next_tid.fetch_add(1, std::memory_order_relaxed);
+      detail::BudgetedState bs(st, budget);
       while (!failed.load(std::memory_order_relaxed)) {
         const std::size_t t = next.fetch_add(1, std::memory_order_relaxed);
         if (t >= ntasks) break;
         f(t, st);
+        bs.check();
       }
     } catch (...) {
       std::lock_guard<std::mutex> lk(err_mutex);
@@ -1527,7 +1525,7 @@ Source: `src/drivers/parallel.hpp` lines 280–295
   };
 ```
 
-The region is opened with `#pragma omp parallel num_threads(nt)`, $n_t$ = `ExecOptions::nthreads` or `omp_get_max_threads()`, never more than the number of tasks. The library never changes global OpenMP state. An exception in a task stops the other threads at their next task and is rethrown in the caller. `parallel_for` (cheap per-item work such as pair data) uses the same mechanism with $16\,n_t$ equal blocks.
+`probe` and `budget` are the calling thread's scratch probe and `WorkspaceBudget` (section 7.1); both are null in an ordinary call. The region is opened with `#pragma omp parallel num_threads(nt)`, $n_t$ = `ExecOptions::nthreads` or `omp_get_max_threads()`, never more than the number of tasks. The library never changes global OpenMP state. An exception in a task stops the other threads at their next task and is rethrown in the caller. `parallel_for` (cheap per-item work such as pair data) uses the same mechanism with $16\,n_t$ equal blocks.
 
 In the three-index drivers a task is one orbital pair and a range of segments. All computed auxiliary shells of a task go into one call of the batched list kernel `kernel::coulomb_3c(pair, list, ...)` (part 1), which writes into the row buffer with row stride `ncols`.
 
@@ -1576,11 +1574,13 @@ The one exception is the factorisation of the fitting metric in `DensityFitter` 
 
 **Code.** `kernel::Workspace` (`src/integrals/workspace.hpp`) is a stack arena: 64-byte aligned allocations rounded to 8 doubles, blocks grown by doubling (at least 128 KiB), merged into one block when the arena is released completely, so that after warm-up no heap allocation happens. A `ThreadState` holds two workspaces and some vectors. One `ThreadState` per OS thread is kept between calls:
 
-Source: `src/drivers/parallel.hpp` lines 106–122
+Source: `src/drivers/parallel.hpp` lines 158–188
 ```cpp
-  StateLease() {
+  explicit StateLease(ProbeRecord* probe) : probe_(probe) {
     StateSlot& s = state_slot();
-    if (!s.busy.exchange(true, std::memory_order_acquire)) {
+    if (probe) {
+// ...
+    } else if (!s.busy.exchange(true, std::memory_order_acquire)) {
       if (!s.st) s.st = std::make_unique<ThreadState>();
       pooled_ = true;
       p_ = s.st.get();
@@ -1590,6 +1590,9 @@ Source: `src/drivers/parallel.hpp` lines 106–122
     }
   }
   ~StateLease() {
+    if (probe_) {
+// ...
+    }
     if (!pooled_) return;
     StateSlot& s = state_slot();
     if (p_->held() > kKeepDoubles) s.st.reset();
@@ -1598,6 +1601,8 @@ Source: `src/drivers/parallel.hpp` lines 106–122
 ```
 
 The slot is `thread_local`; the `busy` flag lends the state to one `parallel_tasks` call at a time (a nested call on the same thread gets a fresh state). After a call, a state holding more than `kKeepDoubles` $= 2^{23}$ doubles (64 MiB) is freed. All slots are registered in a process-wide list so that `release_memory()` can free the states of all threads; it takes the same `busy` flag atomically and skips states in use.
+
+Scratch estimate and cap (issue #44, `src/drivers/workspace.cpp`). `bite::workspace_bytes` installs a thread-local `ProbeRecord` and runs the entry point on one thread for an envelope basis (per l the shell with the most primitives and the one with the most contractions, on two centres); every `StateLease` of the probe uses the probe's own state and records its high-water marks (`ThreadState::peak()`: arena peaks plus the largest vector sizes) in its destructor. The parts that grow with `nbf`, `naux` or `nmo` (point-potential row buffers, `mo_eri` slabs, the B-tensor transform block, `ao_values` of the real basis) are added by formula; results are cached by a hash of basis and options. A covered entry point with `ExecOptions::workspace_bytes_max` installs a thread-local `WorkspaceBudget` (an enclosing one stays in force): `resolve_threads` then returns at most `cap / need` threads, and `BudgetedState` in `parallel_tasks` replaces a kept state larger than the share, reserves the estimated arena in one block, limits the arena to what the thread's other buffers leave of the share, sizes vectors exactly (`ThreadState::fit`), and checks the share after every task.
 
 #### 7.2 Pair-data arena pool
 

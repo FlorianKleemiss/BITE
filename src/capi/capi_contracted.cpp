@@ -27,8 +27,8 @@ bite::FitMetric metric_of(int m) {
 
 bite::FitOptions fit_of(const bite_fit_options* o) {
   bite::FitOptions r;
+  r.exec = exec_of(o ? &o->exec : nullptr);  // the thread's bite_set_workspace_bytes_max is taken here (at creation)
   if (!o) return r;
-  r.exec = exec_of(&o->exec);
   r.metric = metric_of(o->metric);
   r.conserve_charge = o->conserve_charge != 0;
   switch (o->solver) {

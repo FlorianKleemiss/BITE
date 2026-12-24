@@ -76,7 +76,7 @@ using kernel::Workspace;
 using std::size_t;
 using Plan = PointPotentialPlan::Impl;
 
-constexpr size_t kBlock = 128;                       // points per task
+constexpr size_t kBlock = drv::kPointPotentialBlock;  // points per task (128)
 constexpr size_t kChunkDoubles = size_t{1} << 25;    // estimated pair-data doubles built at a time (256 MiB)
 std::atomic<size_t> g_chunk_doubles{kChunkDoubles};  // test hook drv::set_point_potential_chunk_doubles
 std::atomic<bool> g_block_tests{true};               // test hook drv::set_point_potential_block_tests
@@ -196,6 +196,9 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
     if constexpr (contracted_hessian) std::fill_n(out, npts * ldo, 0.0);
     return;
   }
+  // the point-potential Hessians are not covered by the estimate and ignore workspace_bytes_max
+  const drv::WorkspaceBudget budget(hessian ? ExecOptions{} : opt, F ? "bite::contract_point_potential" : "bite::point_potential",
+                                    [&] { return drv::thread_need(Workload::PointPotential, basis, opt, {}); });
 
   // zero the output, global max |F| (max is order independent)
   std::vector<double> fblk(nblk, 0.0);
@@ -335,7 +338,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           ones[i] = 1.0;
         }
       }
-      st.ibuf.resize(kBlock);
+      st.fit(st.ibuf, kBlock);
       std::uint32_t* idx = st.ibuf.data();
       for (size_t q = c0; q < c1; ++q) {
         const PairInfo& pi = pairs[q];
@@ -631,9 +634,19 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
     if (shell.l > kernel::deriv_max_l)
       throw std::invalid_argument("bite::contract_point_potential_gradient: shell angular momentum exceeds derivative limit");
   }
+  if (np == 0 || n == 0) {
+    std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
+    std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
+    return;
+  }
+  // the cap is checked before the outputs are cleared: a refused call leaves them as they were
+  const drv::WorkspaceBudget budget(opt, "bite::contract_point_potential_gradient", [&] {
+    WorkspaceArgs a;
+    a.gradient = true;
+    return drv::thread_need(Workload::PointPotential, basis, opt, a);
+  });
   std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
   std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
-  if (np == 0 || n == 0) return;
 
   const size_t ns = S.size(), nblocks = 1 + (np - 1) / kBlock;
   // Screening data (tau > 0): per point block and shell max |left| and max |right| over the block's points and the
@@ -765,7 +778,7 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
           }
           radius *= 1.0 + 1e-12;  // the sphere holds every point despite the rounding of the distances
         }
-        st.ibuf.resize(kBlock);
+        st.fit(st.ibuf, kBlock);
         std::uint32_t* idx = st.ibuf.data();
         for (size_t q = 0; q < count; ++q) {
           const auto& d = *deriv[q];

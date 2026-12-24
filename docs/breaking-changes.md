@@ -166,6 +166,30 @@ Additions:
   (`PointPotentialPlan`: `_create`, `_destroy`, `_nbf`, `_memory_bytes`, `_evaluate`, `_contract`; bit-identical
   to the C++ plan and to `bite_point_potential` / `bite_contract_point_potential`). The plan has no memory cap and
   no gradient data in C.
+- Per-thread scratch: an estimate and a cap (issue #44; docs/guide.md, section 11.2). `ExecOptions::workspace_bytes_max`
+  (C: `bite_set_workspace_bytes_max` / `bite_get_workspace_bytes_max`) caps the scratch every thread of a call holds,
+  summed over the team; 0, the default, is no cap and changes nothing. With a cap the covered drivers (`build_jk`,
+  `coulomb_3c_packed` / `_pairs`, `DensityFitter::b_tensor_*`, `contract_3c_*` with the Coulomb metric,
+  `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`), `mo_eri`, `mo_eri_half`) run
+  on fewer threads (bit-identical results) and throw `bite::workspace_limit_error` (a `std::bad_alloc`; C:
+  `BITE_ERR_OUT_OF_MEMORY` with the message) if one thread does not fit. `bite::workspace_bytes(Workload, orb, opt,
+  args)` (C: `bite_workspace_bytes`, `bite_workload`; `WorkspaceArgs::q_slice` / `BITE_WORKLOAD_B_TENSOR_Q_SLICE` for
+  the Q-slice `b_tensor_pairs`) estimates that scratch before a call; `bite::retained_bytes()`
+  (C: `bite_retained_bytes`) gives what is held between calls; `Engine::workspace_bytes()` /
+  `workspace_peak_bytes()` and the `DerivEngine` ones (C: `bite_engine_workspace_bytes`,
+  `bite_deriv_engine_workspace_bytes`) what an engine holds.
+  **C++: source-compatible, not binary-compatible.** `ExecOptions` gained a member (the last), so its size and
+  layout changed (as in 9874f79): recompile everything that includes `bite/drivers.hpp` against the new headers and
+  do not mix object files built against the old and the new header; code that fills `ExecOptions` by member name
+  or by designated initialisers needs no change. `WorkspaceArgs` is new.
+  **C: binary-compatible.** `bite_exec_options` and `bite_fit_options` (which embeds it) keep their layout and size
+  (40 and 64 bytes; static_asserts in src/capi/capi.cpp guard it), so old binaries and bindings that declare the
+  structs (examples/python_ctypes) work unchanged. The cap is set instead with `bite_set_workspace_bytes_max(bytes)`,
+  which applies to the later C calls of the calling thread (thread-local, like `bite_last_error`; 0 = none, the
+  default; a `bite_fitter` takes it at creation). A setter was chosen over a size-prefixed `bite_exec_options_ex`
+  with `_ex` twins of every entry point because it adds two functions instead of doubling the driver surface, and
+  a memory cap is a per-process / per-thread policy rather than a per-call parameter. The `bite_workload` enum is
+  new; only additions to the ABI.
 
 ---
 

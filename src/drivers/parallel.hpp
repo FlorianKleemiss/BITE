@@ -49,6 +49,27 @@ struct ThreadState {
   std::vector<double> blk, tmp, buf, w;
   std::vector<std::uint32_t> ibuf;
   std::unique_ptr<Retained> ecp, ao;  ///< scratch of ecp.cpp and of ao_grid.cpp; freed with the state
+  /// Doubles this thread may hold in a call under ExecOptions::workspace_bytes_max (0: no limit); set by
+  /// parallel_tasks for the duration of one call only.
+  std::size_t limit = 0;
+  /// Budget::id of the capped call this state was created for (0: none); BudgetedState replaces states of others.
+  std::uint64_t budget_id = 0;
+
+  /// v.resize(n); under a limit the capacity grows to exactly n (no doubling), so that what is held stays what was
+  /// needed. Without a limit exactly v.resize(n).
+  template <class T>
+  void fit(std::vector<T>& v, std::size_t n) {
+    if (limit != 0 && v.capacity() < n) v.reserve(n);
+    v.resize(n);
+  }
+
+  /// High-water mark in doubles: the arenas' peaks (exact if they track it, else their capacity) plus every vector
+  /// and the ecp / ao scratch (which only grow).
+  std::size_t peak() const noexcept { return ws.peak() + pair_ws.peak() + (retained() - ws.capacity() - pair_ws.capacity()); }
+  void reset_peak() noexcept {
+    ws.reset_peak();
+    pair_ws.reset_peak();
+  }
 
   /// held() plus the scratch of ecp.cpp and ao_grid.cpp. Not what decides whether a state is kept after a
   /// call: the ECP angular cache alone may reach kKeepDoubles.
@@ -62,6 +83,34 @@ struct ThreadState {
 };
 
 namespace detail {
+/// Scratch limit of the drivers running on this (calling) thread: installed by WorkspaceBudget for one driver call
+/// (ExecOptions::workspace_bytes_max), read by resolve_threads and parallel_tasks.
+struct Budget {
+  int threads = 1;              ///< team size at most
+  std::size_t per_thread = 0;   ///< doubles each thread may hold (its ThreadState::retained())
+  std::size_t arena = 0;        ///< doubles reserved up front in the thread's workspace (the estimated arena need)
+  std::size_t arena_limit = 0;  ///< cap on the workspace capacity (per_thread minus the estimated rest)
+  const char* where = "";
+  std::size_t cap_bytes = 0;
+  std::uint64_t id = 0;  ///< unique per WorkspaceBudget (ThreadState::budget_id)
+};
+inline const Budget*& current_budget() noexcept {
+  thread_local const Budget* b = nullptr;
+  return b;
+}
+/// Estimate probe (src/drivers/workspace.cpp): drivers run on the calling thread with fresh thread states whose
+/// high-water marks are recorded here; budgets are not applied while a probe runs.
+struct ProbeRecord {
+  std::size_t total = 0;  ///< largest ThreadState::peak()
+  std::size_t arena = 0;  ///< largest ws.peak() + pair_ws.peak()
+  std::unique_ptr<ThreadState> st;  ///< the state of every parallel region of the probe (as a real thread keeps it)
+  bool busy = false;                ///< st lent out (a nested region gets a fresh state)
+};
+inline ProbeRecord*& current_probe() noexcept {
+  thread_local ProbeRecord* p = nullptr;
+  return p;
+}
+
 // One ThreadState per OS thread is kept between parallel_tasks calls (OpenMP keeps its threads), so that
 // workspaces and block buffers are not allocated -- and their fresh pages not faulted in, which serialises
 // in the OS when many threads do it at once -- in every driver call. A state is lent to one parallel_tasks
@@ -103,9 +152,21 @@ inline StateSlot& state_slot() {
 }
 class StateLease {
  public:
-  StateLease() {
+  StateLease() : StateLease(current_probe()) {}
+  /// probe: an estimate probe of the calling thread (parallel_tasks passes its caller's): the probe's own state is
+  /// used and measured instead of the kept one.
+  explicit StateLease(ProbeRecord* probe) : probe_(probe) {
     StateSlot& s = state_slot();
-    if (!s.busy.exchange(true, std::memory_order_acquire)) {
+    if (probe) {
+      if (!probe->busy) {
+        if (!probe->st) probe->st = std::make_unique<ThreadState>();
+        probe->busy = true;
+        p_ = probe->st.get();
+      } else {
+        own_ = std::make_unique<ThreadState>();
+        p_ = own_.get();
+      }
+    } else if (!s.busy.exchange(true, std::memory_order_acquire)) {
       if (!s.st) s.st = std::make_unique<ThreadState>();
       pooled_ = true;
       p_ = s.st.get();
@@ -115,6 +176,11 @@ class StateLease {
     }
   }
   ~StateLease() {
+    if (probe_) {
+      probe_->total = std::max(probe_->total, p_->peak());
+      probe_->arena = std::max(probe_->arena, p_->ws.peak() + p_->pair_ws.peak());
+      if (!own_) probe_->busy = false;
+    }
     if (!pooled_) return;
     StateSlot& s = state_slot();
     if (p_->held() > kKeepDoubles) s.st.reset();
@@ -128,6 +194,55 @@ class StateLease {
   ThreadState* p_ = nullptr;
   std::unique_ptr<ThreadState> own_;
   bool pooled_ = false;
+  ProbeRecord* probe_ = nullptr;
+};
+
+[[noreturn]] void throw_thread_over_limit(const Budget& b, std::size_t held);
+
+/// Applies a budget to the leased state for one parallel_tasks call: a kept state holding more than the allotment is
+/// replaced by a fresh one, the workspace gets its limit and its estimated need in one block, and the limits are
+/// removed again when the call ends (the state is kept for uncapped calls as usual).
+class BudgetedState {
+ public:
+  BudgetedState(ThreadState& st, const Budget* b) : st_(st), b_(b) {
+    if (!b) return;
+    // every thread of a capped call starts from a fresh state shaped for the cap: a kept state from an uncapped
+    // call (or another budget) may hold less than the share but carry a doubled arena or vector capacities, so its
+    // buffers could pass the share once they grow to their real sizes (R10 review, mo_eri). Later parallel regions
+    // of the same call keep the state shaped here.
+    if (st.budget_id != b->id || st.retained() > b->per_thread) {
+      const int tid = st.tid;
+      st = ThreadState{};
+      st.tid = tid;
+      st.budget_id = b->id;
+    }
+    st.limit = b->per_thread;
+    st.ws.reserve(std::min(b->arena, b->arena_limit));
+    limit_arena();
+  }
+  ~BudgetedState() {
+    if (!b_) return;
+    st_.limit = 0;
+    st_.ws.set_limit(0);
+  }
+  /// After each task: the state must hold at most the allotment.
+  void check() const {
+    if (!b_) return;
+    if (st_.retained() > b_->per_thread) throw_thread_over_limit(*b_, st_.retained());
+    limit_arena();
+  }
+  BudgetedState(const BudgetedState&) = delete;
+  BudgetedState& operator=(const BudgetedState&) = delete;
+
+ private:
+  // the arena may grow into what the thread's other buffers leave of its share (the estimate splits the share
+  // between them, but the arena of the real basis may need more and the buffers less than in the probe)
+  void limit_arena() const {
+    const std::size_t other = st_.retained() - st_.ws.capacity();
+    st_.ws.set_limit(b_->per_thread > other ? b_->per_thread - other : 1);
+  }
+  ThreadState& st_;
+  const Budget* b_;
 };
 
 // Arenas of the per-call shell-pair / one-centre tables (their data must live for a whole driver call, across
@@ -201,7 +316,23 @@ inline void release_thread_states() {
   }
 }
 
-/// Doubles held by the kept ThreadStates of all threads (states in use included; approximate while drivers run).
+/// Tests and measurements: peak tracking (kernel::Workspace::set_tracking) on or off for the arenas of the thread
+/// states kept now (states in use are skipped), so that ThreadState::peak() of the next calls is exact.
+inline void track_kept_states(bool on) {
+  SlotRegistry& r = slot_registry();
+  std::lock_guard<std::mutex> lk(r.m);
+  for (StateSlot* s : r.slots) {
+    bool expected = false;
+    if (!s->busy.compare_exchange_strong(expected, true, std::memory_order_acquire)) continue;
+    if (s->st) {
+      s->st->ws.set_tracking(on);
+      s->st->pair_ws.set_tracking(on);
+    }
+    s->busy.store(false, std::memory_order_release);
+  }
+}
+
+/// Doubles held by the kept ThreadStates of all threads (states in use are skipped; approximate while drivers run).
 inline std::size_t thread_states_held() {
   SlotRegistry& r = slot_registry();
   std::lock_guard<std::mutex> lk(r.m);
@@ -265,6 +396,7 @@ inline double shell_cost(const ShellView& s) {
 /// Threads of the team for an ExecOptions::nthreads value (>= 1; 1 without OpenMP). Every thread count of the
 /// drivers passes here, so a value above bite::max_nthreads is rejected (std::invalid_argument, in every build)
 /// before a team is started; entry points that validate their options up front (check_exec) report it earlier.
+/// Under a WorkspaceBudget of the calling thread (ExecOptions::workspace_bytes_max) at most its thread count.
 inline int resolve_threads(int nthreads) {
   check_nthreads(nthreads, "bite");
 #if BITE_HAVE_OPENMP
@@ -273,8 +405,75 @@ inline int resolve_threads(int nthreads) {
   (void)nthreads;
   int nt = 1;
 #endif
-  return nt < 1 ? 1 : nt;
+  if (nt < 1) nt = 1;
+  if (const detail::Budget* b = detail::current_budget()) nt = std::min(nt, b->threads);
+  return nt;
 }
+
+/// Per-thread scratch (doubles) one thread of a driver needs: everything its ThreadState holds (total) and the
+/// part of it in the workspace arenas (arena).
+struct ThreadNeed {
+  std::size_t total = 0;
+  std::size_t arena = 0;
+};
+
+[[noreturn]] void throw_budget_too_small(const char* where, std::size_t cap_bytes, std::size_t need_bytes);
+
+/// One thread's scratch estimate in doubles (src/drivers/workspace.cpp; bite::workspace_bytes is this times the
+/// threads, in bytes).
+ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, const WorkspaceArgs& args);
+
+/// The envelope basis of the estimate (src/drivers/workspace.cpp; exposed for tests).
+Basis envelope_basis(const Basis& b);
+
+/// Points per task of the point-potential drivers (src/drivers/point_potential.cpp; used by the estimate).
+inline constexpr std::size_t kPointPotentialBlock = 128;
+
+/// ExecOptions::workspace_bytes_max for one driver call (RAII, on the calling thread; nests). With a limit, need()
+/// (-> ThreadNeed, the estimate of bite::workspace_bytes for one thread) is evaluated and the team is cut to
+/// floor(limit / need) threads (results are bit-identical for every thread count); each thread may then hold
+/// limit / threads doubles, its workspace is limited to that minus the estimated rest, and a state that ends a task
+/// above its allotment throws workspace_limit_error. A limit below one thread's need throws workspace_limit_error
+/// here, before any work. Without a limit (0, the default) nothing happens and need() is not called.
+class WorkspaceBudget {
+ public:
+  template <class Need>
+  WorkspaceBudget(const ExecOptions& opt, const char* where, Need&& need) {
+    // a budget of an enclosing entry point (whose need covers this call) stays in force
+    if (opt.workspace_bytes_max == 0 || detail::current_probe() != nullptr || detail::current_budget() != nullptr)
+      return;
+    check_nthreads(opt.nthreads, where);
+    const ThreadNeed n = need();
+    const std::size_t cap = opt.workspace_bytes_max / sizeof(double);
+    const int nt = resolve_threads(opt.nthreads);
+    const std::size_t fit = n.total == 0 ? static_cast<std::size_t>(nt) : cap / n.total;
+    if (fit == 0) throw_budget_too_small(where, opt.workspace_bytes_max, n.total * sizeof(double));
+    b_.threads = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(nt), fit));
+    b_.per_thread = cap / static_cast<std::size_t>(b_.threads);
+    const std::size_t rest = n.total > n.arena ? n.total - n.arena : 0;
+    b_.arena_limit = b_.per_thread > rest ? b_.per_thread - rest : 0;
+    b_.arena = n.arena;
+    b_.where = where;
+    b_.cap_bytes = opt.workspace_bytes_max;
+    static std::atomic<std::uint64_t> next_id{0};
+    b_.id = next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+    prev_ = detail::current_budget();
+    detail::current_budget() = &b_;
+    active_ = true;
+  }
+  ~WorkspaceBudget() {
+    if (active_) detail::current_budget() = prev_;
+  }
+  WorkspaceBudget(const WorkspaceBudget&) = delete;
+  WorkspaceBudget& operator=(const WorkspaceBudget&) = delete;
+  bool active() const noexcept { return active_; }
+  int threads() const noexcept { return b_.threads; }
+
+ private:
+  detail::Budget b_;
+  const detail::Budget* prev_ = nullptr;
+  bool active_ = false;
+};
 
 template <class F>
 void parallel_tasks(std::size_t ntasks, int nthreads, F&& f) {
@@ -287,15 +486,20 @@ void parallel_tasks(std::size_t ntasks, int nthreads, F&& f) {
   std::atomic<bool> failed{false};
   std::exception_ptr err;
   std::mutex err_mutex;
+  // budget and probe of the calling thread (thread-local there, not in the team's other threads)
+  const detail::Budget* budget = detail::current_budget();
+  detail::ProbeRecord* probe = detail::current_probe();
   auto work = [&]() {
     try {
-      detail::StateLease lease;
+      detail::StateLease lease(probe);
       ThreadState& st = lease.get();
       st.tid = next_tid.fetch_add(1, std::memory_order_relaxed);
+      detail::BudgetedState bs(st, budget);
       while (!failed.load(std::memory_order_relaxed)) {
         const std::size_t t = next.fetch_add(1, std::memory_order_relaxed);
         if (t >= ntasks) break;
         f(t, st);
+        bs.check();
       }
     } catch (...) {
       std::lock_guard<std::mutex> lk(err_mutex);

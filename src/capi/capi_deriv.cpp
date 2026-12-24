@@ -132,6 +132,13 @@ int bite_deriv_engine_destroy(bite_deriv_engine* engine) {
   delete engine;
   return BITE_OK;
 }
+int bite_deriv_engine_workspace_bytes(const bite_deriv_engine* e, int64_t* held, int64_t* peak) {
+  return guard([&] {
+    require(e != nullptr, "engine is NULL");
+    if (held) *held = static_cast<int64_t>(e->engine.workspace_bytes());
+    if (peak) *peak = static_cast<int64_t>(e->engine.workspace_peak_bytes());
+  });
+}
 int bite_deriv_engine_overlap(bite_deriv_engine* e, const bite_basis* ba, int64_t ia, const bite_basis* bb,
                                 int64_t ib, double* out, int64_t nout, int64_t* nwritten) {
   return guard([&] {
