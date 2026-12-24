@@ -558,21 +558,21 @@ size_t count_of(size_t len, size_t unit, const char* where, const char* what) {
 std::vector<double> coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, std::span<const double> D,
                                                    std::span<const int> atoms, const ExecOptions& opt) {
   const size_t nd = count_of(D.size(), orb.nbf() * orb.nbf(), "bite::coulomb_3c_deriv_atoms_density", "D");
-  auto r = detail::result_buffer({nd, atoms.size(), 3, aux.nbf()});
+  auto r = detail::result_buffer({nd, atoms.size(), 3, aux.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   coulomb_3c_deriv_atoms_density(orb, aux, nd, D.data(), atoms, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_3c_deriv_atoms_coefficients(const Basis& orb, const Basis& aux, std::span<const double> c,
                                                         std::span<const int> atoms, const ExecOptions& opt) {
   const size_t nv = count_of(c.size(), aux.nbf(), "bite::coulomb_3c_deriv_atoms_coefficients", "c");
-  auto r = detail::result_buffer({nv, atoms.size(), 3, orb.nbf(), orb.nbf()});
+  auto r = detail::result_buffer({nv, atoms.size(), 3, orb.nbf(), orb.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   coulomb_3c_deriv_atoms_coefficients(orb, aux, nv, c.data(), atoms, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_2c_deriv_atoms(const Basis& aux, std::span<const double> c, std::span<const int> atoms,
                                            const ExecOptions& opt) {
   const size_t nv = count_of(c.size(), aux.nbf(), "bite::coulomb_2c_deriv_atoms", "c");
-  auto r = detail::result_buffer({nv, atoms.size(), 3, aux.nbf()});
+  auto r = detail::result_buffer({nv, atoms.size(), 3, aux.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   coulomb_2c_deriv_atoms(aux, nv, c.data(), atoms, r.data(), opt);
   return r;
 }
@@ -1091,7 +1091,7 @@ std::vector<double> coulomb_3c_deriv_atoms_mo(const Basis& orb, const Basis& aux
   static constexpr const char* where = "bite::coulomb_3c_deriv_atoms_mo";
   (void)side_of(c1, orb.nbf(), where, "c1");  // invalid_argument for a wrong nmo before the output is allocated
   (void)side_of(c2, orb.nbf(), where, "c2");
-  auto r = detail::result_buffer({atoms.size(), 3, c1.nmo, c2.nmo, aux.nbf()});
+  auto r = detail::result_buffer({atoms.size(), 3, c1.nmo, c2.nmo, aux.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   coulomb_3c_deriv_atoms_mo(orb, aux, c1, c2, atoms, r.data(), opt);
   return r;
 }
@@ -1111,7 +1111,7 @@ void coulomb_3c_deriv_atoms_half(const Basis& orb, const Basis& aux, MOCoefficie
 std::vector<double> coulomb_3c_deriv_atoms_half(const Basis& orb, const Basis& aux, MOCoefficients c2,
                                                 std::span<const int> atoms, const ExecOptions& opt) {
   (void)side_of(c2, orb.nbf(), "bite::coulomb_3c_deriv_atoms_half", "c2");  // before the output is allocated
-  auto r = detail::result_buffer({atoms.size(), 3, orb.nbf(), c2.nmo, aux.nbf()});
+  auto r = detail::result_buffer({atoms.size(), 3, orb.nbf(), c2.nmo, aux.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   coulomb_3c_deriv_atoms_half(orb, aux, c2, atoms, r.data(), opt);
   return r;
 }

@@ -196,6 +196,14 @@ As a benchmark reference: these are grid and SCF-driver techniques, so they are 
 
 ## Done
 
+- Q21, parallel zero fill of vector-returning results (2026-12-24, audit Q18 item 2). `std::vector<double>(n)` filled the
+  dense `coulomb_4c` result serially (34 % of an alanine MP2 run, 16 threads). `detail::result_buffer(dims, nthreads)` now
+  reserves and zeroes results of at least 8 MiB with the team (static chunks, first touch) and sets the size without a
+  second fill (vector end pointer, layout probed at run time, plain `resize` otherwise and under ASan). All vector overloads
+  in drivers.cpp and the large ones of coulomb_deriv_atoms, point_potential, jk_deriv_atoms, jk_direct, pnucp_deriv,
+  multipole_hessian, contracted_3c pass `opt.nthreads`. Result unchanged (zero-filled), `nthreads == 1` unchanged.
+  Measured: docs/benchmarks.md.
+
 - I56, `Engine::coulomb(a, b)` one-centre data (2026-12-12). The 2c entry point built the one-centre data of both
   shells on every call (31 % of an Engine 2c loop on malbacNi / def2-universal-jkfit, audit scan W10 item 5). NoSpherA2
   `compute2C` (`gto_integrals.cpp`) runs one Engine per thread, j = i .. nshell-1 for a fixed bra i, so the bra's data

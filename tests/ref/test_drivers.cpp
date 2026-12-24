@@ -227,6 +227,26 @@ TEST_CASE("drivers vs libcint: coulomb_4c, water / def2-SVP, omega") {
   }
 }
 
+TEST_CASE("drivers: vector overloads == pointer overloads bit for bit (parallel pre-faulted result), 1 and 16 threads") {
+  // water / def2-TZVP: nbf^4 > 2^20 doubles, so the result vector takes the parallel first-touch path (result_buffer)
+  const BasisSet tz = load("def2-tzvp"), jk = load("def2-universal-jkfit");
+  const Basis o = make_basis(water(), tz, Angular::Spherical);
+  const Basis x = make_basis(water(), jk, Angular::Spherical);
+  const std::size_t n = o.nbf();
+  REQUIRE(n * n * n * n >= (std::size_t(1) << 20));
+  for (int nt : {1, 16}) {
+    std::vector<double> p4(n * n * n * n, -1.0), p3(n * n * x.nbf(), -1.0);
+    coulomb_4c(o, p4.data(), opt(nt));
+    coulomb_3c(o, x, p3.data(), opt(nt));
+    const auto v4 = coulomb_4c(o, opt(nt));
+    const auto v3 = coulomb_3c(o, x, opt(nt));
+    REQUIRE(v4.size() == p4.size());
+    REQUIRE(v3.size() == p3.size());
+    CHECK(std::memcmp(v4.data(), p4.data(), p4.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(v3.data(), p3.data(), p3.size() * sizeof(double)) == 0);
+  }
+}
+
 // =================================================================================================
 // thread independence, exact symmetry
 // =================================================================================================

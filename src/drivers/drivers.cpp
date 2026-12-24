@@ -1005,78 +1005,78 @@ void coulomb_4c(const Basis& orb, double* out, const ExecOptions& opt) {
 // =================================================================================================
 
 std::vector<double> overlap(const Basis& basis, const ExecOptions& opt) {
-  auto r = detail::result_buffer({basis.nbf(), basis.nbf()});
+  auto r = detail::result_buffer({basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
   overlap(basis, r.data(), opt);
   return r;
 }
 std::vector<double> overlap(const Basis& bra, const Basis& ket, const ExecOptions& opt) {
-  auto r = detail::result_buffer({bra.nbf(), ket.nbf()});
+  auto r = detail::result_buffer({bra.nbf(), ket.nbf()}, drv::resolve_threads(opt.nthreads));
   overlap(bra, ket, r.data(), opt);
   return r;
 }
 std::vector<double> kinetic(const Basis& basis, const ExecOptions& opt) {
-  auto r = detail::result_buffer({basis.nbf(), basis.nbf()});
+  auto r = detail::result_buffer({basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
   kinetic(basis, r.data(), opt);
   return r;
 }
 std::vector<double> nuclear(const Basis& basis, std::span<const PointCharge> charges, const ExecOptions& opt) {
-  auto r = detail::result_buffer({basis.nbf(), basis.nbf()});
+  auto r = detail::result_buffer({basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
   nuclear(basis, charges, r.data(), opt);
   return r;
 }
 std::vector<double> multipole(const Basis& basis, const std::array<double, 3>& origin, int order,
                               const ExecOptions& opt) {
   if (order < 0 || order > 4) throw std::invalid_argument("bite::multipole: order must be in [0, 4]");
-  auto r = detail::result_buffer({static_cast<size_t>(kernel::multipole_ncomp(order)), basis.nbf(), basis.nbf()});
+  auto r = detail::result_buffer({static_cast<size_t>(kernel::multipole_ncomp(order)), basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
   multipole(basis, origin, order, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_2c(const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({aux.nbf(), aux.nbf()});
+  auto r = detail::result_buffer({aux.nbf(), aux.nbf()}, drv::resolve_threads(opt.nthreads));
   coulomb_2c(aux, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_2c(const Basis& bra, const Basis& ket, const ExecOptions& opt) {
-  auto r = detail::result_buffer({bra.nbf(), ket.nbf()});
+  auto r = detail::result_buffer({bra.nbf(), ket.nbf()}, drv::resolve_threads(opt.nthreads));
   coulomb_2c(bra, ket, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_3c(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()});
+  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()}, drv::resolve_threads(opt.nthreads));
   coulomb_3c(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> overlap_3c(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()});
+  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()}, drv::resolve_threads(opt.nthreads));
   overlap_3c(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_3c_packed(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()});
+  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()}, drv::resolve_threads(opt.nthreads));
   coulomb_3c_packed(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> overlap_3c_packed(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()});
+  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()}, drv::resolve_threads(opt.nthreads));
   overlap_3c_packed(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_3c_pairs(const Basis& orb, const Basis& aux, std::span<const ShellPair> pairs,
                                      const ExecOptions& opt) {
-  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)});
+  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)}, drv::resolve_threads(opt.nthreads));
   coulomb_3c_pairs(orb, aux, pairs, r.data(), opt);
   return r;
 }
 std::vector<double> overlap_3c_pairs(const Basis& orb, const Basis& aux, std::span<const ShellPair> pairs,
                                      const ExecOptions& opt) {
-  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)});
+  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)}, drv::resolve_threads(opt.nthreads));
   overlap_3c_pairs(orb, aux, pairs, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_4c(const Basis& orb, const ExecOptions& opt) {
   if (orb.nbf() > 65535) throw std::length_error("bite::coulomb_4c: nbf^4 elements exceed the addressable size");
   const auto n = orb.nbf();
-  auto r = detail::result_buffer({n, n, n, n});
+  auto r = detail::result_buffer({n, n, n, n}, drv::resolve_threads(opt.nthreads));
   coulomb_4c(orb, r.data(), opt);
   return r;
 }

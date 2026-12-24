@@ -550,7 +550,7 @@ std::vector<double> contract_3c_coefficients(const Basis& orb, const Basis& aux,
   if (m == 0 ? !c.empty() : c.size() % m != 0)
     throw std::invalid_argument("bite::contract_3c_coefficients: c.size() is not a multiple of nbf_aux");
   const size_t nv = m == 0 ? 0 : c.size() / m;
-  auto J = detail::result_buffer({nv, orb.nbf(), orb.nbf()});
+  auto J = detail::result_buffer({nv, orb.nbf(), orb.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   contract_3c_coefficients(orb, aux, metric, nv, c.data(), J.data(), opt);
   return J;
 }

@@ -294,8 +294,8 @@ JKResult build_jk(const Basis& orb, std::span<const double> D, bool want_j, bool
     throw std::invalid_argument("bite::build_jk: D.size() is not a multiple of nbf^2");
   const size_t nd = n2 == 0 ? 0 : D.size() / n2;
   JKResult r;
-  if (want_j) r.J = detail::result_buffer({nd, n2});
-  if (want_k) r.K = detail::result_buffer({nd, n2});
+  if (want_j) r.J = detail::result_buffer({nd, n2}, bite::drv::resolve_threads(opt.nthreads));
+  if (want_k) r.K = detail::result_buffer({nd, n2}, bite::drv::resolve_threads(opt.nthreads));
   build_jk(orb, nd, D.data(), want_j ? r.J.data() : nullptr, want_k ? r.K.data() : nullptr, opt);
   return r;
 }

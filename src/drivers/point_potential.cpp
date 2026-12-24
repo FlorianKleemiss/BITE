@@ -581,7 +581,7 @@ void contract_point_potential(const Basis& basis, std::size_t npts, const double
 
 std::vector<double> point_potential(const Basis& basis, std::span<const double> points, const ExecOptions& opt) {
   const size_t np = npoints(points);
-  auto r = detail::result_buffer({np, basis.nbf(), basis.nbf()});
+  auto r = detail::result_buffer({np, basis.nbf(), basis.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   point_potential(basis, np, points.data(), r.data(), opt);
   return r;
 }
@@ -594,7 +594,7 @@ void point_potential_hessian(const Basis& basis, std::size_t npts, const double*
 
 std::vector<double> point_potential_hessian(const Basis& basis, std::span<const double> points, const ExecOptions& opt) {
   const size_t np = npoints(points);
-  auto r = detail::result_buffer({np, 6, basis.nbf(), basis.nbf()});
+  auto r = detail::result_buffer({np, 6, basis.nbf(), basis.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   point_potential_hessian(basis, np, points.data(), r.data(), opt);
   return r;
 }
@@ -621,7 +621,7 @@ std::vector<double> contract_point_potential(const Basis& basis, std::span<const
   const size_t np = npoints(points);
   if (F.size() != detail::result_size({np, basis.nbf()}))
     throw std::invalid_argument("bite::contract_point_potential: F.size() must be npts * nbf");
-  auto r = detail::result_buffer({np, basis.nbf()});
+  auto r = detail::result_buffer({np, basis.nbf()}, bite::drv::resolve_threads(opt.nthreads));
   contract_point_potential(basis, np, points.data(), F.data(), r.data(), opt);
   return r;
 }
@@ -1134,7 +1134,7 @@ void point_potential(const PointPotentialPlan& plan, std::size_t npts, const dou
 std::vector<double> point_potential(const PointPotentialPlan& plan, std::span<const double> points,
                                     const ExecOptions& opt) {
   const size_t np = npoints(points), n = plan.basis().nbf();
-  auto r = detail::result_buffer({np, n, n});
+  auto r = detail::result_buffer({np, n, n}, bite::drv::resolve_threads(opt.nthreads));
   point_potential(plan, np, points.data(), r.data(), opt);
   return r;
 }
