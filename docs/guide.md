@@ -542,6 +542,27 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   unscreened `ecp_gradient`. C: `bite_ecp_deriv_atoms` (arguments of `bite_ecp_gradient` without `D`, plus
   `atoms[natoms_list]`).
 
+  `coulomb_4c_deriv_jk(orb, ndens, D, atoms, J, K)` (`hessians.hpp`; vector form `coulomb_4c_deriv_jk(orb, D, atoms,
+  want_j, want_k)` returning a `JKResult`) differentiates `build_jk`: `J[d][k][x][mu][nu] = sum D_{la si}
+  d(mu nu|la si)/dR_{atoms[k], x}` and `K[d][k][x][mu][nu] = sum D_{la si} d(mu la|nu si)/dR_{atoms[k], x}` with the
+  exact four-centre integrals, all centres of the atom moving, the densities fixed and symmetrised
+  (`[ndens][atoms.size()][3][nbf][nbf]`, overwritten, exactly symmetric; `J` or `K` null = not computed). This is the
+  skeleton two-electron part of the derivative Fock matrices of an exact-integral Hessian or CPHF right-hand side:
+  restricted `J[D] - ax/2 K[D]`; unrestricted one call with `D = {Dalpha, Dbeta}`, `J[Dtot] = J[0] + J[1]` and `K` per
+  spin; a range-separated exchange part is a second call with `opt.omega` (`J = nullptr`). Contracted with a second
+  density it is the gradient: `sum D'_mn J[d][k][x]_mn` = `coulomb_4c_gradient(orb, D', D[d], cj = 1)[3 atoms[k] + x]`
+  (`K`: `ck = 1`; 4.4e-15 relative in the tests). Atom lists as for `nuclear_deriv_atoms`; memory `8 ndens
+  atoms.size() 3 nbf^2` bytes per matrix plus accumulation buffers of the same size per chunk in flight, at most
+  `opt.buffer_bytes` of them (default 4 GiB; at least one, then the threads take turns; results bit-identical for
+  every thread count and cap). Screening by `opt.screening` is rigorous per element (each skipped quartet changes each
+  element by less than the threshold). Per quartet only the centre derivatives that the listed atoms need are computed
+  (translational invariance: two kernel calls for four atoms, one when the bra or ket pair sits on one atom; one
+  single-centre call for many quartets of a one-atom list). alanine/def2-SVP, all 13 atoms, `J` and `K` of one density:
+  1.49 / 1.55 times one `coulomb_4c_gradient` call and 0.47 / 0.49 times DUSK's loop over
+  `DerivEngine::coulomb` blocks at 1 / 8 threads (`benchmarks.md`). C: `bite_coulomb_4c_deriv_jk` (arguments of
+  `bite_coulomb_4c_gradient` for the basis and atoms, `ndens`, `D`, `atoms[natoms_list]`, `J` / `K` or NULL with
+  their capacities).
+
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:
 
