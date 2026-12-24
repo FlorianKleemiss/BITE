@@ -4,6 +4,7 @@
 // integrals are in cache, b_tensor_pairs over the full Q range), same binary, interleaved by scf_case.
 // benzene, decane, eicosane and sucrose, def2-SVP + def2-universal-jkfit, 1 / 8 / 16 / 48 threads. "b_tensor_setup"
 // times the DensityFitter construction with the inverse root (metric, factorisation, inversion) that the other cases leave out.
+// "eigh n=..." and "eigen fit sucrose" time la::eigh and the eigen path of the DensityFitter (eigh_cases).
 // Run: tools\run_bench.ps1 -Suite scf -Filter "b_tensor" ...
 #pragma once
 }  // namespace
@@ -134,9 +135,45 @@ void b_tensor_breakdown(Ctx& c) {
     }
   }
 }
+/// Symmetric eigen-decomposition (the DensityFitter eigen path, ri_jk_gradient's densities): dsyevd in MKL builds,
+/// the built-in divide and conquer without BLAS. Random symmetric matrices, and the eigen path end to end (metric,
+/// eigen-decomposition, X, B tensor) on sucrose def2-SVP + def2-universal-jkfit (naux 2143).
+void eigh_cases(Ctx& c) {
+  for (int n : {500, 1500, 3000}) {
+    if (!c.opt.filter.empty() && ("scf/eigh n=" + std::to_string(n)).find(c.opt.filter) == std::string::npos) continue;
+    const std::size_t un = static_cast<std::size_t>(n);
+    std::vector<double> A(un * un), w(un);
+    std::mt19937_64 rng(11);
+    std::uniform_real_distribution<double> u(-1.0, 1.0);
+    for (std::size_t i = 0; i < un; ++i)
+      for (std::size_t j = 0; j <= i; ++j) A[i * un + j] = A[j * un + i] = u(rng);
+    scf_case(c, "eigh n=" + std::to_string(n), un * un, 4.0 / 3.0 * n * n * n, "flop", {1, 16},
+             [&](int nt, double* out) {
+               std::copy(A.begin(), A.end(), out);
+               if (la::eigh(n, out, w.data(), nt) != 0) throw std::runtime_error("eigh failed");
+             },
+             {});
+  }
+  const std::string tag = "eigen fit sucrose/def2-SVP+jkfit";
+  if (!c.opt.filter.empty() && ("scf/" + tag).find(c.opt.filter) == std::string::npos) return;
+  const std::vector<Atom> atoms = bench_sucrose();
+  const Basis o = load_basis(atoms, "def2-svp"), jk = load_basis(atoms, "def2-universal-jkfit");
+  const std::size_t m = jk.nbf(), np = o.nbf() * (o.nbf() + 1) / 2;
+  scf_case(c, tag, np * m, static_cast<double>(np * m), "elem", {1, 16},
+           [&](int nt, double* out) {
+             FitOptions fo;
+             fo.exec.nthreads = nt;
+             fo.solver = FitOptions::Solver::Eigen;
+             const DensityFitter df(jk, fo);
+             df.b_tensor_packed(o, out);
+           },
+           {});
+}
+
 void scf_cases_btensor(Ctx& c) {
   b_tensor_trmm_timing(c);
   b_tensor_breakdown(c);
+  eigh_cases(c);
   auto opt_nt = [](int nt) {
     ExecOptions o;
     o.nthreads = nt;
