@@ -11,6 +11,20 @@
 
 #include "capi/capi_common.hpp"
 
+// The layout of the option structs is part of the ABI (bindings such as examples/python_ctypes declare it, and old
+// binaries pass their own copies): it must not change. New options go elsewhere (e.g. bite_set_workspace_bytes_max).
+// Checked where double and int64_t are 8-byte aligned (x86-64, AArch64; not 32-bit x86 Linux).
+static_assert(alignof(double) != 8 || alignof(int64_t) != 8 ||
+                  (sizeof(bite_exec_options) == 40 && offsetof(bite_exec_options, nthreads) == 0 &&
+                   offsetof(bite_exec_options, omega) == 8 && offsetof(bite_exec_options, screening) == 16 &&
+                   offsetof(bite_exec_options, threshold) == 24 && offsetof(bite_exec_options, buffer_bytes) == 32),
+              "bite_exec_options layout changed: this breaks the C ABI");
+static_assert(alignof(double) != 8 || alignof(int64_t) != 8 ||
+                  (sizeof(bite_fit_options) == 64 && offsetof(bite_fit_options, exec) == 0 &&
+                   offsetof(bite_fit_options, metric) == 40 && offsetof(bite_fit_options, conserve_charge) == 44 &&
+                   offsetof(bite_fit_options, solver) == 48 && offsetof(bite_fit_options, max_condition) == 56),
+              "bite_fit_options layout changed: this breaks the C ABI");
+
 using namespace bite::capi;
 
 namespace {
@@ -87,9 +101,11 @@ int bite_workspace_bytes(int workload, const bite_basis* orb, const bite_basis* 
                          int64_t ndens, int deriv, int gradient, const int64_t* nmo, int64_t* bytes) {
   return guard([&] {
     require(bytes != nullptr, "bytes is NULL");
-    require(workload >= BITE_WORKLOAD_ENGINE && workload <= BITE_WORKLOAD_MO_ERI, "invalid workload");
-    const auto w = static_cast<bite::Workload>(workload);
+    require(workload >= BITE_WORKLOAD_ENGINE && workload <= BITE_WORKLOAD_B_TENSOR_Q_SLICE, "invalid workload");
+    const bool q_slice = workload == BITE_WORKLOAD_B_TENSOR_Q_SLICE;
+    const auto w = q_slice ? bite::Workload::ThreeCenter : static_cast<bite::Workload>(workload);
     bite::WorkspaceArgs a;
+    a.q_slice = q_slice;
     if (aux) a.aux = &B(aux, "aux");
     a.ndens = ndens < 1 ? 1 : static_cast<std::size_t>(ndens);
     a.deriv = deriv;
@@ -111,7 +127,19 @@ int bite_exec_options_init(bite_exec_options* opts) {
     opts->screening = BITE_SCREEN_RIGOROUS;
     opts->threshold = d.screening.threshold;
     opts->buffer_bytes = static_cast<int64_t>(d.buffer_bytes);
-    opts->workspace_bytes_max = static_cast<int64_t>(d.workspace_bytes_max);
+  });
+}
+
+int bite_set_workspace_bytes_max(int64_t bytes) {
+  return guard([&] {
+    require(bytes >= 0, "workspace_bytes_max must be >= 0");
+    c_workspace_bytes_max() = static_cast<std::size_t>(bytes);
+  });
+}
+int bite_get_workspace_bytes_max(int64_t* bytes) {
+  return guard([&] {
+    require(bytes != nullptr, "bytes is NULL");
+    *bytes = static_cast<int64_t>(c_workspace_bytes_max());
   });
 }
 

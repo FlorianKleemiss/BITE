@@ -310,9 +310,16 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
       require_aux(a, "ThreeCenter");
       ThreadNeed t = cached(h.h, [&] { return probe([&] { (void)coulomb_3c_packed(env, *a.aux, o); }); });
       // DensityFitter::apply_inverse_root (src/drivers/density_fit.cpp): a block of bs rows of naux in the thread's
-      // buffer, and as much again outside it on the eigen path (the Q-slice b_tensor_pairs adds its batches there)
+      // buffer, and as much again outside it on the eigen path
       const std::size_t naux = a.aux->nbf(), bs = naux > 2048 ? 128 : 64;
       t.total += 2 * bs * naux;
+      if (a.q_slice) {
+        // the Q-slice b_tensor_pairs: two batch buffers per thread (integrals and transform), each at most
+        // kBatchDoubles = 2^17 doubles plus one pair block (largest nfunc^2 x naux), up to twice that after a resize
+        std::size_t d = 0;
+        for (std::size_t s = 0; s < orb.nshell(); ++s) d = std::max<std::size_t>(d, orb.shell(s).nfunc);
+        t.total += 4 * ((std::size_t{1} << 17) + d * d * naux);
+      }
       return t;
     }
     case Workload::ContractThreeCenter:

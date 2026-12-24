@@ -507,9 +507,10 @@ const double* batch_transform(const DensityFitter& df, const Basis& orb, std::sp
 }  // namespace
 
 namespace {
-drv::ThreadNeed b_tensor_need(const Basis& orb, const Basis& aux, const ExecOptions& exec) {
+drv::ThreadNeed b_tensor_need(const Basis& orb, const Basis& aux, const ExecOptions& exec, bool q_slice = false) {
   WorkspaceArgs a;
   a.aux = &aux;
+  a.q_slice = q_slice;
   return drv::thread_need(Workload::ThreeCenter, orb, exec, a);
 }
 }  // namespace
@@ -551,15 +552,10 @@ void DensityFitter::b_tensor_pairs(const Basis& orb, std::span<const ShellPair> 
   const size_t len = pair_blocks_size(orb, impl_->aux, pairs);  // also validates the list
   if (n == 0 || len == 0 || q0 == q1) return;
   drv::ctr::require_ptr(out, len / n * (q1 - q0), "output");
-  const drv::WorkspaceBudget budget(impl_->opt.exec, "bite::DensityFitter::b_tensor_pairs", [&] {
-    // plus the batch buffers T and R of each thread (Bufs, outside its ThreadState): at most kBatchDoubles and one
-    // pair block each, twice that after a doubling resize
-    drv::ThreadNeed t = b_tensor_need(orb, impl_->aux, impl_->opt.exec);
-    size_t d = 0;
-    for (size_t s = 0; s < orb.nshell(); ++s) d = std::max<size_t>(d, orb.shell(s).nfunc);
-    t.total += 4 * (kBatchDoubles + d * d * n);
-    return t;
-  });
+  // the estimate includes the batch buffers T and R of each thread (Bufs, outside its ThreadState; WorkspaceArgs::q_slice)
+  static_assert(kBatchDoubles == size_t{1} << 17, "src/drivers/workspace.cpp assumes this batch size");
+  const drv::WorkspaceBudget budget(impl_->opt.exec, "bite::DensityFitter::b_tensor_pairs",
+                                    [&] { return b_tensor_need(orb, impl_->aux, impl_->opt.exec, true); });
   const Plan pl = plan_batches(orb, pairs, n);
   std::atomic<bool> failed{false};
   run_batches(pl.pb.size() - 1, impl_->opt.exec.nthreads, failed, [&](size_t b, Bufs& bufs) {

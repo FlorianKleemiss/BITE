@@ -156,8 +156,16 @@ inline void check_results(const void* results, int64_t nresults, std::size_t nee
                                           " entries required, capacity is " + std::to_string(nresults));
 }
 
+/// bite_set_workspace_bytes_max: the cap of the C calls of this thread (bite_exec_options has no such field; its
+/// layout is fixed, see the static_asserts in capi.cpp).
+inline std::size_t& c_workspace_bytes_max() {
+  static thread_local std::size_t cap = 0;
+  return cap;
+}
+
 inline bite::ExecOptions exec_of(const bite_exec_options* o) {
   bite::ExecOptions r;
+  r.workspace_bytes_max = c_workspace_bytes_max();
   if (!o) return r;
   r.nthreads = o->nthreads;
   r.omega = o->omega;
@@ -173,8 +181,7 @@ inline bite::ExecOptions exec_of(const bite_exec_options* o) {
   }
   if (o->buffer_bytes < 0) fail(BITE_ERR_INVALID_ARGUMENT, "buffer_bytes must be >= 0");
   r.buffer_bytes = static_cast<std::size_t>(o->buffer_bytes);
-  if (o->workspace_bytes_max < 0) fail(BITE_ERR_INVALID_ARGUMENT, "workspace_bytes_max must be >= 0");
-  r.workspace_bytes_max = static_cast<std::size_t>(o->workspace_bytes_max);
+  r.workspace_bytes_max = c_workspace_bytes_max();
   return r;
 }
 

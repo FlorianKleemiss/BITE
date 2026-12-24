@@ -150,8 +150,9 @@ struct ExecOptions {
   /// buffers every thread holds (what workspace_bytes() estimates; not the output, not the per-call buffers that
   /// buffer_bytes caps, not the shell-pair tables). 0 (default): no cap, no effect. With a cap the drivers listed at
   /// workspace_bytes() run on at most floor(cap / one thread's estimate) threads -- results are bit-identical for
-  /// every thread count, so only the time changes -- and every thread holds at most cap / threads bytes; a cap below
-  /// one thread's need throws workspace_limit_error before any work. Other drivers ignore it.
+  /// every thread count, so only the time changes -- and every thread starts from fresh scratch and holds at most
+  /// cap / threads bytes; a cap below one thread's need throws workspace_limit_error before any work and before the
+  /// output is touched. Other drivers ignore it. C ABI: bite_set_workspace_bytes_max (not a bite_exec_options field).
   std::size_t workspace_bytes_max = 0;
 };
 
@@ -309,6 +310,7 @@ struct WorkspaceArgs {
   std::size_t ndens = 1;                ///< densities / coefficient vectors (BuildJK, ContractThreeCenter)
   int deriv = 0;                        ///< AOValues: derivative order 0..3
   bool gradient = false;                ///< PointPotential: also the gradient driver
+  bool q_slice = false;                 ///< ThreeCenter: the Q-slice DensityFitter::b_tensor_pairs (its batch buffers)
   std::array<std::size_t, 4> nmo{};     ///< MoEri: columns of c1..c4 (mo_eri_half: nmo1 = 0)
 };
 
@@ -319,14 +321,15 @@ struct WorkspaceArgs {
 /// The estimate runs the entry point once on one thread for a small basis of envelope shells (per angular momentum
 /// the most primitives and contractions of orb, on two centres; the full auxiliary basis) and records the high-water
 /// marks of the workspaces and buffers, then adds the parts that grow with nbf / naux / nmo (mo_eri, ao_values, the
-/// row buffers). It is an upper bound of the high-water mark of every thread in the bases measured (docs/guide.md,
-/// section 11.2, gives the ratios); what a thread holds without a cap may be up to about twice its high-water mark
-/// (the workspaces double when they grow; capped calls reserve the estimate in one block instead). Results are cached per
-/// basis content and options (a few ms to a second for the first call of a basis with g functions).
-/// workspace_bytes_max is honoured by BuildJK, ThreeCenter, ContractThreeCenter (Coulomb metric), Coulomb4cHessian,
-/// PointPotential (not the Hessians) and MoEri; the Q-slice b_tensor_pairs adds its batch buffers, 2 x (2^17 + one pair
-/// block) doubles per thread, to its own need. Throws std::invalid_argument for a missing args.aux where it is
-/// required, a bad deriv or workload.
+/// row buffers). A call capped at the estimate runs within it (capped calls reserve the arena estimate in one block and
+/// size their buffers exactly); uncapped, a thread's vectors and arenas grow by doubling, so what it holds or even its
+/// high-water mark may exceed the estimate a little (docs/guide.md, section 11.2, gives the ratios). Results are cached
+/// per basis content and options; the first call of a basis runs the probe single-threaded: milliseconds for d
+/// functions, about a second for g, and with i functions (cc-pV6Z) up to about 30 s for Coulomb4cHessian, 5 s for
+/// MoEri, 2 s for BuildJK. workspace_bytes_max is honoured by BuildJK, ThreeCenter (args.q_slice for the Q-slice
+/// b_tensor_pairs, which adds 4 x (2^17 + one pair block of naux) doubles per thread for its batch buffers),
+/// ContractThreeCenter (Coulomb metric), Coulomb4cHessian, PointPotential (not the Hessians) and MoEri. Throws
+/// std::invalid_argument for a missing args.aux where it is required, a bad deriv or workload.
 std::size_t workspace_bytes(Workload what, const Basis& orb, const ExecOptions& opt = {}, const WorkspaceArgs& args = {});
 
 }  // namespace bite
