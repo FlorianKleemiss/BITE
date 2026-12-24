@@ -4,8 +4,8 @@
 // perturbations) and decane def2-SVP. Densities: vo trials X = Cv U Co^T + Co U^T Cv^T of the converged RHF orbitals
 // (buildjk_conv::density) with U_ai = r / (e_a - e_i), r uniform in [-1, 1) from a fixed seed per trial, each scaled
 // to max|X| = 1 as DUSK's mo_response does; cached as buildjk_multi_<system>.bin in $BITE_BENCH_CACHE.
-//   "build_jk multi @<nt>t <sys> nd=<k> multi":   one build_jk call with the k densities (k = 1, 2, 3, 9, 24, 69)
-//   "build_jk multi @<nt>t <sys> nd=<k> singles": k calls with one density each (the same densities)
+//   "build_jk multi @<nt>t <sys> nd=<k>":   one build_jk call with the k densities (k = 1, 2, 3, 9, 24, 69)
+//   "build_jk singles @<nt>t <sys> nd=<k>": k calls with one density each (the same densities)
 // Warm-up call, then best / median of up to 5 (at least 2; no new repetition after 20 s). FNV-1a hashes of J and K of
 // all k densities are printed (equal hashes between builds / thread counts = identical bits).
 // "build_jk multi accuracy <sys>" (nd = 69, 16 threads unless stated): per density max |X_multi - X_single| for
@@ -116,7 +116,7 @@ void scf_cases_buildjk_multi(Ctx& c) {
   const int nts[] = {1, 16, 48};
   auto selected = [&](const std::string& name) { return ("scf/" + name).find(c.opt.filter) != std::string::npos; };
   auto case_name = [](int nt, const Sys& s, std::size_t nd, bool multi) {
-    return "build_jk multi @" + std::to_string(nt) + "t " + s.label + " nd=" + std::to_string(nd) + (multi ? " multi" : " singles");
+    return std::string(multi ? "build_jk multi @" : "build_jk singles @") + std::to_string(nt) + "t " + s.label + " nd=" + std::to_string(nd);
   };
   for (const Sys& s : systems) {
     bool any = false;
