@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "core/isa.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/overlap_pair.hpp"
 #include "integrals/simd_exp.hpp"
@@ -473,8 +474,16 @@ void pass2_hess(const Ctx& x, Workspace& ws) {
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void one_body_gh(int kind, const ShellView& a, const ShellView& b, const double* origin, int order, Angular ang,
+                 Workspace& ws, double* out);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void one_body_gh(int kind, const ShellView& a, const ShellView& b, const double* origin, int order, Angular ang,
                  Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(one_body_gh(kind, a, b, origin, order, ang, ws, out));
   check_l(a);
   check_l(b);
   if (kind != kMultipole) order = 0;
@@ -642,4 +651,5 @@ void one_body_gh(int kind, const ShellView& a, const ShellView& b, const double*
   }
 }
 
+BITE_ISA_END
 }  // namespace bite::kernel

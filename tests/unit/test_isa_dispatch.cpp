@@ -1,0 +1,139 @@
+// Run-time AVX2 + FMA dispatch of the integral kernels (src/core/isa.hpp). In a portable x86-64 build with the
+// copies compiled in and a CPU that has AVX2 + FMA: every driver below is computed with the baseline kernels
+// (isa::set_mode(0), the test hook) and with the AVX2 copies (set_mode(1)); the two agree to 1e-12 relative to the
+// largest element, each mode is deterministic (a second run is bit-identical) and build_jk / coulomb_4c_gradient give
+// the same bits for 1 and 3 threads in each mode. Other builds and CPUs: only the bookkeeping is checked. The
+// instruction-level checks (no VEX code outside the avx2 namespace and the copies) are the ctest entry
+// unit.isa_dispatch_objs (tests/isa_dispatch_objs.sh).
+#include <doctest.h>
+
+#include <cstddef>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "bite/bite.hpp"
+#include "common/contracted.hpp"
+#include "common/molecules.hpp"
+#include "core/isa.hpp"
+#include "math/boys_simd.hpp"
+
+using namespace bite;
+using namespace bite::testing;
+
+namespace {
+
+struct ModeReset {
+  ~ModeReset() { isa::set_mode(-1); }
+};
+
+bool same_bits(const Vec& a, const Vec& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+}
+
+ExecOptions threads(int n, double omega = 0.0) {
+  ExecOptions o;
+  o.nthreads = n;
+  o.omega = omega;
+  return o;
+}
+
+}  // namespace
+
+TEST_CASE("isa dispatch: mode switch and bookkeeping") {
+  ModeReset reset;
+  CHECK(isa::set_mode(0) == 0);
+  CHECK(isa::active() == 0);
+  const int a = isa::set_mode(-1);
+  CHECK((a == 0 || a == 1));
+  if (!isa::avx2_compiled()) {
+    CHECK(a == 0);
+    CHECK(isa::set_mode(1) == 0);
+    MESSAGE("AVX2 copies not compiled in (x86-64-v3 / native build, BITE_AVX2_DISPATCH=OFF or not clang x86-64)");
+    return;
+  }
+  if (isa::set_mode(1) == 1) {
+    CHECK(math::boys_simd_width() == 4);  // the AVX2 copy of boys_simd.cpp answers
+    CHECK(isa::set_mode(0) == 0);
+    CHECK(math::boys_simd_width() == 2);  // the SSE2 baseline
+  } else {
+    MESSAGE("this CPU / OS lacks AVX2 + FMA: the baseline kernels run");
+  }
+}
+
+TEST_CASE("isa dispatch: AVX2 + FMA copies against the baseline kernels") {
+  ModeReset reset;
+  if (!isa::avx2_compiled() || isa::set_mode(1) != 1) {
+    MESSAGE("no AVX2 copies or no AVX2 + FMA on this CPU: nothing to compare");
+    return;
+  }
+  const auto atoms = water();
+  const Basis orb = load_basis(atoms, "def2-svp");
+  const Basis aux = load_basis(atoms, "def2-universal-jkfit");
+  const std::size_t nb = orb.nbf(), nb2 = nb * nb;
+  const int natom = static_cast<int>(atoms.size());
+  const Vec D = core_density(orb, atoms);
+  const Vec c(aux.nbf(), 0.01);
+  struct Case {
+    std::string name;
+    std::function<Vec(int)> run;  // argument: thread count
+    bool thread_bits;             // documented bit-identical for every thread count
+  };
+  const std::vector<Case> cases = {
+      {"coulomb_4c", [&](int nt) { return coulomb_4c(orb, threads(nt)); }, false},
+      {"coulomb_3c_packed", [&](int nt) { return coulomb_3c_packed(orb, aux, threads(nt)); }, false},
+      {"coulomb_3c_packed erf", [&](int nt) { return coulomb_3c_packed(orb, aux, threads(nt, 0.4)); }, false},
+      {"coulomb_3c_packed erfc", [&](int nt) { return coulomb_3c_packed(orb, aux, threads(nt, -0.4)); }, false},
+      {"coulomb_2c", [&](int nt) { return coulomb_2c(aux, threads(nt)); }, false},
+      {"overlap_3c", [&](int nt) { return overlap_3c(orb, aux, threads(nt)); }, false},
+      {"overlap + kinetic",
+       [&](int nt) {
+         Vec s = overlap(orb, threads(nt)), t = kinetic(orb, threads(nt));
+         s.insert(s.end(), t.begin(), t.end());
+         return s;
+       },
+       false},
+      {"build_jk",
+       [&](int nt) {
+         Vec jk(2 * nb2);
+         build_jk(orb, 1, D.data(), jk.data(), jk.data() + nb2, threads(nt));
+         return jk;
+       },
+       true},
+      {"coulomb_4c_gradient",
+       [&](int nt) {
+         const double cj = 2.0, ck = -1.0;
+         Vec g(3 * natom);
+         coulomb_4c_gradient(orb, 1, D.data(), D.data(), &cj, &ck, natom, g.data(), threads(nt));
+         return g;
+       },
+       true},
+      {"coulomb_3c_gradient",
+       [&](int nt) {
+         Vec g(3 * natom);
+         coulomb_3c_gradient(orb, aux, D.data(), c.data(), natom, g.data(), threads(nt));
+         return g;
+       },
+       false},
+      {"coulomb_2c_deriv", [&](int nt) { return coulomb_2c_deriv(aux, threads(nt)); }, false},
+  };
+  int identical = 0;
+  for (const Case& k : cases) {
+    CAPTURE(k.name);
+    REQUIRE(isa::set_mode(0) == 0);
+    const Vec base = k.run(1);
+    REQUIRE(same_bits(base, k.run(1)));
+    REQUIRE(isa::set_mode(1) == 1);
+    const Vec avx = k.run(1);
+    REQUIRE(same_bits(avx, k.run(1)));
+    CHECK(rel_err(avx, base) <= 1e-12);
+    identical += same_bits(avx, base) ? 1 : 0;
+    if (k.thread_bits) {
+      CHECK(same_bits(avx, k.run(3)));
+      REQUIRE(isa::set_mode(0) == 0);
+      CHECK(same_bits(base, k.run(3)));
+    }
+  }
+  MESSAGE(identical << " of " << cases.size() << " results bit-identical between the baseline and the AVX2 copies");
+}

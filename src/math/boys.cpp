@@ -22,6 +22,9 @@
 #include "math/boys.hpp"
 
 #include <cmath>
+#include <new>
+
+#include "core/isa.hpp"
 
 namespace bite::math {
 namespace {
@@ -38,7 +41,7 @@ static_assert(boys_switch_T(boys_max_m) * kInvH + 0.5 < kPoints - 1, "grid must 
 // Multiply-add: a single rounding where the hardware has FMA, plain otherwise (used only where
 // the second rounding is harmless).
 inline double fmadd(double a, double b, double c) noexcept {
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__aarch64__) || defined(_M_ARM64)
+#if BITE_ISA_HW_FMA
   return std::fma(a, b, c);
 #else
   return a * b + c;
@@ -124,10 +127,18 @@ struct Table {
   }
 };
 
+#if defined(BITE_ISA_AVX2_TU)
+// The AVX2 + FMA copy (core/isa.hpp) reads the table of the baseline copy (one table per process; it is built by
+// double-double arithmetic with exact std::fma, so both copies would compute the same bits anyway).
+const Table& table() noexcept {
+  return *std::launder(reinterpret_cast<const Table*>(detail::boys_table_view().data));
+}
+#else
 const Table& table() noexcept {
   static const Table t;  // thread-safe one-time initialisation
   return t;
 }
+#endif
 
 // Switch points as a table (avoids recomputing the formula per call).
 struct Switch {
@@ -188,19 +199,34 @@ inline void boys_one(const Table& tab, int mmax, double T, double* F, std::size_
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void boys(int mmax, double T, double* F) noexcept;
+void boys_batch(int mmax, const double* T, std::size_t n, double* F) noexcept;
+}  // namespace avx2
+#endif
+#if !defined(BITE_ISA_AVX2_TU)
 detail::BoysTableView detail::boys_table_view() noexcept {
   static_assert(detail::boys_taylor_terms == kTerms, "table layout shared with boys_simd.cpp");
+  static_assert(sizeof(Table) == sizeof(double) * kPoints * kCols, "table() of the AVX2 copy reads it as a Table");
   const Table& t = table();
   return BoysTableView{&t.v[0][0], kPoints, kCols, kH};
 }
+#endif
 
-void boys(int mmax, double T, double* F) noexcept { boys_one(table(), mmax, T, F, 1); }
+BITE_ISA_BEGIN
+void boys(int mmax, double T, double* F) noexcept {
+  BITE_ISA_TRY_AVX2(boys(mmax, T, F));
+  boys_one(table(), mmax, T, F, 1);
+}
 
 void boys_batch(int mmax, const double* T, std::size_t n, double* F) noexcept {
+  BITE_ISA_TRY_AVX2(boys_batch(mmax, T, n, F));
   // Plain loop over the shared kernel; a SIMD version (gather from the table rows, masked
   // large-T branch) can replace this without changing the interface.
   const Table& tab = table();
   for (std::size_t i = 0; i < n; ++i) boys_one(tab, mmax, T[i], F + i, n);
 }
 
+BITE_ISA_END
 }  // namespace bite::math

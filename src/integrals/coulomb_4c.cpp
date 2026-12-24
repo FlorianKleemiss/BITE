@@ -47,6 +47,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "core/isa.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/pair_data.hpp"
 #include "math/boys.hpp"
@@ -982,29 +983,48 @@ void check_l(const ShellView& s) {
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void coulomb_4c(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws, double* out,
+                double threshold, double scale);
+void contract_coulomb_4c_deriv(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
+                              const double* weights, int ncomp, bool bra, double* out);
+void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
+                                const double* weights, int ncomp_bra, int ncomp_ket, double* out);
+void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag);
+void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
+                Angular ang, Workspace& ws, double* out);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void coulomb_4c(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws, double* out,
                 double threshold, double scale) {
+  BITE_ISA_TRY_AVX2(coulomb_4c(ab, cd, omega, ws, out, threshold, scale));
   coulomb_4c_core(ab, cd, omega, threshold, ws, out, nullptr, 0, false, 0, scale);
 }
 
 void contract_coulomb_4c_deriv(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
                               const double* weights, int ncomp, bool bra, double* out) {
+  BITE_ISA_TRY_AVX2(contract_coulomb_4c_deriv(ab, cd, omega, ws, weights, ncomp, bra, out));
   coulomb_4c_core(ab, cd, omega, kQuartetThreshold, ws, out, weights, ncomp, bra);
 }
 
 void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
                                 const double* weights, int ncomp_bra, int ncomp_ket, double* out) {
+  BITE_ISA_TRY_AVX2(contract_coulomb_4c_deriv2(ab, cd, omega, ws, weights, ncomp_bra, ncomp_ket, out));
   if (ncomp_bra < 1 || ncomp_ket < 1 || ab.nrows % ncomp_bra != 0 || cd.nrows % ncomp_ket != 0)
     throw std::invalid_argument("bite::kernel::contract_coulomb_4c_deriv2: rows are not a multiple of the components");
   coulomb_4c_core(ab, cd, omega, kQuartetThreshold, ws, out, weights, ncomp_bra, true, ncomp_ket);
 }
 
 void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag) {
+  BITE_ISA_TRY_AVX2(coulomb_4c_diag(ab, omega, ws, diag));
   coulomb_4c_diag_core(ab, omega, ws, diag);
 }
 
 void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
                 Angular ang, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_4c(a, b, c, d, omega, ang, ws, out));
   check_l(a);
   check_l(b);
   check_l(c);
@@ -1017,4 +1037,5 @@ void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, cons
   coulomb_4c_core(ab, cd, omega, kQuartetThreshold, ws, out);
 }
 
+BITE_ISA_END
 }  // namespace bite::kernel

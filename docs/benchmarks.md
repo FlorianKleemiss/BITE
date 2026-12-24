@@ -2471,3 +2471,36 @@ copy (`audit/w52/i52/scripts/ab.sh`, new side with `NEW_ARCH` / `NEW_XF` env) bu
   geometric mean **0.981**, per case 0.970 [0.967, 0.973] to 0.988 [0.984, 0.991]; 5 faster, 0 slower, 2 no difference
   (4c water cc-pVTZ, 4c water def2-SVP). So the parent's `-mavx2 -mfma` recovers the whole speed: 4-wide AVX2 and FMA are what matters. The 2 % in favour of the new side is not explained by missing features (that side has fewer BMI/F16C instructions, not more); it is a small effect, probably code layout or scheduling of a build without the `x86-64-v3` tuning, and was not investigated. `-march=x86-64-v3` is not needed for speed when the parent already sets AVX2/FMA.
 - build_jk (scf suite) was not measured. Not measured here: results of the two ISA settings differ in the last digits.
+
+### Issue #52 follow-up i52b: run-time AVX2 + FMA dispatch in portable builds (2026-12-24)
+
+`BITE_AVX2_DISPATCH` (default `ON`, clang, x86-64, `BITE_ARCH=portable`): twelve kernel sources compiled a second time
+as AVX2 + FMA copies, chosen once per process by CPUID / XCR0 (`docs/implementation.md`, build section). Chosen by a
+gperftools profile of portable against x86-64-v3 (`bench/20261224-045947-prof-i52b-survey`, samples per compile unit:
+coulomb_4c, coulomb_3c_batch, boys_simd, hermite_scaled_batch, overlap_3c, deriv_fast_coulomb, coulomb_2c3c, boys,
+one_body_gh, hermite_box hold the gap; boys / hermite_box / coulomb_2c3c also fix the bits through their scalar FMA).
+
+One Slurm job, three builds of the same tree (899a0d7 + this change; MKL + Intel OpenMP, clang 22.1.8, Release):
+`x86-64-v3` (v3), portable with `BITE_AVX2_DISPATCH=OFF` (pnd), portable with the dispatch (pd). Xeon Platinum 8160
+(AVX-512 node AKL005, shared, 16 cpus, pinned), n = 12 interleaved rounds (side order rotating), per round
+`--suite 3c,4c` (the issue #52 cases), `--suite scf --filter "build_jk nonsymmetric_k benzene/def2-SVP"` and
+`--suite deriv --filter benzene/def2-SVP` (`bench/20261224-052854-i52b-dispatch`, summaries in `v3-vs-pd/` and
+`pnd-vs-pd/`). Ratios pd / reference, geometric mean of the paired per-round ratios with 95 % interval:
+
+- pd / v3: all 30 cases 0.995 (13 faster, 5 slower, 12 no difference). Issue #52 cases 0.992 (0.985 [0.984, 0.987]
+  4c benzene to 0.998 [0.990, 1.006] 3c water); build_jk 0.988 [0.980, 0.997] / 0.989 [0.979, 0.999] at 1 / 8
+  threads; deriv suite 0.997 (0.973 [0.956, 0.991] nuclear @8t to 1.018 [0.973, 1.064] overlap_deriv @8t; slower
+  beyond the interval: coulomb_3c @8t and coulomb_3c_gradient @8t 1.010, int1e_ipkin 1.005, int3c2e_ip1 / ip2 1.004 /
+  1.003). So a portable build on an AVX2 CPU runs at x86-64-v3 speed (the dispatch costs a flag load and a tail jump
+  per kernel call).
+- pd / pnd: all 30 cases 0.755 (28 faster, 2 no difference). Issue #52 cases 0.670 (0.536 [0.536, 0.537] 4c water
+  cc-pVTZ to 0.839 [0.835, 0.844] 3c benzene `<abP>`), i.e. pnd / v3 about 1.49 as in the issue #52 entry; build_jk
+  0.669 [0.663, 0.675] / 0.674 [0.670, 0.677]; coulomb_4c_gradient 0.530 [0.527, 0.533] / 0.540 [0.538, 0.541];
+  deriv suite 0.795.
+- Bits (`scratch/w52-i52b/bits`, OpenMP off, 1 thread): 14 driver results (coulomb_4c water def2-SVP / cc-pVTZ / erfc,
+  coulomb_3c_packed benzene + jkfit with 1/r, erf, erfc, coulomb_2c, overlap_3c, overlap + kinetic, build_jk,
+  coulomb_4c_gradient, coulomb_3c_gradient, coulomb_2c_deriv, coulomb_3c_deriv_orb) memcmp-equal between the v3
+  build and the portable build with the dispatch on this CPU; the portable build with `BITE_ISA=baseline` differs in
+  8 % to 47 % of the values, at most 2.9e-16 of the largest element.
+- Code: `libbite.a` text 6.66 MB (pnd) -> 7.89 MB (pd), +1.22 MB (+18 %); v3 5.90 MB. The x86-64-v3 objects of the
+  twelve sources are instruction for instruction those of #52 (no dispatch code in AVX2 builds).

@@ -17,6 +17,7 @@
 
 #include <cstddef>
 
+#include "core/isa.hpp"
 #include "md/hermite.hpp"
 
 namespace bite::md {
@@ -35,6 +36,7 @@ inline constexpr int box_max_L = 40;
 /// Hermite integrals in box layout: R[box_index(L,t,u,v)] = R^0_{tuv} for the seeds s_0..s_L and
 /// the distance vector PC = P - C. R and scratch each hold nherm(L) doubles and must not alias.
 /// (Small L dispatch to fully unrolled instantiations.)
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void hermite_r_box(int L, const double* seeds, const double* PC, double* R, double* scratch) noexcept;
 
 /// 1-D Hermite expansion coefficients from precomputed pair quantities, md::hermite_e_1d layout
@@ -53,5 +55,6 @@ void hermite_seeds_scaled(int L, double alpha, double R2, double omega, double s
 /// scale[i]) bit for bit (math::boys_erfc_batch lanes equal the scalar call), but vectorised across items.
 void hermite_seeds_scaled_erfc_batch(int L, std::size_t n, const double* alpha, const double* R2, double omega,
                                      const double* scale, double* g, std::size_t ldg) noexcept;
+BITE_ISA_END
 
 }  // namespace bite::md

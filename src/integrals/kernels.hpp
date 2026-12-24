@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "bite/basis.hpp"
+#include "core/isa.hpp"
 #include "integrals/overlap_pair.hpp"
 #include "integrals/pair_data.hpp"
 #include "integrals/workspace.hpp"
@@ -59,6 +60,7 @@ void multipole(const ShellView& a, const ShellView& b, const double origin[3], i
                Workspace& ws, double* out);
 
 /// (a|b) two-centre Coulomb                            out[a][b]
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void coulomb_2c(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws, double* out);
 
 /// (ab|c) three-centre Coulomb                         out[a][b][c]
@@ -120,6 +122,7 @@ void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh,
 void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc,
                      std::span<const ShellPairData* const> cs, const std::size_t* col_off, double omega, Workspace& ws,
                      double* Vh, std::size_t ldh, double* Jrow);
+BITE_ISA_END
 
 /// The auxiliary shells of many J-engine calls in compact form, built once (make_jaux_set): the overloads
 /// below read the per-shell and per-primitive data of the auxiliary shells from contiguous arrays instead of
@@ -136,6 +139,7 @@ struct JAuxSet {
   std::vector<double> q0;                 ///< p[0] of every shell
   std::size_t size() const noexcept { return cs.size(); }
 };
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 JAuxSet make_jaux_set(std::span<const ShellPairData* const> cs, std::span<const std::size_t> col_off);
 /// coulomb_3c_jdens / coulomb_3c_jpot for the shells sel[0..n) of set (indices into it): the same results as the
 /// list overloads with the list set.cs[sel[i]] and offsets set.col[sel[i]] (bit-identical).
@@ -145,6 +149,7 @@ void coulomb_3c_jdens(const ShellPairData& ab, std::size_t nd, const double* Dh,
 void coulomb_3c_jpot(const ShellPairData& ab, std::size_t nd, const double* coef, std::size_t ldc, const JAuxSet& set,
                      std::span<const std::uint32_t> sel, double omega, Workspace& ws, double* Vh, std::size_t ldh,
                      double* Jrow);
+BITE_ISA_END
 /// The coefficients of coulomb_3c_jpot folded into the ket-table groups of every batched shell of a JAuxSet,
 /// once per coefficient set instead of once per (bra pair, auxiliary shell): v[d*ld + off[t] + g] =
 /// sum_e Int_e coef[d*ldc + set.col[t] + f_e] over the entries of degree group g (all j, table order) of
@@ -154,6 +159,7 @@ struct JCoefFold {
   std::vector<std::size_t> off;  ///< set.size() + 1 entries
   std::vector<double> v;
 };
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 JCoefFold fold_jcoef(const JAuxSet& set, std::size_t nd, const double* coef, std::size_t ldc);
 /// coulomb_3c_jpot (JAuxSet overload) reading the batched shells' coefficients from fold (built by fold_jcoef
 /// from the same set, coef and ldc, nd <= fold.nd): bit-identical to it; coef is still read by the AO-block route.
@@ -173,6 +179,7 @@ void overlap_3c(const OverlapPairData& ab, const ShellView& c, Workspace& ws, do
 void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, Workspace& ws, double* out);
 /// List form with auxiliary shell columns packed in order, written into out[a*b][ld].
 void overlap_3c(const OverlapPairData& ab, std::span<const ShellView> cs, std::size_t ld, Workspace& ws, double* out);
+BITE_ISA_END
 
 /// Default relative primitive-quartet screening threshold of coulomb_4c (see coulomb_4c.cpp): quartet
 /// (k, l) is skipped if bound_k bound_l sqrt(alpha_kl) < threshold * max over all (k, l).
@@ -180,6 +187,7 @@ inline constexpr double kQuartetThreshold = 1e-18;
 /// (ab|cd) for two prebuilt two-centre pairs (make_shell_pair_data)   out[a][b][c][d]
 /// threshold: relative primitive-quartet screening threshold (0 = no quartet screening).
 /// scale: out = scale * (ab|cd) (one multiplication per element after the integral; exact for powers of two).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void coulomb_4c(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws, double* out,
                 double threshold = kQuartetThreshold, double scale = 1.0);
 /// Reduce a derivative quartet against the undifferentiated Cartesian or spherical pair weights [ab][cd].
@@ -197,6 +205,7 @@ void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd
 /// (coulomb_4c.cpp; exploits bra = ket: half the primitive quartets and no outer product; no primitive-
 /// quartet screening). Equal to the diagonal of coulomb_4c(ab, ab, omega, ws, out, 0.0) up to rounding.
 void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag);
+BITE_ISA_END
 
 /// Number of multipole components of a given order: (order+1)(order+2)/2.
 constexpr int multipole_ncomp(int order) noexcept { return (order + 1) * (order + 2) / 2; }
