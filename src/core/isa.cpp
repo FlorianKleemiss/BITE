@@ -18,8 +18,12 @@ std::atomic<int> g_mode{-1};  // test hook: -1 automatic, 0 baseline, 1 AVX2 cop
 
 #if BITE_ISA_DISPATCH
 int cpu_avx2() noexcept {
-  // bite_cpu_missing_features: CPUID leaves 1 / 7 and XGETBV (AVX2 and FMA count only if the OS saves the ymm state)
-  static const int has = bite_cpu_missing_features(BITE_CPU_AVX | BITE_CPU_AVX2 | BITE_CPU_FMA) == 0 ? 1 : 0;
+  // bite_cpu_missing_isa: CPUID and XGETBV (AVX2 and FMA count only if the OS saves the ymm state)
+  static const int has = [] {
+    unsigned char req[BITE_ISA_COUNT] = {}, miss[BITE_ISA_COUNT];
+    req[BITE_ISA_AVX] = req[BITE_ISA_AVX2] = req[BITE_ISA_FMA] = 1;
+    return bite_cpu_missing_isa(req, miss) == 0 ? 1 : 0;
+  }();
   return has;
 }
 int env_baseline() noexcept {

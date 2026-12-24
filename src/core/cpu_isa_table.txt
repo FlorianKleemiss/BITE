@@ -1,0 +1,95 @@
+# ISA extensions a compiler may use for some -march / parent flag, and how the load-time guard checks them.
+# Single source of truth: cmake/CpuIsa.cmake generates cpu_isa_detect.inc (CPUID test per extension, used by
+# cpu_guard.cpp) and cpu_isa_compiled.inc (what the build flags enable, from the compiler macros, used by
+# cpu_features.cpp) from it, and tests/cpu_isa_table.cmake checks, for a list of -march values, that every ISA macro
+# the compiler defines is listed here (a new -march or compiler cannot silently add an unchecked extension).
+#
+#   check  NAME  macro[,macro...]  leaf  subleaf  reg  bit  xcr0
+#       leaf/subleaf: CPUID input; reg: EAX|EBX|ECX|EDX; bit: 0..31;
+#       xcr0: 0 = no OS state needed, 1 = ymm state (XCR0 & 0x6), 2 = ymm + opmask/zmm (& 0xE6), 3 = AMX tile (& 0x60000)
+#   ignore  macro[,macro...]  reason        (defined by the compiler, but never emitted for ordinary code: privileged,
+#                                            intrinsic-only and hidden by hypervisors / microcode, or an alias)
+#
+# SSE / base
+check SSE3      __SSE3__                                        1           0 ECX  0 0
+check SSSE3     __SSSE3__                                       1           0 ECX  9 0
+check SSE4_1    __SSE4_1__                                      1           0 ECX 19 0
+check SSE4_2    __SSE4_2__,__CRC32__                            1           0 ECX 20 0
+check POPCNT    __POPCNT__                                      1           0 ECX 23 0
+check CX16      __CX16__,__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16    1           0 ECX 13 0
+check SAHF      __LAHF_SAHF__                                   0x80000001  0 ECX  0 0
+check PCLMUL    __PCLMUL__                                      1           0 ECX  1 0
+check AES       __AES__                                         1           0 ECX 25 0
+check XSAVE     __XSAVE__                                       1           0 ECX 26 0
+check RDRND     __RDRND__                                       1           0 ECX 30 0
+check MOVBE     __MOVBE__                                       1           0 ECX 22 0
+check SSE4A     __SSE4A__                                       0x80000001  0 ECX  6 0
+check PRFCHW    __PRFCHW__                                      0x80000001  0 ECX  8 0
+check LZCNT     __LZCNT__                                       0x80000001  0 ECX  5 0
+check BMI1      __BMI__                                         7           0 EBX  3 0
+check BMI2      __BMI2__                                        7           0 EBX  8 0
+check FSGSBASE  __FSGSBASE__                                    7           0 EBX  0 0
+check RDSEED    __RDSEED__                                      7           0 EBX 18 0
+check ADX       __ADX__                                         7           0 EBX 19 0
+check CLFLUSHOPT __CLFLUSHOPT__                                 7           0 EBX 23 0
+check CLWB      __CLWB__                                        7           0 EBX 24 0
+check SHA       __SHA__                                         7           0 EBX 29 0
+check GFNI      __GFNI__                                        7           0 ECX  8 0
+check RDPID     __RDPID__                                       7           0 ECX 22 0
+check WAITPKG   __WAITPKG__                                     7           0 ECX  5 0
+check CLDEMOTE  __CLDEMOTE__                                    7           0 ECX 25 0
+check MOVDIRI   __MOVDIRI__                                     7           0 ECX 27 0
+check MOVDIR64B __MOVDIR64B__                                   7           0 ECX 28 0
+check SERIALIZE __SERIALIZE__                                   7           0 EDX 14 0
+check XSAVEOPT  __XSAVEOPT__                                    0xD         1 EAX  0 0
+check XSAVEC    __XSAVEC__                                      0xD         1 EAX  1 0
+check XSAVES    __XSAVES__                                      0xD         1 EAX  3 0
+# AVX state (ymm)
+check AVX       __AVX__                                         1           0 ECX 28 1
+check FMA       __FMA__                                         1           0 ECX 12 1
+check F16C      __F16C__                                        1           0 ECX 29 1
+check XOP       __XOP__                                         0x80000001  0 ECX 11 1
+check FMA4      __FMA4__                                        0x80000001  0 ECX 16 1
+check TBM       __TBM__                                         0x80000001  0 ECX 21 0
+check AVX2      __AVX2__                                        7           0 EBX  5 1
+check VAES      __VAES__                                        7           0 ECX  9 1
+check VPCLMULQDQ __VPCLMULQDQ__                                 7           0 ECX 10 1
+check AVXVNNI   __AVXVNNI__                                     7           1 EAX  4 1
+# AVX-512 state (opmask + zmm)
+check AVX512F   __AVX512F__                                     7           0 EBX 16 2
+check AVX512DQ  __AVX512DQ__                                    7           0 EBX 17 2
+check AVX512IFMA __AVX512IFMA__                                 7           0 EBX 21 2
+check AVX512CD  __AVX512CD__                                    7           0 EBX 28 2
+check AVX512BW  __AVX512BW__                                    7           0 EBX 30 2
+check AVX512VL  __AVX512VL__                                    7           0 EBX 31 2
+check AVX512VBMI __AVX512VBMI__                                 7           0 ECX  1 2
+check AVX512VBMI2 __AVX512VBMI2__                               7           0 ECX  6 2
+check AVX512VNNI __AVX512VNNI__                                 7           0 ECX 11 2
+check AVX512BITALG __AVX512BITALG__                             7           0 ECX 12 2
+check AVX512VPOPCNTDQ __AVX512VPOPCNTDQ__                       7           0 ECX 14 2
+check AVX512VP2INTERSECT __AVX512VP2INTERSECT__                 7           0 EDX  8 2
+check AVX512FP16 __AVX512FP16__                                 7           0 EDX 23 2
+check AVX512BF16 __AVX512BF16__                                 7           1 EAX  5 2
+# AMX
+check AMX_BF16  __AMX_BF16__                                    7           0 EDX 22 3
+check AMX_TILE  __AMX_TILE__                                    7           0 EDX 24 3
+check AMX_INT8  __AMX_INT8__                                    7           0 EDX 25 3
+#
+ignore __SGX__        privileged / enclave only, often disabled in firmware
+ignore __PCONFIG__    privileged
+ignore __INVPCID__    privileged
+ignore __WBNOINVD__   privileged
+ignore __HRESET__     privileged
+ignore __KL__         Key Locker, intrinsic only, needs OS support
+ignore __WIDEKL__     Key Locker, intrinsic only
+ignore __RDPRU__      AMD, intrinsic only
+ignore __MWAITX__     AMD, intrinsic only
+ignore __CLZERO__     AMD, intrinsic only
+ignore __PTWRITE__    intrinsic only, hidden by hypervisors
+ignore __ENQCMD__     intrinsic only
+ignore __TSXLDTRK__   intrinsic only
+ignore __RTM__        hidden by TSX-disabling microcode, never emitted without intrinsics
+ignore __HLE__        same as RTM
+ignore __PKU__        needs OSPKE, WRPKRU only via intrinsics
+ignore __SHSTK__      CET, enabled per process by the OS, not an instruction the compiler needs
+ignore __UINTR__      intrinsic only, OS dependent

@@ -37,13 +37,18 @@ How to find the commit you built against: the commit hash of the BITE checkout y
   suite 1.00), with the bits of an `x86-64-v3` build. The advice above still holds for GCC and MSVC builds, which get no copies,
   and the environment variable `BITE_ISA=baseline` or `sse2` (new; an unknown value warns and selects them too)
   selects the SSE2 kernels.
-- **Load-time CPU check.** A library compiled for AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE or AVX-512 (from
-  `BITE_ARCH=x86-64-v3`/`native` or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) verifies CPU and OS support when it
+- **Load-time CPU check.** A library compiled for any ISA extension of `src/core/cpu_isa_table.txt` (SSE3 ... SSE4.2,
+  POPCNT, AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE, AVX-512 and its sub-extensions, GFNI, VAES, VPCLMULQDQ, ADX, SHA, ...;
+  from `BITE_ARCH=x86-64-v2`/`v3`/`v4`/`native` or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) verifies CPU and OS support when it
   is loaded, before `main`, and on a mismatch prints one line to stderr (missing features, "rebuild with
   `-DBITE_ARCH=portable`") and `abort()`s, instead of dying with SIGILL somewhere later. There is no exception and no
   status code. Every public-header entry point (`Basis`, `Engine`, `parse_gaussian94`, the C API, ...) pulls the guard
   into a static link; internal-namespace functions (`bite::math::boys` ...) do not, so a program that links only
   those without any public entry point is not checked (a shared library is always checked at load). Additions: `bite::cpu_supported()`, C `bite_cpu_supported()`.
+  Follow-up (W52 q3): the mask is read from every ISA macro of the compiler through a table, so a `-march=icelake-server` /
+  `znver4` / `native` build now also checks AVX512VNNI/VBMI/..., GFNI, VAES, VPCLMULQDQ, SHA, ADX, ... (before: 13 bits),
+  and `x86-64-v2` builds check SSE4.2 + POPCNT. `BITE_ARCH` accepts `x86-64-v2` and `x86-64-v4` as well.
+  The test hook `BITE_CPU_GUARD_TEST_HIDE` is no longer part of libbite in any configuration.
 
 - `Engine` and `DerivEngine` reject a hand-built `ShellView` (one not taken from a `Basis`) whose exponent is zero,
   negative, NaN or infinite, or whose centre has a non-finite coordinate, when it is a cached shell: `a` and `b` of

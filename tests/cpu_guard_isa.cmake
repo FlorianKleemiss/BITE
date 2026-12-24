@@ -18,7 +18,7 @@ foreach(_o IN LISTS _objs)
     if(_l MATCHES "^ *[0-9a-f]+:[ \t]+([a-z0-9]+)")
       math(EXPR _ninsn "${_ninsn}+1")
       set(_m "${CMAKE_MATCH_1}")
-      if(_m MATCHES "^v[a-z0-9]+$" OR _m MATCHES "^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt|movbe)[bwlq]?$"
+      if(_m MATCHES "^v[a-z0-9]+$" OR _m MATCHES "^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt|movbe|popcnt|crc32)[bwlq]?$"
          OR _l MATCHES "%[yz]mm|%k[0-7]")
         list(APPEND _bad "${_o}: ${_l}")
       endif()
