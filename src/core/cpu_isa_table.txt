@@ -67,6 +67,11 @@ check AVX512IFMA __AVX512IFMA__                                 7           0 EB
 check AVX512CD  __AVX512CD__                                    7           0 EBX 28 2
 check AVX512BW  __AVX512BW__                                    7           0 EBX 30 2
 check AVX512VL  __AVX512VL__                                    7           0 EBX 31 2
+check AVX512PF  __AVX512PF__                                    7           0 EBX 26 2
+check PREFETCHWT1 __PREFETCHWT1__                               7           0 ECX  0 0
+check AVX512ER  __AVX512ER__                                    7           0 EBX 27 2
+check AVX5124VNNIW __AVX5124VNNIW__                             7           0 EDX  2 2
+check AVX5124FMAPS __AVX5124FMAPS__                             7           0 EDX  3 2
 check AVX512VBMI __AVX512VBMI__                                 7           0 ECX  1 2
 check AVX512VBMI2 __AVX512VBMI2__                               7           0 ECX  6 2
 check AVX512VNNI __AVX512VNNI__                                 7           0 ECX 11 2
@@ -99,4 +104,5 @@ ignore __HLE__        same as RTM
 ignore __PKU__        needs OSPKE, WRPKRU only via intrinsics
 ignore __SHSTK__      CET, enabled per process by the OS, not an instruction the compiler needs
 ignore __UINTR__      intrinsic only, OS dependent
+ignore __ABM__        GCC alias for LZCNT + POPCNT on AMD -march values, both listed above
 ignore __LWP__        AMD Lightweight Profiling, needs OS enabling (XCR0 bit 62), intrinsic only
