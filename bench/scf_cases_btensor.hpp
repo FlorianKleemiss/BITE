@@ -2,8 +2,8 @@
 // anonymous namespace of bench/main.cpp): the two-pass path (the public default) against the bare
 // three-index integrals and, for b_tensor_pairs, against the batched path ("batched": transformation while the
 // integrals are in cache, b_tensor_pairs over the full Q range), same binary, interleaved by scf_case.
-// benzene, decane, eicosane and sucrose, def2-SVP + def2-universal-jkfit, 1 / 8 / 16 / 48 threads. "b_tensor_setup" times the
-// DensityFitter construction with the inverse root (metric, factorisation, inversion) that the other cases leave out.
+// benzene, decane, eicosane and sucrose, def2-SVP + def2-universal-jkfit, 1 / 8 / 16 / 48 threads. "b_tensor_setup"
+// times the DensityFitter construction with the inverse root (metric, factorisation, inversion) that the other cases leave out.
 // Run: tools\run_bench.ps1 -Suite scf -Filter "b_tensor" ...
 #pragma once
 }  // namespace
@@ -144,7 +144,8 @@ void scf_cases_btensor(Ctx& c) {
   };
   for (const auto& [label, atoms] : {std::pair<const char*, std::vector<Atom>>{"benzene", testing::benzene()},
                                      std::pair<const char*, std::vector<Atom>>{"decane", testing::decane()},
-                                     std::pair<const char*, std::vector<Atom>>{"eicosane", testing::alkane(20)}}) {
+                                     std::pair<const char*, std::vector<Atom>>{"eicosane", testing::alkane(20)},
+                                     std::pair<const char*, std::vector<Atom>>{"sucrose", bench_sucrose()}}) {
     const std::string tag = std::string(label) + "/def2-SVP+jkfit";
     if (!c.opt.filter.empty() && ("scf/b_tensor_packed A/B " + tag).find(c.opt.filter) == std::string::npos &&
         ("scf/b_tensor_pairs A/B " + tag).find(c.opt.filter) == std::string::npos &&
