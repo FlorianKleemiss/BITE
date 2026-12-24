@@ -3,7 +3,7 @@
 // within 0.75 x memory_mb = 6000 MB as dusk/src/integrals/jk.cpp). Systems: heptane (23 atoms, 3 x 23 = 69
 // perturbations) and decane def2-SVP. Densities: vo trials X = Cv U Co^T + Co U^T Cv^T of the converged RHF orbitals
 // (buildjk_conv::density) with U_ai = r / (e_a - e_i), r uniform in [-1, 1) from a fixed seed per trial, each scaled
-// to max|X| = 1 as DUSK's mo_response does.
+// to max|X| = 1 as DUSK's mo_response does; cached as buildjk_multi_<system>.bin in $BITE_BENCH_CACHE.
 //   "build_jk multi @<nt>t <sys> nd=<k> multi":   one build_jk call with the k densities (k = 1, 2, 3, 9, 24, 69)
 //   "build_jk multi @<nt>t <sys> nd=<k> singles": k calls with one density each (the same densities)
 // Warm-up call, then best / median of up to 5 (at least 2; no new repetition after 20 s). FNV-1a hashes of J and K of
@@ -69,6 +69,34 @@ inline std::vector<double> trials(const Basis& o, const std::vector<Atom>& atoms
   return out;
 }
 
+/// trials() of 69 densities, cached as buildjk_multi_<system>.bin next to the RHF density (eigh of the threaded
+/// BLAS is not reproducible to the last bit, and the hashes compare outputs of the same densities between builds)
+inline std::vector<double> cached_trials(const Basis& o, const std::vector<Atom>& atoms, const std::vector<double>& D,
+                                         const std::string& label) {
+  std::string tag = label;
+  for (char& ch : tag)
+    if (ch == '/') ch = '_';
+  const char* env = std::getenv("BITE_BENCH_CACHE");
+  const std::filesystem::path f = std::filesystem::path(env && *env ? env : ".") / ("buildjk_multi_" + tag + ".bin");
+  const std::size_t len = 69 * o.nbf() * o.nbf();
+  std::vector<double> X(len);
+  if (FILE* fp = std::fopen(f.string().c_str(), "rb")) {
+    const bool ok = std::fread(X.data(), sizeof(double), len, fp) == len && std::fgetc(fp) == EOF;
+    std::fclose(fp);
+    if (ok) return X;
+  }
+  X = trials(o, atoms, D, 69);
+  const std::filesystem::path tmp = f.string() + ".tmp" + std::to_string(static_cast<long long>(now_s() * 1e6) % 1000000007);
+  if (FILE* fp = std::fopen(tmp.string().c_str(), "wb")) {
+    bool ok = std::fwrite(X.data(), sizeof(double), len, fp) == len;
+    ok = std::fclose(fp) == 0 && ok;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, f, ec);
+    if (!ok || ec) std::filesystem::remove(tmp, ec);
+  }
+  return X;
+}
+
 /// buffer_bytes as DUSK's DirectJK (4 buffers a thread, capped at 0.75 x 8000 MB)
 inline std::size_t dusk_buffer_bytes(std::size_t nd, std::size_t n2, int nt) {
   return std::min<std::size_t>(static_cast<std::size_t>(0.75 * 8000.0 * 1048576.0),
@@ -100,7 +128,7 @@ void scf_cases_buildjk_multi(Ctx& c) {
     const Basis o = load_basis(s.atoms, "def2-svp");
     const std::size_t n2 = o.nbf() * o.nbf();
     const buildjk_conv::Dens dens = buildjk_conv::density(o, s.atoms, s.label);
-    const std::vector<double> X = jkmulti::trials(o, s.atoms, dens.D, 69);
+    const std::vector<double> X = jkmulti::cached_trials(o, s.atoms, dens.D, s.label);
     std::printf("[scf  ] build_jk multi %s: %zu functions, %zu shells, 69 trial densities\n", s.label, o.nbf(), o.nshell());
     if (want_acc) {
       const std::size_t nd = 69;
