@@ -105,12 +105,12 @@ void lowrank_fused(const Basis& orb, const Basis& aux, const double* A, const do
     });
   }
   // symmetrised density weights of pair (i, j) for every rank into w[t][x * dj + y]; wsum[t] = sum |w_t|
-  auto pair_weights = [&](size_t i, size_t j, std::vector<double>& w, std::vector<double>& wsum) {
+  auto pair_weights = [&](size_t i, size_t j, drv::ThreadState& st, std::vector<double>& w, std::vector<double>& wsum) {
     const ShellView& sa = vo[i];
     const ShellView& sb = vo[j];
     const size_t di = static_cast<size_t>(sa.nfunc), dj = static_cast<size_t>(sb.nfunc);
     const bool diag = i == j;
-    w.resize(rank * di * dj);
+    st.fit(w, rank * di * dj);
     wsum.assign(rank, 0.0);
     for (size_t t = 0; t < rank; ++t) {
       double s = 0.0;
@@ -160,7 +160,7 @@ void lowrank_fused(const Basis& orb, const Basis& aux, const double* A, const do
       double s = 0.0;
       std::vector<double> wsum;
       for (size_t j = 0; j <= i; ++j) {
-        pair_weights(i, j, st.w, wsum);
+        pair_weights(i, j, st, st.w, wsum);
         double tot = 0.0;
         for (double v : wsum) tot += v;
         if (tot != 0.0 && !(pair_bound(pair_q(i, j), wsum) < tau)) s += drv::shell_cost(vo[j]);
@@ -188,7 +188,7 @@ void lowrank_fused(const Basis& orb, const Basis& aux, const double* A, const do
         for (size_t j = 0; j <= i; ++j) {
           const ShellView& sb = vo[j];
           const int A_ = sa.atom, B_ = sb.atom;
-          pair_weights(i, j, st.w, wsum);
+          pair_weights(i, j, st, st.w, wsum);
           act.clear();
           for (size_t t = 0; t < rank; ++t)
             if (wsum[t] != 0.0) act.push_back(t);
@@ -345,6 +345,13 @@ void coulomb_3c_hessian_lowrank_route(const Basis& orb, const Basis& aux, const 
   drv::require_hessian_ptr(Bf, n * rank, what, "b");
   drv::require_hessian_ptr(C, m * rank, what, "c");
   drv::require_hessian_ptr(out, n3 * n3, what, "out");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_3c_hessian_lowrank", [&] {
+    WorkspaceArgs wa;
+    wa.aux = &aux;
+    wa.ndens = rank;
+    wa.natoms = static_cast<size_t>(natom);
+    return drv::thread_need(Workload::HessianGeneral, orb, opt, wa);
+  });
   if (rank == 0 || n == 0 || m == 0) {
     std::fill(out, out + n3 * n3, 0.0);
     return;

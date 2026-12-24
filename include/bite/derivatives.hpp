@@ -314,8 +314,10 @@ std::vector<double> coulomb_2c_deriv_atoms(const Basis& aux, std::span<const dou
 // full c1 touch only the rows of the atom. All distinct listed atoms of the pointer form share one integral pass.
 // Memory beyond out: R, Y and their products for a block of auxiliary shells (opt.buffer_bytes for the pointer form,
 // buffer_bytes / 2 plus the batch's output blocks for the streamed form; at least one auxiliary shell), the pair data
-// in phases of at most about 256 MiB, per-thread kernel scratch. The per-thread workspace cap of BITE #44
-// (workspace_bytes_max) does not cover these functions. buffer_bytes caps these work buffers, not the RSS (decane
+// in phases of at most about 256 MiB, per-thread kernel scratch. The workspace cap of BITE #44
+// (workspace_bytes_max, Workload::CoulombDerivAtomsMo) covers these functions: it cuts the threads, and the blocks and
+// the phases take what it leaves beyond the estimate (rounding-level deviation, as a smaller buffer_bytes).
+// buffer_bytes caps these work buffers, not the RSS (decane
 // def2-SVP + jkfit, all MOs x occupied: about 430 MiB at the smallest cap; a cap below one atom's output block is
 // exceeded by that block); the default 4 GiB is filled, 2 GiB is the recommended setting (decane: 0.83 of the dense
 // route's time at 1870 MiB, against 0.80 at 4044 MiB). Results are bit-identical for every thread count;

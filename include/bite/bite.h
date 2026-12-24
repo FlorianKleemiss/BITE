@@ -180,6 +180,31 @@ BITE_API int bite_workspace_bytes(int workload, const bite_basis* orb, const bit
                                   const bite_exec_options* opts, int64_t ndens, int deriv, int gradient,
                                   const int64_t* nmo, int64_t* bytes);
 
+/* The same estimate for the per-atom derivative drivers (BITE #45, #48, #49, #51), the general Hessians (#50) and
+ * multipole_hessian, which the cap of bite_set_workspace_bytes_max also covers (docs/guide.md section 11.2). The
+ * estimate counts the per-thread scratch for every thread of opts plus the call's fixed buffers once.
+ *   NUCLEAR_DERIV_ATOMS   bite_nuclear_deriv_atoms, bite_pnucp_deriv_atoms, bite_pnucp_gradient, bite_multipole_deriv_atoms
+ *                         (natoms listed atoms, order = multipole order 0..4)
+ *   COULOMB_DERIV_ATOMS   bite_coulomb_3c_deriv_atoms_density / _coefficients (aux, ndens densities or vectors, natoms);
+ *                         aux NULL: bite_coulomb_2c_deriv_atoms with orb as the auxiliary basis
+ *   COULOMB_DERIV_ATOMS_MO  bite_coulomb_3c_deriv_atoms_mo / _half (aux, natoms, nmo = {nmo1, nmo2}; _half: nmo1 = 0)
+ *   COULOMB_4C_DERIV_JK   bite_coulomb_4c_deriv_jk (ndens, natoms)
+ *   HESSIAN_GENERAL       bite_coulomb_3c_hessian_general / _lowrank (aux, ndens = rank, natoms = natom); aux NULL:
+ *                         bite_coulomb_2c_hessian_general with orb as the auxiliary basis
+ *   MULTIPOLE_HESSIAN     bite_multipole_hessian (natoms = natom, order)
+ * Values below 1 of ndens and natoms count as 1; nmo: 2 values, only for COULOMB_DERIV_ATOMS_MO (else NULL). */
+typedef enum bite_workload_atoms {
+  BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS = 10,
+  BITE_WORKLOAD_COULOMB_DERIV_ATOMS = 11,
+  BITE_WORKLOAD_COULOMB_DERIV_ATOMS_MO = 12,
+  BITE_WORKLOAD_COULOMB_4C_DERIV_JK = 13,
+  BITE_WORKLOAD_HESSIAN_GENERAL = 14,
+  BITE_WORKLOAD_MULTIPOLE_HESSIAN = 15
+} bite_workload_atoms;
+BITE_API int bite_workspace_bytes_atoms(int workload, const bite_basis* orb, const bite_basis* aux,
+                                        const bite_exec_options* opts, int64_t ndens, int64_t natoms, int order,
+                                        const int64_t* nmo, int64_t* bytes);
+
 /* ---- basis ------------------------------------------------------------------------------- */
 /* Creates a basis from flat arrays (all copied):
  *   nshell                  number of shells (>= 0)

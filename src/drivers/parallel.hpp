@@ -22,6 +22,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,12 @@ struct ThreadState {
     if (limit != 0 && v.capacity() < n) v.reserve(n);
     v.resize(n);
   }
+  /// v.assign(n, T{}) with the same exact-capacity rule as fit().
+  template <class T>
+  void fit_zero(std::vector<T>& v, std::size_t n) {
+    if (limit != 0 && v.capacity() < n) v.reserve(n);
+    v.assign(n, T{});
+  }
 
   /// High-water mark in doubles: the arenas' peaks (exact if they track it, else their capacity) plus every vector
   /// and the ecp / ao scratch (which only grow).
@@ -90,6 +97,8 @@ struct Budget {
   std::size_t per_thread = 0;   ///< doubles each thread may hold (its ThreadState::retained())
   std::size_t arena = 0;        ///< doubles reserved up front in the thread's workspace (the estimated arena need)
   std::size_t arena_limit = 0;  ///< cap on the workspace capacity (per_thread minus the estimated rest)
+  std::size_t shared = 0;       ///< doubles of the call's fixed buffers (ThreadNeed::shared)
+  std::size_t spare = 0;        ///< doubles of the cap beyond the estimate (shared + threads x total): batch buffers
   const char* where = "";
   std::size_t cap_bytes = 0;
   std::uint64_t id = 0;  ///< unique per WorkspaceBudget (ThreadState::budget_id)
@@ -415,6 +424,10 @@ inline int resolve_threads(int nthreads) {
 struct ThreadNeed {
   std::size_t total = 0;
   std::size_t arena = 0;
+  /// Doubles the call holds once, whatever the number of threads (fixed buffers of a deterministic plan: the Hessian
+  /// chunk accumulators, the multipole_hessian slots; part of the smallest working set). workspace_bytes adds them
+  /// once; the budget takes them off the cap before it divides the rest over the threads.
+  std::size_t shared = 0;
 };
 
 [[noreturn]] void throw_budget_too_small(const char* where, std::size_t cap_bytes, std::size_t need_bytes);
@@ -425,6 +438,7 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
 
 /// The envelope basis of the estimate (src/drivers/workspace.cpp; exposed for tests).
 Basis envelope_basis(const Basis& b);
+Basis envelope_basis(const Basis& b, int ncentre);
 
 /// Points per task of the point-potential drivers (src/drivers/point_potential.cpp; used by the estimate).
 inline constexpr std::size_t kPointPotentialBlock = 128;
@@ -446,13 +460,17 @@ class WorkspaceBudget {
     const ThreadNeed n = need();
     const std::size_t cap = opt.workspace_bytes_max / sizeof(double);
     const int nt = resolve_threads(opt.nthreads);
-    const std::size_t fit = n.total == 0 ? static_cast<std::size_t>(nt) : cap / n.total;
-    if (fit == 0) throw_budget_too_small(where, opt.workspace_bytes_max, n.total * sizeof(double));
+    // the call's fixed buffers come off the cap first; the rest is divided over the threads
+    const std::size_t rest_cap = cap > n.shared ? cap - n.shared : 0;
+    const std::size_t fit = n.total == 0 ? (cap >= n.shared ? static_cast<std::size_t>(nt) : 0) : rest_cap / n.total;
+    if (fit == 0) throw_budget_too_small(where, opt.workspace_bytes_max, (n.shared + n.total) * sizeof(double));
     b_.threads = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(nt), fit));
-    b_.per_thread = cap / static_cast<std::size_t>(b_.threads);
+    b_.per_thread = rest_cap / static_cast<std::size_t>(b_.threads);
     const std::size_t rest = n.total > n.arena ? n.total - n.arena : 0;
     b_.arena_limit = b_.per_thread > rest ? b_.per_thread - rest : 0;
     b_.arena = n.arena;
+    b_.shared = n.shared;
+    b_.spare = rest_cap - static_cast<std::size_t>(b_.threads) * n.total;  // beyond the estimate: batch buffers
     b_.where = where;
     b_.cap_bytes = opt.workspace_bytes_max;
     static std::atomic<std::uint64_t> next_id{0};
@@ -474,6 +492,25 @@ class WorkspaceBudget {
   const detail::Budget* prev_ = nullptr;
   bool active_ = false;
 };
+
+/// Bytes a batched buffer of the running driver may use under ExecOptions::workspace_bytes_max of the calling thread:
+/// the driver's smallest unit (min_unit, which its estimate counts in ThreadNeed::shared) plus what the cap leaves
+/// beyond the estimate, at most `wanted`. Without a budget: wanted. Batches only reorder the work: the drivers that
+/// call this are those whose result does not depend on the batch size (as their buffer_bytes). frac: the share of the
+/// cap's spare room this buffer may take (several batched buffers split it).
+inline std::size_t budget_batch_bytes(std::size_t wanted, std::size_t min_unit, double frac = 1.0) {
+  const detail::Budget* b = detail::current_budget();
+  if (!b) return wanted;
+  const std::size_t room = min_unit + static_cast<std::size_t>(frac * static_cast<double>(b->spare * sizeof(double)));
+  return std::min(wanted, std::max(min_unit, room));
+}
+
+/// Number of distinct non-negative entries of an atom list (the U of the per-atom derivative drivers).
+inline std::size_t distinct_atoms(std::span<const int> atoms) {
+  std::vector<int> u(atoms.begin(), atoms.end());
+  std::sort(u.begin(), u.end());
+  return static_cast<std::size_t>(std::unique(u.begin(), u.end()) - u.begin());
+}
 
 template <class F>
 void parallel_tasks(std::size_t ntasks, int nthreads, F&& f) {

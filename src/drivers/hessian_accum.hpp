@@ -74,6 +74,11 @@ inline void sym9(const double* c6, double m, double* b9) noexcept {
     for (int v = 0; v < 3; ++v) b9[3 * u + v] = m * c6[kernel::kHessSym[u][v]];
 }
 
+/// multipole_hessian scheme A (atom-pair tasks): the task count target and the slot budget in doubles (32 MiB); also
+/// used by the workspace estimate.
+inline constexpr std::size_t kMultipoleTaskTarget = 2048;
+inline constexpr std::size_t kMultipoleSlotBudget = std::size_t{1} << 22;
+
 class HessianAccumulator {
  public:
   static constexpr std::size_t kMaxChunks = 128;

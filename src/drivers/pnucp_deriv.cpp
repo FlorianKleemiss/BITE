@@ -71,6 +71,11 @@ void pnucp_deriv_atoms(const Basis& basis, std::span<const PointCharge> charges,
   std::sort(uat.begin(), uat.end());
   uat.erase(std::unique(uat.begin(), uat.end()), uat.end());
   const int U = static_cast<int>(uat.size());
+  const drv::WorkspaceBudget budget(opt, "bite::pnucp_deriv_atoms", [&] {
+    WorkspaceArgs wa;
+    wa.natoms = uat.size();
+    return drv::thread_need(Workload::NuclearDerivAtoms, basis, opt, wa);
+  });
   auto slot_of = [&](int atom) -> int {
     const auto it = std::lower_bound(uat.begin(), uat.end(), atom);
     return it != uat.end() && *it == atom ? static_cast<int>(it - uat.begin()) : -1;
@@ -117,12 +122,12 @@ void pnucp_deriv_atoms(const Basis& basis, std::span<const PointCharge> charges,
     const int ua = slot_of(a.atom), ub = slot_of(b.atom);
     const bool same = a.atom == b.atom;
     // X[u][x][f][f']: block of listed atom u
-    st.buf.assign(static_cast<size_t>(U) * 3 * blk, 0.0);
+    st.fit_zero(st.buf, static_cast<size_t>(U) * 3 * blk);
     double* X = st.buf.data();
     const bool with_all = ua >= 0 || ub >= 0;
     if (have_charge && (ng > 0 || with_all)) {
       const int ncol = ng + (with_all ? 1 : 0);
-      st.blk.resize(3 * blk * static_cast<size_t>(1 + ncol));
+      st.fit(st.blk, 3 * blk * static_cast<size_t>(1 + ncol));
       double* dA = st.blk.data();
       double* dC = dA + 3 * blk;
       const double* dCall = dC + static_cast<size_t>(ng) * 3 * blk;  // valid if with_all
@@ -203,6 +208,9 @@ void pnucp_gradient(const Basis& basis, std::span<const PointCharge> charges, co
   const size_t g = 3 * static_cast<size_t>(natom);
   if (g != 0 && out == nullptr) throw std::invalid_argument("bite::pnucp_gradient: out is null");
   check_pnucp_deriv_l(basis, "pnucp_gradient");
+  const drv::WorkspaceBudget budget(opt, "bite::pnucp_gradient", [&] {
+    return drv::thread_need(Workload::NuclearDerivAtoms, basis, opt, WorkspaceArgs{});
+  });
   std::fill(out, out + g, 0.0);
   if (ns == 0 || g == 0) return;
 
@@ -215,7 +223,7 @@ void pnucp_gradient(const Basis& basis, std::span<const PointCharge> charges, co
     const size_t i = ns - 1 - t;  // largest rows first
     double* gr = part.data() + i * g;
     std::vector<double>& gq = st.blk;  // per-charge pieces of the row
-    gq.assign(3 * nq, 0.0);
+    st.fit_zero(gq, 3 * nq);
     double gab_row[3] = {0, 0, 0};
     const ShellView& sa = sv[i];
     for (size_t j = 0; j <= i; ++j) {
@@ -223,7 +231,7 @@ void pnucp_gradient(const Basis& basis, std::span<const PointCharge> charges, co
       const size_t di = static_cast<size_t>(sa.nfunc), dj = static_cast<size_t>(sb.nfunc);
       const bool diag = i == j;
       std::vector<double>& w = st.w;
-      w.resize(di * dj);
+      st.fit(w, di * dj);
       bool any = false;
       for (size_t x = 0; x < di; ++x)
         for (size_t y = 0; y < dj; ++y) {

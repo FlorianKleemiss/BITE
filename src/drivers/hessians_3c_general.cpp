@@ -65,6 +65,12 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
   const size_t n = orb.nbf(), m = aux.nbf(), no = orb.nshell(), nx = aux.nshell(), n3 = 3 * static_cast<size_t>(natom);
   if (src.cb == nullptr) drv::require_hessian_ptr(src.dense, n * n * m, what, "Gamma");
   drv::require_hessian_ptr(out, n3 * n3, what, "out");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_3c_hessian_general", [&] {
+    WorkspaceArgs wa;
+    wa.aux = &aux;
+    wa.natoms = static_cast<size_t>(natom);
+    return drv::thread_need(Workload::HessianGeneral, orb, opt, wa);
+  });
   if (src.cb != nullptr && !src.cb->block && no > 0 && nx > 0)
     drv::hessian_arg_error(what, "Coulomb3cWeights::block is empty");
   const Angular ang = orb.angular();
@@ -138,10 +144,10 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
     return !(f * B * (q.q2 * M0 + q.q1 * M1 + q.q0 * M2) < tau);
   };
   // symmetrised weight block of pair (i, j) into W[r][P] (nfunc(i) nfunc(j) x m)
-  auto fill = [&](size_t i, size_t j, std::vector<double>& W, std::vector<double>& tmp) {
+  auto fill = [&](size_t i, size_t j, drv::ThreadState& st, std::vector<double>& W, std::vector<double>& tmp) {
     const size_t di = static_cast<size_t>(vo[i].nfunc), dj = static_cast<size_t>(vo[j].nfunc);
     const size_t oi = vo[i].offset, oj = vo[j].offset;
-    W.resize(di * dj * m);
+    st.fit(W, di * dj * m);
     if (src.cb == nullptr) {
       const double* G = src.dense;
       for (size_t x = 0; x < di; ++x)
@@ -164,7 +170,7 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
       for (double& v : W) v *= 2.0;
       return;
     }
-    tmp.resize(di * dj * m);
+    st.fit(tmp, di * dj * m);
     cb.block(j, i, tmp.data());  // tmp[y][x][P]
     for (size_t x = 0; x < di; ++x)
       for (size_t y = 0; y < dj; ++y) {
@@ -174,9 +180,9 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
       }
   };
   // s[k] = sum_{r, f in k} |W[r][f]|; returns false for an all-zero block
-  auto block_sums = [&](size_t i, size_t j, const std::vector<double>& W, std::vector<double>& s) {
+  auto block_sums = [&](size_t i, size_t j, drv::ThreadState& st, const std::vector<double>& W, std::vector<double>& s) {
     const size_t nr = static_cast<size_t>(vo[i].nfunc) * static_cast<size_t>(vo[j].nfunc);
-    s.assign(nx, 0.0);
+    st.fit_zero(s, nx);
     bool any = false;
     for (size_t k = 0; k < nx; ++k) {
       const size_t o = vx[k].offset, nf = static_cast<size_t>(vx[k].nfunc);
@@ -211,8 +217,8 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
         const PairQ q = pair_q(i, j);
         bool kept;
         if (src.cb == nullptr) {
-          fill(i, j, st.buf, st.tmp);
-          kept = block_sums(i, j, st.buf, st.w) && any_triple_kept(i, j, q, st.w);
+          fill(i, j, st, st.buf, st.tmp);
+          kept = block_sums(i, j, st, st.buf, st.w) && any_triple_kept(i, j, q, st.w);
         } else {
           kept = bound_kept(i, j, q);
         }
@@ -248,8 +254,8 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
           PairQ q{0.0, 0.0, 0.0};
           if (tau > 0.0) q = pair_q(i, j);
           if (use_bound && !bound_kept(i, j, q)) continue;
-          fill(i, j, st.buf, st.tmp);
-          if (!block_sums(i, j, st.buf, st.w)) continue;  // all-zero block: nothing to add
+          fill(i, j, st, st.buf, st.tmp);
+          if (!block_sums(i, j, st, st.buf, st.w)) continue;  // all-zero block: nothing to add
           if (cc) cc->visited += A == B ? nx - nx_atom[static_cast<size_t>(A)] : nx;
           if (tau > 0.0 && !any_triple_kept(i, j, q, st.w)) continue;
           const size_t nr = static_cast<size_t>(sa.nfunc) * static_cast<size_t>(sb.nfunc);
@@ -265,7 +271,7 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
             if (cc) ++cc->computed;
             // weight block of the triple, [col][r]
             const size_t ncol = static_cast<size_t>(vx[k].nfunc), o = vx[k].offset;
-            st.blk.resize(ncol * nr);
+            st.fit(st.blk, ncol * nr);
             for (size_t r = 0; r < nr; ++r) {
               const double* w = st.buf.data() + r * m + o;
               for (size_t f = 0; f < ncol; ++f) st.blk[f * nr + r] = w[f];

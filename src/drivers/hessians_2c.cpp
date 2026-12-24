@@ -66,7 +66,7 @@ void coulomb_2c_hessian_body(const Basis& aux, const Weight& weight, int natom, 
           if (v[i].atom == v[j].atom) continue;
           const size_t di = dim[i], dj = dim[j], blk = di * dj, oi = v[i].offset, oj = v[j].offset;
           // symmetrised weights of the block; an all-zero block contributes nothing
-          st.w.resize(blk);
+          st.fit(st.w, blk);
           bool any = false;
           for (size_t p = 0; p < di; ++p)
             for (size_t q = 0; q < dj; ++q) {
@@ -75,7 +75,7 @@ void coulomb_2c_hessian_body(const Basis& aux, const Weight& weight, int natom, 
               any = any || w != 0.0;
             }
           if (!any) continue;
-          st.blk.resize(6 * blk);
+          st.fit(st.blk, 6 * blk);
           kernel::coulomb_2c_hess(one[i], one[j], opt.omega, st.ws, st.blk.data());
           double h[6];
           for (size_t e = 0; e < 6; ++e) {
@@ -117,6 +117,11 @@ void coulomb_2c_hessian_general(const Basis& aux, const double* G, int natom, do
   const size_t m = aux.nbf(), n3 = 3 * static_cast<size_t>(natom);
   drv::require_hessian_ptr(G, m * m, what, "G");
   drv::require_hessian_ptr(out, n3 * n3, what, "out");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_2c_hessian_general", [&] {
+    WorkspaceArgs wa;  // no auxiliary basis: aux itself is the basis of the estimate
+    wa.natoms = static_cast<size_t>(natom);
+    return drv::thread_need(Workload::HessianGeneral, aux, opt, wa);
+  });
   coulomb_2c_hessian_body(
       aux, [G, m](size_t P, size_t Q) { return G[P * m + Q] + G[Q * m + P]; }, natom, out, opt);
 }
