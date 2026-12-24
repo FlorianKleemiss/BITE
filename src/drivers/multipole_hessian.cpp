@@ -344,7 +344,7 @@ std::vector<double> multipole_deriv_atoms(const Basis& basis, const std::array<d
                                           std::span<const int> atoms, const ExecOptions& opt) {
   check_multipole(origin, order, "multipole_deriv_atoms");
   auto r = detail::result_buffer({atoms.size(), 3, static_cast<size_t>(kernel::multipole_ncomp(order)), basis.nbf(),
-                                  basis.nbf()}, bite::drv::resolve_threads(opt.nthreads));
+                                  basis.nbf()});
   multipole_deriv_atoms(basis, origin, order, atoms, r.data(), opt);
   return r;
 }

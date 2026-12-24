@@ -2978,10 +2978,11 @@ Water takes 0.1 to 0.9 ms, so the slower ratios there are about 0.1 to 0.25 ms o
 largest deviation from the old code 4.3e-7 absolute (1.4e-14 of the largest element, order 4, C33H68); identical across
 1/3/16/48 threads (memcmp).
 
-## AKL007, 2026-12-24: parallel zero fill of vector results (Q21, backlog Done row Q21)
+## AKL007, 2026-12-24: serial fill of vector results; make_buffer (Q21, backlog Done row Q21)
 
-`ab.sh` scf --filter vecfill (cases in `bench/scf_cases_vecfill.hpp`), n = 10, 16 threads, geometric-mean ratio new/old of the
-minimum time with 95 % interval, base ab8d7bd. Vector `coulomb_4c` alanine / def2-TZVP (16 t): 5.78 s -> 1.54 s, ratio 0.266
-[0.264, 0.268]. def2-SVP: `coulomb_4c` 16 t 0.300 [0.296, 0.303], 1 t 1.011 [1.008, 1.014] (no change by construction);
-`coulomb_3c` 16 t 0.375 [0.362, 0.389], 1 t 1.003 [0.998, 1.007]; `multipole` order 2: inside the interval (sub-ms).
-Output: vector overloads equal the pointer overloads by memcmp at 1 and 16 threads (tests/ref/test_drivers.cpp).
+`ab.sh` scf --filter vecfill (`bench/scf_cases_vecfill.hpp`), n = 10, 16 threads, ratio new/old of the minimum time, 95 % interval,
+base ab8d7bd. The old tree bench file uses a shim `make_buffer` that zeroes serially (what a caller without the helper does).
+Pointer overload on `make_buffer` memory, dense `coulomb_4c` alanine / def2-TZVP 16 t: 5.75 s -> 1.54 s, 0.268 [0.266, 0.270];
+def2-SVP 16 t 0.297 [0.293, 0.300] (1 t: 1.001, no change); `coulomb_3c` SVP 16 t 0.382 [0.371, 0.393]. The vector overloads are
+unchanged (library code identical): `coulomb_4c` TZVP 0.999 [0.990, 1.007], SVP 0.998 [0.996, 1.001], `coulomb_3c` 1.000 [0.977, 1.022].
+Vector overloads equal pointer overloads (also on `make_buffer` memory) by memcmp at 1 and 16 threads (tests/ref/test_drivers.cpp).

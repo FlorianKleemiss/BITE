@@ -172,7 +172,7 @@ void pnucp_deriv_atoms(const Basis& basis, std::span<const PointCharge> charges,
 std::vector<double> pnucp_deriv_atoms(const Basis& basis, std::span<const PointCharge> charges,
                                       std::span<const int> charge_atom, std::span<const int> atoms,
                                       const ExecOptions& opt) {
-  auto r = detail::result_buffer({atoms.size(), 3, basis.nbf(), basis.nbf()}, bite::drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({atoms.size(), 3, basis.nbf(), basis.nbf()});
   pnucp_deriv_atoms(basis, charges, charge_atom, atoms, r.data(), opt);
   return r;
 }

@@ -1005,80 +1005,107 @@ void coulomb_4c(const Basis& orb, double* out, const ExecOptions& opt) {
 // =================================================================================================
 
 std::vector<double> overlap(const Basis& basis, const ExecOptions& opt) {
-  auto r = detail::result_buffer({basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({basis.nbf(), basis.nbf()});
   overlap(basis, r.data(), opt);
   return r;
 }
 std::vector<double> overlap(const Basis& bra, const Basis& ket, const ExecOptions& opt) {
-  auto r = detail::result_buffer({bra.nbf(), ket.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({bra.nbf(), ket.nbf()});
   overlap(bra, ket, r.data(), opt);
   return r;
 }
 std::vector<double> kinetic(const Basis& basis, const ExecOptions& opt) {
-  auto r = detail::result_buffer({basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({basis.nbf(), basis.nbf()});
   kinetic(basis, r.data(), opt);
   return r;
 }
 std::vector<double> nuclear(const Basis& basis, std::span<const PointCharge> charges, const ExecOptions& opt) {
-  auto r = detail::result_buffer({basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({basis.nbf(), basis.nbf()});
   nuclear(basis, charges, r.data(), opt);
   return r;
 }
 std::vector<double> multipole(const Basis& basis, const std::array<double, 3>& origin, int order,
                               const ExecOptions& opt) {
   if (order < 0 || order > 4) throw std::invalid_argument("bite::multipole: order must be in [0, 4]");
-  auto r = detail::result_buffer({static_cast<size_t>(kernel::multipole_ncomp(order)), basis.nbf(), basis.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({static_cast<size_t>(kernel::multipole_ncomp(order)), basis.nbf(), basis.nbf()});
   multipole(basis, origin, order, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_2c(const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({aux.nbf(), aux.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({aux.nbf(), aux.nbf()});
   coulomb_2c(aux, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_2c(const Basis& bra, const Basis& ket, const ExecOptions& opt) {
-  auto r = detail::result_buffer({bra.nbf(), ket.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({bra.nbf(), ket.nbf()});
   coulomb_2c(bra, ket, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_3c(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()});
   coulomb_3c(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> overlap_3c(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({orb.nbf(), orb.nbf(), aux.nbf()});
   overlap_3c(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_3c_packed(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()});
   coulomb_3c_packed(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> overlap_3c_packed(const Basis& orb, const Basis& aux, const ExecOptions& opt) {
-  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({detail::triangle_size(orb.nbf()), aux.nbf()});
   overlap_3c_packed(orb, aux, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_3c_pairs(const Basis& orb, const Basis& aux, std::span<const ShellPair> pairs,
                                      const ExecOptions& opt) {
-  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)});
   coulomb_3c_pairs(orb, aux, pairs, r.data(), opt);
   return r;
 }
 std::vector<double> overlap_3c_pairs(const Basis& orb, const Basis& aux, std::span<const ShellPair> pairs,
                                      const ExecOptions& opt) {
-  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({pair_blocks_size(orb, aux, pairs)});
   overlap_3c_pairs(orb, aux, pairs, r.data(), opt);
   return r;
 }
 std::vector<double> coulomb_4c(const Basis& orb, const ExecOptions& opt) {
   if (orb.nbf() > 65535) throw std::length_error("bite::coulomb_4c: nbf^4 elements exceed the addressable size");
   const auto n = orb.nbf();
-  auto r = detail::result_buffer({n, n, n, n}, drv::resolve_threads(opt.nthreads));
+  auto r = detail::result_buffer({n, n, n, n});
   coulomb_4c(orb, r.data(), opt);
   return r;
+}
+
+void parallel_zero(double* p, std::size_t n, int nthreads) {
+  const int nt = drv::resolve_threads(nthreads);
+  if (n == 0) return;
+  if (!p) throw std::invalid_argument("bite::parallel_zero: null pointer");
+#if BITE_HAVE_OPENMP
+  if (nt > 1 && n >= 65536 && !omp_in_parallel()) {
+    const std::ptrdiff_t chunks = static_cast<std::ptrdiff_t>((n + 4095) / 4096);
+#pragma omp parallel for schedule(static) num_threads(nt)
+    for (std::ptrdiff_t c = 0; c < chunks; ++c) {
+      const std::size_t b = static_cast<std::size_t>(c) * 4096;
+      std::memset(p + b, 0, (std::min(n, b + 4096) - b) * sizeof(double));
+    }
+    return;
+  }
+#endif
+  (void)nt;
+  std::memset(p, 0, n * sizeof(double));
+}
+
+std::unique_ptr<double[]> make_buffer(std::size_t n, int nthreads) {
+  if (n == 0) return nullptr;
+  detail::guard_double_allocation(n);
+  std::unique_ptr<double[]> b(new double[n]);
+  parallel_zero(b.get(), n, nthreads);
+  return b;
 }
 
 // ---- memory kept between calls --------------------------------------------------------------------

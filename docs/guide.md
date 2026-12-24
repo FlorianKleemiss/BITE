@@ -885,6 +885,17 @@ mapped (RSS high-water mark +398 MB, against 64 MB of views alive at a time and 
 `MALLOC_MMAP_THRESHOLD_=131072`). Lower `buffer_bytes` bounds the views alive at a time, not what the allocator
 keeps.
 
+### Large outputs: vector versus pointer overloads
+
+The `std::vector<double>`-returning overloads value-initialise their result serially: one thread zero-fills and
+page-faults the whole block before the (parallel) kernel starts, and a `std::vector` cannot skip that. For the dense
+`coulomb_4c` at alanine / def2-TZVP size (nbf ~ 220, 19 GB) that is about three quarters of the call at 16 threads.
+For large outputs (dense `coulomb_4c`, `coulomb_3c`, derivative tensors, point-potential stacks) call the pointer
+overload on caller-allocated memory. `bite::make_buffer(n, nthreads)` returns a `std::unique_ptr<double[]>` that is
+allocated without value-initialisation and zeroed (first touch) by the team; `bite::parallel_zero(p, n, nthreads)` does
+the same for memory you allocated. The results are bit-identical to the vector overloads (memcmp-tested at 1 and 16
+threads); `make_buffer` zeroes, so elements a driver does not write stay zero.
+
 ## 12. Accuracy
 
 Integrals are evaluated to double precision (target ~1e-14 absolute at the kernels' own accuracy, see the
