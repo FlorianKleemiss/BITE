@@ -631,6 +631,29 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   exchange need the half-transformed `b^{pi,x} = sum_nu d(mu nu|P)/dR C_{nu i}`, which is not provided, so Hessians
   and CPHF right-hand sides of hybrid functionals still need `coulomb_3c_deriv_orb/aux`; the memory saving above
   applies to pure (non-hybrid) DFT.
+  `coulomb_4c_deriv_jk(orb, ndens, D, atoms, J, K)` (`hessians.hpp`; vector form `coulomb_4c_deriv_jk(orb, D, atoms,
+  want_j, want_k)` returning a `JKResult`) differentiates `build_jk`: `J[d][k][x][mu][nu] = sum D_{la si}
+  d(mu nu|la si)/dR_{atoms[k], x}` and `K[d][k][x][mu][nu] = sum D_{la si} d(mu la|nu si)/dR_{atoms[k], x}` with the
+  exact four-centre integrals, all centres of the atom moving, the densities fixed and symmetrised
+  (`[ndens][atoms.size()][3][nbf][nbf]`, overwritten, exactly symmetric; `J` or `K` null = not computed). This is the
+  skeleton two-electron part of the derivative Fock matrices of an exact-integral Hessian or CPHF right-hand side:
+  restricted `J[D] - ax/2 K[D]`; unrestricted one call with `D = {Dalpha, Dbeta}`, `J[Dtot] = J[0] + J[1]` and `K` per
+  spin; a range-separated exchange part is a second call with `opt.omega` (`J = nullptr`). Contracted with a second
+  density it is the gradient: `sum D'_mn J[d][k][x]_mn` = `coulomb_4c_gradient(orb, D', D[d], cj = 1)[3 atoms[k] + x]`
+  (`K`: `ck = 1`; 4.4e-15 relative in the tests). Atom lists as for `nuclear_deriv_atoms`; memory `8 ndens
+  atoms.size() 3 nbf^2` bytes per matrix for the output, the same again for one reduction buffer, plus accumulation
+  buffers of that size per chunk in flight, at most `opt.buffer_bytes` of them (default 4 GiB; at least one, then the
+  threads take turns; measured peak about window + 1.26 buffers beside the output; results bit-identical for every
+  thread count and cap). Screening by `opt.screening` is rigorous per element (each skipped quartet changes each
+  element of `J` and `K` by less than the threshold; bound `2 max(Qd Q, Q Qd)` times `2 (S_ab + S_cd)` for `J` and
+  `c (S_ac + S_ad + S_bc + S_bd)` for `K`, `S` block sums of `|D|`, `c = 2` when the bra and ket pairs share a shell,
+  else 1). Per quartet only the centre derivatives that the listed atoms need are computed
+  (translational invariance: two kernel calls for four atoms, one when the bra or ket pair sits on one atom; one
+  single-centre call for many quartets of a one-atom list). alanine/def2-SVP, all 13 atoms, `J` and `K` of one density:
+  1.49 / 1.55 times one `coulomb_4c_gradient` call and 0.47 / 0.49 times DUSK's loop over
+  `DerivEngine::coulomb` blocks at 1 / 8 threads (`benchmarks.md`). C: `bite_coulomb_4c_deriv_jk` (arguments of
+  `bite_coulomb_4c_gradient` for the basis and atoms, `ndens`, `D`, `atoms[natoms_list]`, `J` / `K` or NULL with
+  their capacities).
 
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:
@@ -799,7 +822,7 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 
 Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
-(`memory_bytes()`) and MKL's buffers. The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+(`memory_bytes()`) and MKL's buffers. The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap (merged after #44 and not covered: `coulomb_3c_hessian_general` / `coulomb_2c_hessian_general` (#50), `coulomb_4c_deriv_jk` (#49), the per-atom derivative drivers of #45, #48 and #51).
 
 How tight: estimate per thread / measured high-water mark of the busiest thread (issue #44 evaluation, Xeon 8160,
 1, 8 and 16 threads, def2-universal-jkfit, 1000 points, 8 MOs; ranges over the thread counts):

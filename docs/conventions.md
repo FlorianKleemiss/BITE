@@ -322,6 +322,13 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   `[nvec][atoms.size()][3][naux]`. `D` follows the density convention of `coulomb_3c_gradient` (not required
   symmetric). The atom list follows the rules of `nuclear_deriv_atoms`, any `opt.omega`, shells `l <= 9`. Contracting
   with `c` or `D` gives `coulomb_3c_gradient`, and contracting the 2c form gives `coulomb_2c_gradient`.
+* Per-atom derivative J and K matrices (`hessians.hpp`, BITE #49): `coulomb_4c_deriv_jk(orb, ndens, D, atoms, J, K)` (C:
+  `bite_coulomb_4c_deriv_jk`) gives the derivative Coulomb and exchange matrices `J[d][k][x][mu][nu] = sum D_{la si}
+  d(mu nu|la si)/dR_{atoms[k], x}` and `K[d][k][x][mu][nu] = sum D_{la si} d(mu la|nu si)/dR_{atoms[k], x}`
+  (`[ndens][atoms.size()][3][nbf][nbf]`; the `J`, `K` of `build_jk` differentiated, `D` symmetrised, `J` or `K` null =
+  not computed): `sum D' J[d][k][x]` = `coulomb_4c_gradient(orb, D', D[d], cj = 1)` component `3 atoms[k] + x` (`K`:
+  `ck = 1`). The same list and batching rules (an atom's matrices agree for every list to rounding: the list changes
+  only the summation order); shells `l <= 9`.
 
 ## 7. Equality and symmetry guarantees
 

@@ -161,6 +161,7 @@ element unless said otherwise.
 | `pnucp_deriv_atoms`, `pnucp_gradient` (BITE #45) | 5-point central differences (h = 1e-3 bohr) of `pnucp()`, shells and charges moved with their atom (l <= 8, every pair la, lb <= 5, sph and cart, contracted); libcint `int1e_ippnucp` (function centres) and `int1e_ipprinvp` per charge (operator centres, by invariance of each charge's term); `sum D out` against `pnucp_gradient`; sum over atoms; see the section below | `properties.test_pnucp_deriv`, `ref.test_pnucp_deriv` | FD: 5.2e-11; libcint 1.5e-12 (la + lb <= 7), 3.0e-9 above (libcint-limited); gradient 1.3e-14; invariance 2.1e-14 |
 
 | `coulomb_3c_deriv_atoms_density`, `coulomb_3c_deriv_atoms_coefficients`, `coulomb_2c_deriv_atoms` (omega 0 / erf / erfc, spherical and Cartesian, l <= 9, an auxiliary-only atom) | plain-loop contraction of the dense `coulomb_3c_deriv_orb/aux` and `coulomb_2c_deriv` tensors (screening off); 5-point central differences (h = 1e-3 bohr) of `sum D (mn\|P)`, `sum c (mn\|P)` and `(P\|Q) c` from `coulomb_3c` / `coulomb_2c`; contraction against `coulomb_3c_gradient` / `coulomb_2c_gradient`; sum over atoms; see the section below | `properties.test_deriv_atoms_coulomb` | dense 5.9e-15 (l <= 9: 1.6e-13); FD 3.8e-12 (l <= 9: 1.7e-10); gradient 1.3e-14; invariance 2.1e-15 |
+| `coulomb_4c_deriv_jk` (J, K, two densities one non-symmetric, omega 0 / 0.3 / -0.3, spherical and Cartesian, all atoms, subsets with repeats, single atoms, an atom without shells) | a loop over every ordered shell quartet of `DerivEngine::coulomb(a, b, c, d)` blocks (all four centres) contracted in the test; `tr(D' J)`, `tr(D' K)` against `coulomb_4c_gradient`; 5-point central differences (h = 1e-3 bohr) of the `build_jk` matrices; sum over atoms; screening 1e-14 .. 1e-6 against off; see the section below | `properties.test_deriv_jk_atoms`, `unit.test_capi` | loop 2.3e-14 relative; gradient 4.4e-15; FD 5.7e-12 (max \|K\| 0.81); screening <= threshold x skipped quartets; one skipped quartet (R12 shared-shell reproducer) <= 0.98 threshold |
 | `build_jk` (both overloads, several densities, non-symmetric density, J only / K only, erf, erfc, screening off / 1e-14 / 1e-9), `StoredJK` | libcint `int2e`, contracted in the test | `ref.test_ref_jk` | about 1e-13 |
 | `contract_3c_density`, `contract_3c_coefficients`, `DensityFitter::fit` / `solve`, `fit_density`, `coulomb_matrix`, `coulomb_matrix_ri` (Coulomb and overlap metric; solver Auto, Cholesky, Eigen) | libcint `int3c2e`, `int2c2e`, overlaps; long-double Gauss-Jordan in the test | `ref.test_ref_fitting` | contractions 2e-14; c 1.3e-9 (metric condition 5.5e7); J 1.8e-11 |
 | `inverse_root`, `apply_inverse_root`, `b_tensor_packed`, `b_tensor_pairs` (also a Q range) | the same; compared are X X^T with V^-1 and B B^T with (ab\|P) V^-1 (Q\|cd), since B is unique only up to a rotation | `ref.test_ref_fitting` | X X^T 2.4e-10; B B^T 3.2e-11 |
@@ -681,6 +682,38 @@ another order with repeats and a shell-less atom, and for one density or vector 
 Each coefficient-form matrix is exactly symmetric. Default screening against off differs by 3.6e-15 (density form)
 and 8.3e-15 (coefficient form) absolute, against max |out| 22 and 11. The C entry points return the C++ result bit
 for bit (water, omega -0.3, explicit shell atoms).
+### `coulomb_4c_deriv_jk` (AKL007, 2026-12-24)
+
+`tests/properties/test_deriv_jk_atoms.cpp`, random generally contracted shells (l <= 3, two or three per atom, three
+atoms), spherical and Cartesian, two densities (a random symmetric one and a random non-symmetric one, which enters
+symmetrised). Reference: every ordered shell quartet, the four centre blocks of `DerivEngine::coulomb(a, b, c, d)` each
+added to the atom of its centre (`J[a][b] += g D_cd`, `K[a][c] += g D_bd`; DUSK's former way without its symmetry
+shortcuts). Largest deviation over omega 0, 0.3, -0.3, screening default and off: 2.3e-14 relative to max |J|, max |K|
+(criterion 1e-12); the same for an atom list `{2, 0, 2, 7}` (atom 7 has no shells: exact zeros; repeats bit-identical)
+and for every single-atom list (single-centre kernel calls). `sum_mn D'_mn J[k][x]_mn` and the same with `K` against
+`coulomb_4c_gradient(D', D, cj = 1)` / `(ck = 1)`, screening off, D' != D and D' = D, omega 0 / 0.3 / -0.3: 4.4e-15
+relative. 5-point central differences of `build_jk` (h = 1e-3 bohr, screening off) for every atom and direction: max
+|d| 3.4e-12 / 5.7e-12 (J / K, max |J| 0.83, max |K| 0.81; omega -0.3: 1.9e-12 / 3.4e-12). Sum over all atoms below
+1e-12 max |J| (criterion), every matrix exactly symmetric. Screening on the water dimer 10 A apart, def2-SVP, core
+density and a random density (rigorous bound: below threshold x skipped quartets per element):
+
+| threshold | max \|J - J_off\| sph / cart (max \|J\| 3.9) | max \|K - K_off\| sph / cart (max \|K\| 1.7 / 1.8) |
+|---|---|---|
+| 1e-14 (default) | 3.7e-15 / 3.6e-15 | 9.3e-16 / 1.1e-15 |
+| 1e-10 | 9.8e-12 / 8.4e-12 | 4.7e-12 / 1.2e-11 |
+| 1e-8 | 1.0e-9 / 1.2e-9 | 9.8e-11 / 1.1e-10 |
+| 1e-6 | 1.7e-9 / 1.7e-9 | 1.3e-10 / 1.1e-10 |
+
+(Values after the K bound fix below, 67df46d.) Single skipped quartet (review R12): three s shells on atoms 0, 1, 2,
+D nonzero only in the (1, 2) block, so K[0][0] is reached only by the orbit of (s1 s0|s2 s0), whose members
+(s1 s0|s2 s0) and (s2 s0|s1 s0) both add D_12. The first K weight `S_ac + S_ad + S_bc + S_bd` counted it once: up to
+1.97 tau from one quartet. Since 67df46d the K weight is doubled when the bra and ket pairs share a shell; over 81
+geometries and tau = 1.0001, 1.9999, 2.0001, 4.0001 x 2M the largest change of any J or K element is 0.98 tau
+(test case "one skipped quartet changes no element by more than the threshold").
+1, 3 and 4 threads and `buffer_bytes = 1` (one accumulation buffer at a time) give bit-identical results (omega 0 and
+-0.3, both angular types). `bite_coulomb_4c_deriv_jk` returns the C++ result bit for bit (J and K; K alone).
+alanine/def2-SVP (bench case `scf/derivjk`, default screening): `J - K/2` against DUSK's loop (`add_jk_deriv_exact`,
+ported into the bench) agrees to 6.1e-14 at max |F| 8.94 (6.9e-15 relative; every one of 24 runs, 1 and 8 threads).
 
 ### `ecp_hessian` and `ecp_deriv_atoms` (AKL007, 2026-12-11)
 

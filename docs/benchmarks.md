@@ -440,6 +440,29 @@ peak RSS of the process rose by 24 MB (1 thread) and 164 MB (8 threads) over the
 angular-table caches of the higher projection degrees (at most 64 MiB per thread, as for `ecp`); the `ecp_deriv_atoms`
 output is 20 MB (`3 natom nbf^2` doubles) and its work that of one unscreened gradient. No backlog row.
 
+### `coulomb_4c_deriv_jk` against DUSK's `DerivEngine::coulomb` loop and `coulomb_4c_gradient` (#49, AKL007, 2026-12-24)
+
+Bench case `scf/derivjk` (c26c017): alanine/def2-SVP (13 atoms, 119 functions, 1.37 M unique quartets), core density,
+default screening, the derivative matrices `J - K/2` of all 13 atoms (`J` and `K` requested) against (a) DUSK's
+`add_jk_deriv_exact` (8ea8a18, ported into the bench: unique quartets, `DerivEngine::coulomb` per quartet, one 3N nbf^2
+accumulator per thread; same result to 6.9e-15 relative) and (b) one `coulomb_4c_gradient` call of the RHF term (a contracted
+quantity; cost placement only). `ab.sh` with the same tree on both sides, n = 12 rounds x 2 runs, minimum of 3
+repetitions per run, shared node (Xeon Platinum 8160); ratio = time of `coulomb_4c_deriv_jk` / time of the
+alternative, geometric mean over rounds with 95 % t-interval:
+
+| threads | `coulomb_4c_deriv_jk` | vs DUSK loop | vs `coulomb_4c_gradient` |
+|---|---|---|---|
+| 1 | 4.96 s | 0.470 [0.469, 0.471] (loop 10.53 s) | 1.489 [1.481, 1.497] (gradient 3.33 s) |
+| 8 | 0.709 s | 0.491 [0.486, 0.496] (loop 1.441 s) | 1.546 [1.537, 1.554] (gradient 0.457 s) |
+
+Profile at 1 thread (gperftools, before the last two changes): four-centre kernels on the derivative views about 55 %,
+`quartet_update` about 18 %, zeroing and folding the chunk buffers about 11 % (then the chunk cap `kFoldDoubles`
+2^28 -> 2^27 and in-place single-centre groups: 5.16 -> 4.88 s). Results bit-identical for every thread count.
+
+K bound doubled for quartets with a shared shell (R12, 67df46d) against 8deaf47: `ab.sh` n = 10, shared node AKL002G,
+`RESULT: 0 faster / 0 slower / 4 no difference`; 1 thread 1.001 [0.999, 1.003] (4.44 s), 8 threads 0.997
+[0.957, 1.040] (0.67 s). (`bench/20261224-041012-i49-r12fix`)
+
 ## Density-contracted drivers (suite `contracted`)
 Sizes: decane/def2-SVP nbf 250, naux 1146; benzene/def2-TZVP nbf 222, naux 558; benzene/def2-SVP nbf 114.
 Times in ms.

@@ -556,6 +556,33 @@ int bite_pnucp_gradient(const bite_basis* basis, const int64_t* shell_atom, int6
     bite::pnucp_gradient(*ab.b, q, D, qa, static_cast<int>(natom), out, o);
   });
 }
+int bite_coulomb_4c_deriv_jk(const bite_basis* orb, const int64_t* shell_atom, int64_t natom, int64_t ndens,
+                             const double* D, int64_t nD, const int64_t* atoms, int64_t natoms_list, double* J,
+                             int64_t nJ, double* K, int64_t nK, const bite_exec_options* opts) {
+  return guard([&] {
+    const AtomBasis ab(B(orb), shell_atom, natom);
+    const bite::ExecOptions o = exec_of(opts);
+    (void)count(natom, "natom");
+    require(natom <= std::numeric_limits<int>::max(), "natom too large");
+    const std::size_t nd = count(ndens, "ndens"), nl = count(natoms_list, "natoms_list");
+    require(nl == 0 || atoms != nullptr, "atoms is NULL");
+    check_shell_atoms(*ab.b, natom);
+    const std::size_t n = nbf_of(*ab.b);
+    check_in(D, nD, mul(nd, mul(n, n)), "D");
+    // sizes and capacities before anything of size natoms_list is allocated
+    const std::size_t need = mul(mul(nd, nl), mul(3, mul(n, n)));
+    if (J) check_out(J, nJ, need, "J buffer");
+    if (K) check_out(K, nK, need, "K buffer");
+    for (std::size_t k = 0; k < nl; ++k) require(atoms[k] >= 0 && atoms[k] < natom, "atoms entry outside [0, natom)");
+    std::vector<int> at;  // left empty when nothing is computed (the C++ call then only validates the basis)
+    if ((J || K) && need != 0) {
+      at.resize(nl);
+      for (std::size_t k = 0; k < nl; ++k) at[k] = static_cast<int>(atoms[k]);
+    }
+    bite::coulomb_4c_deriv_jk(*ab.b, nd, D, at, J, K, o);
+  });
+}
+
 int bite_ecp_gradient(const bite_basis* basis, const bite_ecp_centers* centers,
                       const int64_t* shell_atom, int64_t natom, const double* D, int64_t nD,
                       double* out, int64_t nout, const bite_exec_options* opts) {

@@ -37,6 +37,7 @@
 
 #include "bite/basis.hpp"
 #include "bite/drivers.hpp"
+#include "bite/fock.hpp"
 
 namespace bite {
 
@@ -251,5 +252,42 @@ void multipole_deriv_atoms(const Basis& basis, const std::array<double, 3>& orig
                            std::span<const int> atoms, double* out, const ExecOptions& opt = {});
 std::vector<double> multipole_deriv_atoms(const Basis& basis, const std::array<double, 3>& origin, int order,
                                           std::span<const int> atoms, const ExecOptions& opt = {});
+/// Per-atom derivative Coulomb and exchange matrices of the four-centre integrals at fixed densities (CPHF right-hand
+/// sides and derivative Fock matrices of an exact-integral Hessian; the matrix form of coulomb_4c_gradient):
+///   J[d][k][x][mu][nu] = sum_{la si} D[d]_{la si} d(mu nu|la si) / dR_{atoms[k], x}
+///   K[d][k][x][mu][nu] = sum_{la si} D[d]_{la si} d(mu la|nu si) / dR_{atoms[k], x}
+/// (J, K of build_jk, bite/fock.hpp, differentiated), the total derivative with every function centre on the atom
+/// (Shell::atom) moving. D: ndens x nbf x nbf row-major, symmetrised ((D + D^T)/2: exact for J; for K as build_jk
+/// without nonsymmetric_k, which is not used here). J or K may be null (not computed); each non-null output receives
+/// ndens * atoms.size() * 3 * nbf^2 doubles, [ndens][atoms.size()][3][nbf][nbf], OVERWRITTEN, exactly symmetric in mu,
+/// nu. atoms: any non-negative atom indices, any order, repeats allowed (an atom without shells gives zero matrices);
+/// the matrices of an atom agree for every list to rounding (the list changes only the summation order, through the
+/// chunking; screening decisions do not depend on it), so the caller batches atoms to bound memory.
+/// Relations: sum_mn D'_mn J[d][k][x]_mn = coulomb_4c_gradient(orb, D', D[d], cj = 1, no ck)[3 atoms[k] + x] and the
+/// same with K and ck = 1; sum over every atom of J[d][.][x] (K) = 0 (translational invariance) to rounding.
+/// UKS: D = {Dalpha, Dbeta}, J[Dtot] = J[0] + J[1]; a range-separated exchange part is a second call with opt.omega.
+/// Differentiated shells l <= 9 (max_angular_momentum - 1). std::invalid_argument for a shell with atom < 0 or l > 9,
+/// a negative entry of atoms, or a null D (with ndens, nbf and atoms non-empty).
+/// Method: unique shell quartets (8-fold symmetry; the total atom derivative has the symmetry of the integral), per
+/// quartet only the centre derivatives that the listed atoms need, by translational invariance where cheaper (all
+/// atoms: two kernel calls, one when the bra or the ket pair sits on one atom, none for one atom; a subset often one
+/// single-centre call), digested per listed atom as build_jk digests the integrals. Derivative pair data of every
+/// shell pair are held for the call (those of coulomb_4c_gradient).
+/// Screening (opt.screening; Estimate is treated as Rigorous): a quartet is skipped when a rigorous bound of its
+/// contribution to any element of any requested matrix, 2 max(Qd_ab Q_cd, Q_ab Qd_cd) times 2 (S_ab + S_cd) [J] plus
+/// c (S_ac + S_ad + S_bc + S_bd) [K] (Q, Qd: exact Schwarz factors of the pair and of its derivative view; S: sum of
+/// |D| over the shell block, largest over the densities; c = 2 if the bra and ket pairs share a shell, else 1), is
+/// below the threshold, so each skipped quartet changes each element of J and of K by less than the threshold. Screening::off(), enabled = false or a threshold <= 0 or infinite computes
+/// every quartet (a NaN threshold throws).
+/// Memory and reproducibility: one reduction buffer of 8 nmat * U * 3 nbf^2 bytes (nmat = ndens per requested matrix,
+/// U = distinct listed atoms) for the whole call, plus per-chunk accumulation buffers of the same size, at most
+/// max(1, opt.buffer_bytes / that) alive at a time (measured peak about window + 1.26 buffers with the pair data;
+/// buffer_bytes = 0: twice the output beside it), folded in chunk order (per stripe, in parallel): bit-identical for
+/// every thread count and every buffer_bytes; fewer buffers than threads idle some threads.
+void coulomb_4c_deriv_jk(const Basis& orb, std::size_t ndens, const double* D, std::span<const int> atoms, double* J,
+                         double* K, const ExecOptions& opt = {});
+/// ndens = D.size() / nbf^2 (must divide exactly); J / K empty if not requested.
+JKResult coulomb_4c_deriv_jk(const Basis& orb, std::span<const double> D, std::span<const int> atoms,
+                             bool want_j = true, bool want_k = true, const ExecOptions& opt = {});
 
 }  // namespace bite
