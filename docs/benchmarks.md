@@ -2487,3 +2487,29 @@ Order 3 unchanged: the `ao_d3` cases of the same job, new against old, 8 of 8 no
 function except `ao_shell_radii` the same instructions at the same offsets; disassembly compared); in `ao_grid_d3.cpp`
 only the entry `eval_d3` changed (the deriv-4 dispatch), the `shell_out<3, ...>` and `cart_all<3, ...>` bodies are
 the same instructions, 64 bytes further on.
+
+## AKL005, 2026-12-23: built-in blocked Cholesky, L^-T and condition estimate without BLAS (issue #41, backlog F6)
+
+DUSK's config B (BITE built with `BITE_BLAS=NONE`) spent 0.99 s in `ri_fitter` (the `DensityFitter` constructor) on
+sucrose against 0.09 s with MKL. Profile of the old no-BLAS constructor (sucrose / def2-universal-jkfit, naux 2143,
+4 threads, AKL033): metric 0.031 s, Cholesky 1.40 s (unblocked, one thread: 94 %), condition estimate 0.026 s;
+`inverse_root()` (forward substitution + transpose) another 1.13 s. Now `cholesky_fixed_tiles`, `cholesky_condition`
+and `inverse_transpose_lower_fixed` of the no-BLAS build are blocked like the MKL path (128 tiles, 6 x 8 register
+tiles with `simd::fmadd`, OpenMP over tiles; naux <= 128 unchanged). New case `fitter_setup` (constructor; constructor +
+`inverse_root`). `ab.sh` cannot build BLAS-free variants, so the same interleaved scheme by hand
+(`scratch-w52-i41/ab_noblas.sh`: BITE_BLAS=NONE bite_bench of both trees, OpenMP IOMP and OFF, one Slurm job, order
+alternating per round, summarised with `ab.sh --summary`): AKL005 shared node (16 cpus, Xeon 8160), n = 12, old =
+a442c42 + the bench case (`bench/20261223-191704-i41-noblas`). Ratio new / old with 95 % interval, median times:
+
+| Case | OpenMP | 1 thread | 4 threads | 8 threads |
+|---|---|---|---|---|
+| construct | on | 0.301 [0.287, 0.316] (0.797 -> 0.237 s) | 0.124 [0.117, 0.132] (0.735 -> 0.091 s) | 0.093 [0.091, 0.095] (0.709 -> 0.067 s) |
+| construct + inverse_root | on | 0.256 [0.252, 0.260] (1.418 -> 0.367 s) | 0.100 [0.099, 0.102] (1.349 -> 0.134 s) | 0.075 [0.071, 0.078] (1.337 -> 0.097 s) |
+| construct | off | 0.296 [0.288, 0.305] (0.793 -> 0.232 s) | (serial) 0.285 | (serial) 0.293 |
+| construct + inverse_root | off | 0.262 [0.256, 0.269] (1.414 -> 0.367 s) | (serial) 0.270 | (serial) 0.269 |
+
+Config A (MKL) on the same node type, `ab.sh` n = 10 (`bench/20261223-193043-i41-mkl-fitter`): construct 0.163 /
+0.075 / 0.060 s at 1 / 4 / 8 threads, unchanged (6 of 6 cases no difference; L, X and the estimate memcmp-equal to
+a442c42). No-BLAS / MKL for the constructor: 1.45x / 1.22x / 1.12x (before 4.9x / 9.8x / 11.9x). Rounding: L differs
+from the old no-BLAS factor by 4.8e-10 of max|L| (old no-BLAS vs MKL: 4.8e-10), X by 1.9e-8 of max|X| (1.5e-8), the
+condition estimate (9.8e9) by 2.2e-8 relative (4.3e-9); L, X and the estimate are bit-identical for 1 and 4 threads.

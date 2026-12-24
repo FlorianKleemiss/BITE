@@ -13,6 +13,7 @@
 
 #include "bite/config.hpp"
 #include "drivers/parallel.hpp"
+#include "math/simd.hpp"
 
 #if BITE_HAVE_MKL
 #include <mkl_cblas.h>
@@ -686,6 +687,199 @@ int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthread
 
 #else  // Built-in implementation
 
+namespace {
+namespace sd = bite::simd;
+
+// Blocked kernels of the built-in factorisation, inverse root and condition estimate (no BLAS). Every output element
+// is computed by one thread in an order fixed by n alone, so the bits do not depend on nthreads.
+// shortcut: block sizes chosen for the caches of one CPU type (Xeon 8160: 32 KiB L1, 1 MiB L2), not swept (one
+// setting timed, docs/benchmarks.md "built-in blocked Cholesky"); other values change only speed and rounding
+constexpr int kTile = 128;        // square tiles of the factorisation, column tiles of X = L^-T
+constexpr int kSubTile = 32;      // tiles of the sequential diagonal-tile factorisation
+constexpr int kPanelRows = 64;    // rows per task of the panel solve
+constexpr int kInvRows = 64;      // rows of X = L^-T per task
+constexpr int kKc = 256;          // k blocking of the tile product (packed panel of 8 x 256 doubles in L1)
+constexpr int kSolveTile = 256;   // diagonal blocks of the blocked triangular solves (condition estimate)
+constexpr int kSolveRows = 256;   // rows per task of the forward solve update
+constexpr int kSolveCols = 512;   // columns per task of the backward solve update
+constexpr int kNR = 8;            // columns of a register tile
+constexpr int kNV = kNR / sd::width < 1 ? 1 : kNR / sd::width;  // vectors per tile row
+constexpr int kMR = std::clamp(12 / kNV, 1, 6);  // rows of a register tile: 12 accumulator vectors with AVX2
+constexpr int kRB = 8 * sd::width;               // rows per chunk of the triangular solve: 8 accumulator vectors
+static_assert(kNR % sd::width == 0 || sd::width > kNR, "register tile width");
+
+/// Bp[(jb * kc + p) * kNR + c] = B[jb * kNR + c][p] for the n rows of B (row-major, ldb); rows beyond n are zero.
+void pack_rows(int n, int kc, const double* B, int ldb, double* Bp) {
+  for (int jb = 0; jb * kNR < n; ++jb) {
+    double* d = Bp + static_cast<size_t>(jb) * static_cast<size_t>(kc) * kNR;
+    const int nc = std::min(kNR, n - jb * kNR);
+    for (int c = 0; c < kNR; ++c) {
+      if (c < nc) {
+        const double* b = B + at(jb * kNR + c, 0, ldb);
+        for (int p = 0; p < kc; ++p) d[p * kNR + c] = b[p];
+      } else {
+        for (int p = 0; p < kc; ++p) d[p * kNR + c] = 0.0;
+      }
+    }
+  }
+}
+
+/// C[r][c] -= sum_p A[r][p] Bp[p][c] for r < MR, c < nc: one register tile, one fused chain per element.
+template <int MR>
+void tile_nt(int kc, const double* A, int lda, const double* Bp, double* C, int ldc, int nc) {
+  sd::vd acc[MR][kNV];
+  BITE_UNROLL_FULL for (int r = 0; r < MR; ++r)
+    BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) acc[r][v] = sd::set1(0.0);
+  for (int p = 0; p < kc; ++p) {
+    sd::vd b[kNV];
+    BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) b[v] = sd::load(Bp + p * kNR + v * sd::width);
+    BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) {
+      const sd::vd a = sd::set1(A[at(r, p, lda)]);
+      BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) acc[r][v] = sd::fmadd(a, b[v], acc[r][v]);
+    }
+  }
+  if (nc == kNR) {
+    BITE_UNROLL_FULL for (int r = 0; r < MR; ++r)
+      BITE_UNROLL_FULL for (int v = 0; v < kNV; ++v) {
+        double* c = C + at(r, v * sd::width, ldc);
+        sd::store(c, sd::load(c) - acc[r][v]);
+      }
+  } else {
+    for (int r = 0; r < MR; ++r) {
+      double t[kNV * sd::width];
+      for (int v = 0; v < kNV; ++v) sd::store(t + v * sd::width, acc[r][v]);
+      for (int c = 0; c < nc; ++c) C[at(r, c, ldc)] -= t[c];
+    }
+  }
+}
+
+template <int R>
+void tile_nt_rows(int rows, int kc, const double* A, int lda, const double* Bp, double* C, int ldc, int nc) {
+  if constexpr (R >= 1) {
+    if (rows == R)
+      tile_nt<R>(kc, A, lda, Bp, C, ldc, nc);
+    else
+      tile_nt_rows<R - 1>(rows, kc, A, lda, Bp, C, ldc, nc);
+  }
+}
+
+/// C (m x n, ldc) -= A (m x k, lda) B (n x k, ldb)^T. lower (square diagonal tile, m == n): only the register tiles
+/// that touch the lower triangle are computed (elements above the diagonal inside them are written too).
+void gemm_nt_sub(int m, int n, int k, const double* A, int lda, const double* B, int ldb, double* C, int ldc, bool lower,
+                 std::vector<double>& buf) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
+  const int njb = (n + kNR - 1) / kNR;
+  for (int p0 = 0; p0 < k; p0 += kKc) {
+    const int kc = std::min(kKc, k - p0);
+    buf.resize(static_cast<size_t>(njb) * static_cast<size_t>(kc) * kNR);
+    pack_rows(n, kc, B + p0, ldb, buf.data());
+    for (int jb = 0; jb < njb; ++jb) {
+      const int j0 = jb * kNR, nc = std::min(kNR, n - j0);
+      const double* bp = buf.data() + static_cast<size_t>(jb) * static_cast<size_t>(kc) * kNR;
+      int i = lower ? j0 : 0;
+      for (; i + kMR <= m; i += kMR) tile_nt<kMR>(kc, A + at(i, p0, lda), lda, bp, C + at(i, j0, ldc), ldc, nc);
+      if (i < m) tile_nt_rows<kMR - 1>(m - i, kc, A + at(i, p0, lda), lda, bp, C + at(i, j0, ldc), ldc, nc);
+    }
+  }
+}
+
+/// A (m x k, lda) <- A L^-T for the lower-triangular k x k L (ldl, nonzero diagonal): X L^T = A column by column, in
+/// chunks of kRB rows held transposed (one vector lane per row).
+void trsm_rlt(int m, int k, const double* L, int ldl, double* A, int lda, std::vector<double>& buf) {
+  if (m <= 0 || k <= 0) return;
+  constexpr int RV = kRB / sd::width;
+  buf.resize(static_cast<size_t>(k) * kRB);
+  double* P = buf.data();
+  for (int i0 = 0; i0 < m; i0 += kRB) {
+    const int rb = std::min(kRB, m - i0);
+    for (int r = 0; r < kRB; ++r) {
+      const double* a = A + at(i0 + std::min(r, rb - 1), 0, lda);
+      for (int p = 0; p < k; ++p) P[p * kRB + r] = r < rb ? a[p] : 0.0;
+    }
+    for (int j = 0; j < k; ++j) {
+      const double* lj = L + at(j, 0, ldl);
+      sd::vd acc[RV];
+      BITE_UNROLL_FULL for (int v = 0; v < RV; ++v) acc[v] = sd::load(P + j * kRB + v * sd::width);
+      for (int p = 0; p < j; ++p) {
+        const sd::vd l = sd::set1(-lj[p]);
+        BITE_UNROLL_FULL for (int v = 0; v < RV; ++v) acc[v] = sd::fmadd(l, sd::load(P + p * kRB + v * sd::width), acc[v]);
+      }
+      const sd::vd d = sd::set1(lj[j]);
+      BITE_UNROLL_FULL for (int v = 0; v < RV; ++v) sd::store(P + j * kRB + v * sd::width, acc[v] / d);
+    }
+    for (int r = 0; r < rb; ++r) {
+      double* a = A + at(i0 + r, 0, lda);
+      for (int p = 0; p < k; ++p) a[p] = P[p * kRB + r];
+    }
+  }
+}
+
+/// Unblocked Cholesky of the lower triangle (lda), as fallback::cholesky without the final zeroing.
+int potrf_unblocked(int n, double* A, int lda) {
+  for (int i = 0; i < n; ++i) {
+    double* Li = A + at(i, 0, lda);
+    for (int j = 0; j <= i; ++j) {
+      const double* Lj = A + at(j, 0, lda);
+      const double s = Li[j] - dot(Li, Lj, j);
+      if (i == j) {
+        if (!(s > 0.0) || !std::isfinite(s)) return i + 1;
+        Li[i] = std::sqrt(s);
+      } else {
+        Li[j] = s / Lj[j];
+      }
+    }
+  }
+  return 0;
+}
+
+/// Sequential blocked Cholesky (kSubTile columns per step) of one diagonal tile; strict upper triangle garbage.
+int potrf_serial(int n, double* A, int lda, std::vector<double>& buf) {
+  for (int k0 = 0; k0 < n; k0 += kSubTile) {
+    const int kw = std::min(kSubTile, n - k0), r0 = k0 + kw;
+    if (const int info = potrf_unblocked(kw, A + at(k0, k0, lda), lda); info != 0) return k0 + info;
+    if (r0 == n) break;
+    trsm_rlt(n - r0, kw, A + at(k0, k0, lda), lda, A + at(r0, k0, lda), lda, buf);
+    gemm_nt_sub(n - r0, n - r0, kw, A + at(r0, k0, lda), lda, A + at(r0, k0, lda), lda, A + at(r0, r0, lda), lda, true,
+                buf);
+  }
+  return 0;
+}
+
+/// x <- (L L^T)^-1 x in diagonal blocks of kSolveTile; the updates outside the diagonal blocks spread over threads.
+void cholesky_solve_blocked(int n, const double* L, double* x, int nthreads) {
+  const int nb = kSolveTile, nt = (n + nb - 1) / nb;
+  for (int k = 0; k < nt; ++k) {  // L y = x
+    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
+    for (int i = k0; i < k1; ++i) x[i] = (x[i] - dot(L + at(i, k0, n), x + k0, i - k0)) / L[at(i, i, n)];
+    if (k1 == n) break;
+    drv::parallel_tasks(static_cast<size_t>((n - k1 + kSolveRows - 1) / kSolveRows), nthreads,
+                        [&](size_t t, drv::ThreadState&) {
+                          const int i0 = k1 + static_cast<int>(t) * kSolveRows, i1 = std::min(n, i0 + kSolveRows);
+                          for (int i = i0; i < i1; ++i) x[i] -= dot(L + at(i, k0, n), x + k0, k1 - k0);
+                        });
+  }
+  for (int k = nt - 1; k >= 0; --k) {  // L^T x = y
+    const int k0 = k * nb, k1 = std::min(n, k0 + nb);
+    for (int i = k1 - 1; i >= k0; --i) {
+      const double xi = x[i] / L[at(i, i, n)];
+      x[i] = xi;
+      const double* r = L + at(i, 0, n);
+      for (int c = k0; c < i; ++c) x[c] -= r[c] * xi;
+    }
+    if (k0 == 0) break;
+    drv::parallel_tasks(static_cast<size_t>((k0 + kSolveCols - 1) / kSolveCols), nthreads,
+                        [&](size_t t, drv::ThreadState&) {
+                          const int c0 = static_cast<int>(t) * kSolveCols, c1 = std::min(k0, c0 + kSolveCols);
+                          for (int i = k0; i < k1; ++i) {
+                            const double xi = x[i];
+                            const double* r = L + at(i, 0, n);
+                            for (int c = c0; c < c1; ++c) x[c] -= r[c] * xi;
+                          }
+                        });
+  }
+}
+}  // namespace
+
 int cholesky(int n, double* A, int) { return fallback::cholesky(n, A); }
 void cholesky_solve(int n, int nrhs, const double* L, double* B, int) { fallback::cholesky_solve(n, nrhs, L, B); }
 void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
@@ -705,18 +899,74 @@ void trmm_right_upper_tiled_range(int m, int n, const double* U, double* B, int,
   if (q0 != q1) fallback::trmm_right_upper(m, n, U, B);
 }
 int invert_lower(int n, double* A, int) { return fallback::invert_lower(n, A); }
-int cholesky_fixed_tiles(int n, double* A, int) { return fallback::cholesky(n, A); }
-int inverse_transpose_lower_fixed(int n, const double* L, double* X, int) {
+
+int cholesky_fixed_tiles(int n, double* A, int nthreads) {
   require_size(n);
-  std::vector<double> Y(L, L + static_cast<size_t>(n) * static_cast<size_t>(n));
-  if (const int info = fallback::invert_lower(n, Y.data()); info != 0) return info;
-  for (int P = 0; P < n; ++P)
-    for (int Q = 0; Q < n; ++Q) X[at(P, Q, n)] = Q >= P ? Y[at(Q, P, n)] : 0.0;
+  if (n <= kTile) return fallback::cholesky(n, A);
+  // right-looking over kTile tiles: diagonal tile (sequential, blocked), panel solve in pieces of kPanelRows rows,
+  // trailing tile updates; the first failing pivot is reported as by fallback::cholesky (NaN / Inf propagate to it)
+  const int nb = kTile, nt = (n + nb - 1) / nb;
+  std::vector<double> dbuf;
+  std::vector<std::pair<int, int>> upd;
+  for (int k = 0; k < nt; ++k) {
+    const int k0 = k * nb, kw = std::min(nb, n - k0), r0 = k0 + kw;
+    double* Akk = A + at(k0, k0, n);
+    if (const int info = potrf_serial(kw, Akk, n, dbuf); info != 0) return k0 + info;
+    if (r0 == n) break;
+    drv::parallel_tasks(static_cast<size_t>((n - r0 + kPanelRows - 1) / kPanelRows), nthreads,
+                        [&](size_t p, drv::ThreadState& ts) {
+                          const int i0 = r0 + static_cast<int>(p) * kPanelRows, iw = std::min(kPanelRows, n - i0);
+                          trsm_rlt(iw, kw, Akk, n, A + at(i0, k0, n), n, ts.buf);
+                        });
+    upd.clear();
+    for (int i = k + 1; i < nt; ++i)
+      for (int j = k + 1; j <= i; ++j) upd.emplace_back(i, j);
+    drv::parallel_tasks(upd.size(), nthreads, [&](size_t t, drv::ThreadState& ts) {
+      const int i0 = upd[t].first * nb, j0 = upd[t].second * nb;
+      const int iw = std::min(nb, n - i0), jw = std::min(nb, n - j0);
+      gemm_nt_sub(iw, jw, kw, A + at(i0, k0, n), n, A + at(j0, k0, n), n, A + at(i0, j0, n), n, i0 == j0, ts.buf);
+    });
+  }
+  for (int i = 0; i + 1 < n; ++i) std::fill(A + at(i, i + 1, n), A + at(i + 1, 0, n), 0.0);
   return 0;
 }
+
+int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthreads) {
+  require_size(n);
+  for (int i = 0; i < n; ++i) {
+    const double d = L[at(i, i, n)];
+    if (d == 0.0 || !std::isfinite(d)) return i + 1;
+  }
+  if (n <= kTile) {
+    std::vector<double> Y(L, L + static_cast<size_t>(n) * static_cast<size_t>(n));
+    if (const int info = fallback::invert_lower(n, Y.data()); info != 0) return info;
+    for (int P = 0; P < n; ++P)
+      for (int Q = 0; Q < n; ++Q) X[at(P, Q, n)] = Q >= P ? Y[at(Q, P, n)] : 0.0;
+    return 0;
+  }
+  // rows J = [j0, j0 + jw) of X: X[J, j0:] L[j0:, j0:]^T = I[J, j0:] (X[J, :j0] = 0), solved in column tiles T:
+  // X[J, T] = (I[J, T] - X[J, j0:t0] L[T, j0:t0]^T) L[T, T]^-T; largest row blocks first
+  drv::parallel_tasks(static_cast<size_t>((n + kInvRows - 1) / kInvRows), nthreads, [&](size_t b, drv::ThreadState& ts) {
+    const int j0 = static_cast<int>(b) * kInvRows, jw = std::min(kInvRows, n - j0);
+    double* Xb = X + at(j0, 0, n);
+    std::fill(Xb, Xb + static_cast<size_t>(jw) * static_cast<size_t>(n), 0.0);
+    for (int r = 0; r < jw; ++r) Xb[at(r, j0 + r, n)] = 1.0;
+    for (int t0 = j0; t0 < n;) {
+      const int t1 = std::min(n, (t0 / kTile + 1) * kTile);
+      gemm_nt_sub(jw, t1 - t0, t0 - j0, Xb + j0, n, L + at(t0, j0, n), n, Xb + t0, n, false, ts.buf);
+      trsm_rlt(jw, t1 - t0, L + at(t0, t0, n), n, Xb + t0, n, ts.tmp);
+      t0 = t1;
+    }
+    for (int r = 1; r < jw; ++r) std::fill(Xb + at(r, j0, n), Xb + at(r, j0 + r, n), 0.0);
+  });
+  return 0;
+}
+
 int eigh(int n, double* A, double* w, int) { return fallback::eigh(n, A, w); }
-double cholesky_condition(int n, const double* L, double anorm1, int) {
-  return fallback::cholesky_condition(n, L, anorm1);
+double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
+  require_size(n);
+  if (n <= kTile) return fallback::cholesky_condition(n, L, anorm1);
+  return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve_blocked(n, L, x, nthreads); });
 }
 
 #endif
