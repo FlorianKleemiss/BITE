@@ -409,6 +409,10 @@ Profile at 1 thread (gperftools, before the last two changes): four-centre kerne
 `quartet_update` about 18 %, zeroing and folding the chunk buffers about 11 % (then the chunk cap `kFoldDoubles`
 2^28 -> 2^27 and in-place single-centre groups: 5.16 -> 4.88 s). Results bit-identical for every thread count.
 
+K bound doubled for quartets with a shared shell (R12, 67df46d) against 8deaf47: `ab.sh` n = 10, shared node AKL002G,
+`RESULT: 0 faster / 0 slower / 4 no difference`; 1 thread 1.001 [0.999, 1.003] (4.44 s), 8 threads 0.997
+[0.957, 1.040] (0.67 s). (`bench/20261224-041012-i49-r12fix`)
+
 ## Density-contracted drivers (suite `contracted`)
 Sizes: decane/def2-SVP nbf 250, naux 1146; benzene/def2-TZVP nbf 222, naux 558; benzene/def2-SVP nbf 114.
 Times in ms.
