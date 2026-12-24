@@ -2669,3 +2669,56 @@ the AVX-512 and the AVX2 kernel (`-DBITE_NO_AVX512_DISPATCH`), `b_tensor_pairs` 
 columns of the full two-pass tensor. The MKL B tensor of this tree is memcmp-equal to a442c42 at 1 / 4 / 8 threads.
 The rest of the gap to MKL: its product runs faster per core (AVX-512 `dtrmm` / `dgemm` tiles). Not done: the no-BLAS
 eigen decomposition (`fallback::eigh`).
+## AKL005, 2026-12-23: `contract_point_potential` screening per point block (issue #47, backlog row 33)
+
+Question (DUSK, issue #47): sucrose / def2-SVP HF, grid level 1, 97837 points, 16 threads: a full COSX K build takes
+7-8 s, an incremental one (max |dD| 1e-2 .. 6e-6) still 7.1 .. 4.1 s; DUSK suspected the per-(pair, point) bound.
+Bench case (new): sucrose / def2-SVP (432 functions, 204 shells), 2174 points per atom (97830) at 0.1 .. 8 bohr,
+weights 4 pi r^2 dr times a fuzzy partition, sorted into spatial blocks of <= 256 points like DUSK's grid; F = w X D
+(density-like D) or w X dD (dD = 1e-5 times another such matrix), calls of 8192 points with a plan, threshold 1e-11
+(DUSK's K screening at level 1: 10 x integral_threshold). Base: difference density 1.65 s, full 3.15 s (median of 12,
+AKL005): the same "half a build" floor.
+
+Where the incremental build went (gperftools, 16 threads, share of the call; base -> new):
+per-(pair, point) screening test 18 % -> 5 %; Hermite R / Boys kernels 30 % -> 35 %; contraction with F (indexed
+fma / gathers) 14 % -> 15 %; MKL gemm 11 % -> 13 %; OpenMP wait at the ends of the calls 10 % -> 12 %; memset /
+memcpy / libm 7 % -> 9 %. Only 17 % of the (pair, point)s are computed at 1e-11 (3.6e8 of 2.0e9), but at about
+twice the cost per (pair, point) of the full build (~110 ns against ~55 ns): a partly kept (pair, block) pays the
+gemm call, the gathers and the R set-up for few points.
+
+Change: per block of 128 consecutive points the bounding sphere and, per shell, the largest and smallest per-point
+factor maxima; per pair `block_screen` skips the block (bound at the nearest distance times the largest factors
+below the threshold), keeps every point (bound at the farthest distance times the smallest factors not below), or
+leaves it to the per-point rule. Both outcomes imply the per-point outcome at every point (distances moved
+outwards and the comparisons made with a 1e-12 relative margin; only for thresholds >= 1e-100 and blocks of >= 8
+points), so the computed (pair, point)s are those of the per-point rule. The per-point rule now computes flags
+(vectorised) before the kept indices, and a partly kept block of a pair of two non-s shells is contracted on the
+gathered kept points (each G element gets the same products in the same order). Outcomes
+(share of (pair, block)s skipped / kept whole / per point), 1e-11: difference density 37 / 1 / 62 %, full density
+10 / 51 / 39 %; at 1e-14: 17 / 24 / 59 % and 6 / 74 / 20 %.
+
+Results are bit-identical to the code before (scratch driver on the bench data, memcmp of G, 4.2e7 doubles each:
+full and difference density at thresholds 1e-14, 1e-12, 1e-11, 1e-10, 1e-8; and 1, 3, 16 threads identical on two
+calls at 1e-11), so the
+screening error is unchanged: max |G - G(off)| / (nbf tau) <= 0.027 at every threshold above; the point sum
+sum_g X G changes by -5.6e-10 (full, E = 4.50) and 5.7e-9 (difference, E = 5.2e-4) at 1e-11.
+
+`ab.sh` (old = 6ccf09c, the issue #42 branch plus this bench case, worktree `w52-i47-base`; new = this change),
+`pointpot` cases of the scf suite, n = 12 paired rounds, exclusive AKL005 (Xeon Platinum 8160),
+`bench/20261223-215105-i47-block2`, new / old with 95 % interval:
+
+| case | new / old | old -> new (median of 12) |
+|---|---|---|
+| COSX K sucrose / def2-SVP, 97830 points, difference density 1e-5, 1e-11, 16 threads | 0.788 [0.761, 0.816] | 1.65 s -> 1.30 s |
+| same, full density | 0.864 [0.819, 0.912] | 3.15 s -> 2.70 s |
+| contract benzene / decane 4000 points, 1 and 8 threads (default 1e-14) | 0.913 to 0.957, faster | |
+| small-call and plan-budget contract benzene 512 points in 8 / 64 / 512 points | 0.934 to 0.991 faster, one 0.998 no difference | |
+| contract 512 points in 1-point calls (no block tests below 8 points) | 1.003 [0.998, 1.008] / [0.997, 1.009], no difference | |
+| dense benzene 100 points, 1 / 8 threads | 0.984 [0.966, 1.002] / 0.974 [0.963, 0.986] | |
+| gradient cases (code unchanged) | 0.968 to 1.008, all inside their intervals | |
+
+A first run with block tests also on 1-point calls measured those at 1.006 [1.000, 1.011] / [1.000, 1.012]
+(`bench/20261223-213548-i47-block`, otherwise the same picture: difference density 0.785 [0.760, 0.812], full 0.849
+[0.801, 0.899]); hence the 8-point minimum. In DUSK terms, if its grid and factors behave like the bench case, an
+incremental build at 4.1 s would take about 3.2 s and a full one at 7-8 s about 6-7 s (not measured on DUSK's data);
+the rest of the floor is integral work on pairs the rule keeps plus per-(pair, block) overhead (backlog row 33).
