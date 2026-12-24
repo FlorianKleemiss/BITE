@@ -112,7 +112,8 @@ std::vector<double> coulomb_3c_hessian(const Basis& orb, const Basis& aux, std::
 /// coulomb_3c_hessian needs: nocc (nocc + 1) / 2 calls). Conventions of coulomb_3c_hessian: Gamma not required
 /// symmetric in m, n (every ordered pair counts, the pair block enters as Gamma_mn^P + Gamma_nm^P); orb and aux of
 /// one Angular type; shells l <= 8; any opt.omega. Dense form: Gamma[mu][nu][P] row-major, orb.nbf()^2 aux.nbf()
-/// doubles (n^2 naux: medium systems; the callback form below needs no tensor).
+/// doubles (n^2 naux: medium systems; the callback form below needs no tensor); it makes no symmetry assumption
+/// (both Gamma_mn^P and Gamma_nm^P are read) and has no symmetry flag.
 /// Method: per orbital shell pair (j <= i) the pair's Gamma block over every P is gathered once and the
 /// second-derivative views of the pair (A, AA, plain) are built once; per auxiliary shell one kernel call
 /// (kernel::coulomb_3c_hess_general: one R evaluation, the ket gathered per auxiliary function, the weight block
@@ -141,9 +142,13 @@ struct Coulomb3cWeights {
   /// row-major (buf is not zeroed). Called once per needed ordered pair, concurrently from several threads for
   /// different pairs (must be thread-safe); an exception propagates out of coulomb_3c_hessian_general.
   std::function<void(std::size_t ish, std::size_t jsh, double* buf)> block;
-  /// true: Gamma_mn^P = Gamma_nm^P for every m, n, P (e.g. RI-K); block is called for ish >= jsh only and an
-  /// off-diagonal pair block enters twice. false: block is also called for (jsh, ish), ish > jsh.
-  bool symmetric = true;
+  /// false (default, correct for every Gamma): block is called for (ish, jsh) and (jsh, ish), and an off-diagonal
+  /// pair block enters as Gamma_mn^P + Gamma_nm^P, as in the dense form. true: an opt-in speed-up (half the block
+  /// calls) that the CALLER must guarantee: Gamma_mn^P = Gamma_nm^P for every m, n, P (e.g. RI-K with symmetric
+  /// d_ij^P); block is then called for ish >= jsh only and an off-diagonal block enters twice. With true and a
+  /// non-symmetric Gamma, 2 Gamma_mn^P (mu in ish >= jsh) replaces Gamma_mn^P + Gamma_nm^P: a wrong result, not
+  /// detected.
+  bool symmetric = false;
   /// Optional (empty: no pair pre-screening, block is called for every pair). With screening, bound(ish, jsh) for
   /// ish >= jsh must return an upper bound of |Gamma_mn^P| over mu in ish, nu in jsh (both orders) and every P; a
   /// pair whose rigorous bound with it is below the threshold is skipped without calling block, and the work split

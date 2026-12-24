@@ -384,6 +384,24 @@ TEST_CASE("coulomb_3c_hessian_general: rank-3 non-symmetric Gamma vs 5-point FD 
       CHECK(dsum <= 1e-13 * s);
       CHECK(max_asymmetry(H, natom) == 0.0);
       CHECK(translation_residual(H, natom) <= 1e-12 * s);
+      // the same non-symmetric Gamma through a callback with default options (symmetric = false): identical to the
+      // dense form without screening, hence also within the FD tolerance; screened within the screening error
+      Coulomb3cWeights w;
+      CHECK(!w.symmetric);
+      w.block = [&](std::size_t ish, std::size_t jsh, double* buf) {
+        const ShellView a = orb.shell(ish), b = orb.shell(jsh);
+        for (std::size_t x = 0; x < static_cast<std::size_t>(a.nfunc); ++x)
+          for (std::size_t y = 0; y < static_cast<std::size_t>(b.nfunc); ++y)
+            std::copy_n(G.data() + ((a.offset + x) * n + b.offset + y) * m, m,
+                        buf + (x * static_cast<std::size_t>(b.nfunc) + y) * m);
+      };
+      const Vec Hc = coulomb_3c_hessian_general(orb, aux, w, opts(3, omega, false));
+      CHECK(bit_equal(Hc, H));
+      CHECK(max_abs_diff(Hc, F) <= 1e-9 * s);
+      const Vec Hcs = coulomb_3c_hessian_general(orb, aux, w, opts(3, omega, true));
+      MESSAGE("  callback, default options: max|H_cb - H_FD| = " << max_abs_diff(Hc, F) << ", screened vs off "
+                                                                 << max_abs_diff(Hcs, H));
+      CHECK(max_abs_diff(Hcs, H) <= 1e-12 * s);
     }
   }
 }

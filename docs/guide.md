@@ -511,7 +511,10 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     `Gamma = D (x) c` gives `coulomb_3c_hessian` to rounding (at most 4.3e-15 relative in the tests). The 3c function
     also takes a `Coulomb3cWeights` callback instead of the `n^2 naux` tensor: `block(ish, jsh, buf)` fills
     `buf[x][y][P]` of one orbital shell pair over every `P` (thread-safe, called concurrently for different pairs;
-    with `symmetric = true` only for `ish >= jsh`), e.g. as one small GEMM from the half-transformed
+    by default for both orders of a pair, correct for any `Gamma`; `symmetric = true` is an opt-in that halves the
+    calls to `ish >= jsh` and that the caller must guarantee, `Gamma_mn^P = Gamma_nm^P`: a non-symmetric `Gamma` then
+    gives a wrong result without an error; the dense form reads both orders and assumes nothing), e.g. as one small
+    GEMM from the half-transformed
     `X[mu][j][P] = sum_i C_mi d_ij^P`; an optional `bound(ish, jsh) >= max |Gamma|` over the pair lets screening skip a
     pair without calling `block`. Screening as `coulomb_3c_hessian`, the bound taken from the triple's own weight
     block (rigorous for any `Gamma`). Per orbital shell pair the second-derivative views are built once and per
