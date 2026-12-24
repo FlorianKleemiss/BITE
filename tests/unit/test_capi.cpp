@@ -251,6 +251,11 @@ TEST_CASE("capi: ECP loading, ECP integrals and contracted gradients match C++ b
                                    nullptr) == BITE_ERR_INVALID_ARGUMENT);
     CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D) - 1, at64, 3, J.data(), len(J), nullptr,
                                    0, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+    // a huge natoms_list is rejected by the capacity check before anything of that size is allocated
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, int64_t{1} << 40, J.data(), len(J),
+                                   nullptr, 0, nullptr) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, int64_t{1} << 62, J.data(), len(J),
+                                   nullptr, 0, nullptr) == BITE_ERR_INVALID_ARGUMENT);  // size overflow
   }
 }
 

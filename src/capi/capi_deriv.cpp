@@ -449,17 +449,19 @@ int bite_coulomb_4c_deriv_jk(const bite_basis* orb, const int64_t* shell_atom, i
     require(natom <= std::numeric_limits<int>::max(), "natom too large");
     const std::size_t nd = count(ndens, "ndens"), nl = count(natoms_list, "natoms_list");
     require(nl == 0 || atoms != nullptr, "atoms is NULL");
-    std::vector<int> at(nl);
-    for (std::size_t k = 0; k < nl; ++k) {
-      require(atoms[k] >= 0 && atoms[k] < natom, "atoms entry outside [0, natom)");
-      at[k] = static_cast<int>(atoms[k]);
-    }
     check_shell_atoms(*ab.b, natom);
     const std::size_t n = nbf_of(*ab.b);
     check_in(D, nD, mul(nd, mul(n, n)), "D");
+    // sizes and capacities before anything of size natoms_list is allocated
     const std::size_t need = mul(mul(nd, nl), mul(3, mul(n, n)));
     if (J) check_out(J, nJ, need, "J buffer");
     if (K) check_out(K, nK, need, "K buffer");
+    for (std::size_t k = 0; k < nl; ++k) require(atoms[k] >= 0 && atoms[k] < natom, "atoms entry outside [0, natom)");
+    std::vector<int> at;  // left empty when nothing is computed (the C++ call then only validates the basis)
+    if ((J || K) && need != 0) {
+      at.resize(nl);
+      for (std::size_t k = 0; k < nl; ++k) at[k] = static_cast<int>(atoms[k]);
+    }
     bite::coulomb_4c_deriv_jk(*ab.b, nd, D, at, J, K, o);
   });
 }

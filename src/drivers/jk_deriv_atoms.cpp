@@ -22,9 +22,14 @@
 // Q of the pair and Qd = max(||dA ab||, ||a dB b||) of its derivative view, every element of a centre block satisfies
 // |d(ab|cd)/dA_x| <= Qd_ab Q_cd (C, D: Q_ab Qd_cd), so every group block (at most two centres, or minus at most one by
 // translational invariance) is bounded by 2 M, M = max(Qd_ab Q_cd, Q_ab Qd_cd). The orbit of the quartet adds to an
-// element of J at most 2 M * 2 (S_IJ + S_KL) and to an element of K at most 2 M (S_IK + S_IL + S_JK + S_JL), S_XY the
-// sum of |D| over the shell block (X, Y) (per density; the maximum over the densities is used). A quartet is skipped
-// when that bound is below the threshold: each skipped quartet changes each element by less than the threshold.
+// element of J at most 2 M * 2 (S_IJ + S_KL) and to an element of K at most 2 M c (S_IK + S_IL + S_JK + S_JL), S_XY the
+// sum of |D| over the shell block (X, Y) (per density; the maximum over the densities is used). K: an element (m, n),
+// m in shell X, n in shell Y, receives sum_ls D_ls (ml|ns) over the orbit members with {X, l} one pair and {Y, s} the
+// other, so (l, s) runs over the block (partner of X in its pair, partner of Y in the other pair): one block if no
+// shell is in both pairs (c = 1); if the bra and ket pairs share a shell (I = K, ..., or the same pair), X and Y may
+// each sit in either pair and two blocks can add, e.g. I = K: (IJ|IL) and (IL|IJ) both give D_JL to K(I, I) (c = 2).
+// A quartet is skipped when that bound is below the threshold: each skipped quartet changes each element by less
+// than the threshold.
 //
 // Accumulation: every chunk sums into its own buffer of nmat * U * 3 * nbf^2 doubles (nmat = ndens per requested
 // matrix, U distinct listed atoms). StripedFold adds the buffers into the result in chunk order, per stripe of the
@@ -264,7 +269,7 @@ void deriv_jk_impl(const Basis& orb, size_t ndens, const double* D, std::span<co
     for (size_t d = 0; d < ndens; ++d) {
       double m = 0.0;
       for (size_t e = 0; e < ns * ns; ++e) m = std::max(m, S[d * ns * ns + e]);
-      wglob = std::max(wglob, (wantJ ? 4.0 * m : 0.0) + (wantK ? 4.0 * m : 0.0));
+      wglob = std::max(wglob, (wantJ ? 4.0 * m : 0.0) + (wantK ? 8.0 * m : 0.0));  // K: c = 2 at most
     }
   }
 
@@ -308,10 +313,11 @@ void deriv_jk_impl(const Basis& orb, size_t ndens, const double* D, std::span<co
     if (O.v[Jn].atom == a0 && O.v[Kn].atom == a0 && O.v[Ln].atom == a0) return true;
     if (!scr) return false;
     double w = 0.0;
+    const double ck = I == Kn || I == Ln || Jn == Kn || Jn == Ln ? 2.0 : 1.0;  // a shell in both pairs (head comment)
     for (size_t d = 0; d < ndens; ++d) {
       const double* Sd = S.data() + d * ns * ns;
       const double wd = (wantJ ? 2.0 * (Sd[I * ns + Jn] + Sd[Kn * ns + Ln]) : 0.0) +
-                        (wantK ? Sd[I * ns + Kn] + Sd[I * ns + Ln] + Sd[Jn * ns + Kn] + Sd[Jn * ns + Ln] : 0.0);
+                        (wantK ? ck * (Sd[I * ns + Kn] + Sd[I * ns + Ln] + Sd[Jn * ns + Kn] + Sd[Jn * ns + Ln]) : 0.0);
       w = std::max(w, wd);
     }
     return 2.0 * std::max(qd[P] * q[R], q[P] * qd[R]) * w < tau;

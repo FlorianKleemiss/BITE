@@ -552,10 +552,13 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   spin; a range-separated exchange part is a second call with `opt.omega` (`J = nullptr`). Contracted with a second
   density it is the gradient: `sum D'_mn J[d][k][x]_mn` = `coulomb_4c_gradient(orb, D', D[d], cj = 1)[3 atoms[k] + x]`
   (`K`: `ck = 1`; 4.4e-15 relative in the tests). Atom lists as for `nuclear_deriv_atoms`; memory `8 ndens
-  atoms.size() 3 nbf^2` bytes per matrix plus accumulation buffers of the same size per chunk in flight, at most
-  `opt.buffer_bytes` of them (default 4 GiB; at least one, then the threads take turns; results bit-identical for
-  every thread count and cap). Screening by `opt.screening` is rigorous per element (each skipped quartet changes each
-  element by less than the threshold). Per quartet only the centre derivatives that the listed atoms need are computed
+  atoms.size() 3 nbf^2` bytes per matrix for the output, the same again for one reduction buffer, plus accumulation
+  buffers of that size per chunk in flight, at most `opt.buffer_bytes` of them (default 4 GiB; at least one, then the
+  threads take turns; measured peak about window + 1.26 buffers beside the output; results bit-identical for every
+  thread count and cap). Screening by `opt.screening` is rigorous per element (each skipped quartet changes each
+  element of `J` and `K` by less than the threshold; bound `2 max(Qd Q, Q Qd)` times `2 (S_ab + S_cd)` for `J` and
+  `c (S_ac + S_ad + S_bc + S_bd)` for `K`, `S` block sums of `|D|`, `c = 2` when the bra and ket pairs share a shell,
+  else 1). Per quartet only the centre derivatives that the listed atoms need are computed
   (translational invariance: two kernel calls for four atoms, one when the bra or ket pair sits on one atom; one
   single-centre call for many quartets of a one-atom list). alanine/def2-SVP, all 13 atoms, `J` and `K` of one density:
   1.49 / 1.55 times one `coulomb_4c_gradient` call and 0.47 / 0.49 times DUSK's loop over

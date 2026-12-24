@@ -135,6 +135,8 @@ struct ExecOptions {
   /// build_jk: cap (bytes) on its per-chunk accumulation buffers alive at a time (each 8 x ndens x nbf^2 per
   /// requested J / K; at least one is always allowed). Fewer buffers than threads idle some threads; the
   /// results do not depend on it (bit-identical). Default 4 GiB.
+  /// coulomb_4c_deriv_jk (hessians.hpp): the same for its per-chunk buffers (each 8 x ndens x natoms x 3 nbf^2 per
+  /// requested J / K; one reduction buffer of that size exists besides them for the whole call).
   /// coulomb_4c_hessian: cap (bytes) on its derivative pair views. If the views of all kept shell pairs exceed it,
   /// they are built in phases over blocks of ket tiles instead of once (slower; threads wait while the cap admits no
   /// further work; one tile of 32 ket pairs and one bra pair are always allowed); the results do not depend on it.

@@ -174,14 +174,15 @@ std::vector<double> nuclear_deriv_atoms(const Basis& basis, std::span<const Poin
 /// shell pair are held for the call (those of coulomb_4c_gradient).
 /// Screening (opt.screening; Estimate is treated as Rigorous): a quartet is skipped when a rigorous bound of its
 /// contribution to any element of any requested matrix, 2 max(Qd_ab Q_cd, Q_ab Qd_cd) times 2 (S_ab + S_cd) [J] plus
-/// S_ac + S_ad + S_bc + S_bd [K] (Q, Qd: exact Schwarz factors of the pair and of its derivative view; S: sum of |D|
-/// over the shell block, largest over the densities), is below the threshold, so each skipped quartet changes each
-/// element by less than the threshold. Screening::off(), enabled = false or a threshold <= 0 or infinite computes
+/// c (S_ac + S_ad + S_bc + S_bd) [K] (Q, Qd: exact Schwarz factors of the pair and of its derivative view; S: sum of
+/// |D| over the shell block, largest over the densities; c = 2 if the bra and ket pairs share a shell, else 1), is
+/// below the threshold, so each skipped quartet changes each element of J and of K by less than the threshold. Screening::off(), enabled = false or a threshold <= 0 or infinite computes
 /// every quartet (a NaN threshold throws).
-/// Memory and reproducibility: per-chunk accumulation buffers of 8 nmat * U * 3 nbf^2 bytes (nmat = ndens per requested
-/// matrix, U = distinct listed atoms), at most max(1, opt.buffer_bytes / that) alive at a time, folded in chunk order
-/// (per stripe, in parallel): bit-identical for every thread count and every buffer_bytes; fewer buffers than threads
-/// idle some threads.
+/// Memory and reproducibility: one reduction buffer of 8 nmat * U * 3 nbf^2 bytes (nmat = ndens per requested matrix,
+/// U = distinct listed atoms) for the whole call, plus per-chunk accumulation buffers of the same size, at most
+/// max(1, opt.buffer_bytes / that) alive at a time (measured peak about window + 1.26 buffers with the pair data;
+/// buffer_bytes = 0: twice the output beside it), folded in chunk order (per stripe, in parallel): bit-identical for
+/// every thread count and every buffer_bytes; fewer buffers than threads idle some threads.
 void coulomb_4c_deriv_jk(const Basis& orb, std::size_t ndens, const double* D, std::span<const int> atoms, double* J,
                          double* K, const ExecOptions& opt = {});
 /// ndens = D.size() / nbf^2 (must divide exactly); J / K empty if not requested.

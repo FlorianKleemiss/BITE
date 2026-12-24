@@ -317,6 +317,51 @@ TEST_CASE("coulomb_4c_deriv_jk: screening against the threshold, thread counts, 
   }
 }
 
+// Review R12 reproducer: three s shells on atoms 0, 1, 2, D nonzero only in the (1, 2) block. The only quartet that
+// reaches K[0][0] is the orbit of (s1 s0|s2 s0) (bra and ket share shell 0), whose members (s1 s0|s2 s0) and
+// (s2 s0|s1 s0) both add D_12 to it: up to 2 x 2M |D_12|. With the weight counted once, a threshold just above 2M |D_12|
+// skipped the quartet and changed K[0][0] by up to 1.97 tau; the bound now doubles the K weight for such quartets.
+TEST_CASE("coulomb_4c_deriv_jk: one skipped quartet changes no element by more than the threshold (shared shell)") {
+  double worst = 0.0;
+  for (const double e0 : {0.3, 1.0, 3.0})
+    for (const double e1 : {0.3, 1.0, 3.0})
+      for (const double y : {0.0, 0.4, 1.0})
+        for (const double x2 : {0.5, 1.0, 2.0}) {
+          std::vector<Shell> sh(3);
+          const double ex[3] = {e0, e1, e1};
+          const Pos pos[3] = {{0.0, 0.0, 0.0}, {x2, 0.0, 0.0}, {x2, y, 0.2}};
+          for (int k = 0; k < 3; ++k) {
+            sh[static_cast<std::size_t>(k)].l = 0;
+            sh[static_cast<std::size_t>(k)].center = pos[k];
+            sh[static_cast<std::size_t>(k)].exponents = {ex[k]};
+            sh[static_cast<std::size_t>(k)].coefficients = {1.0};
+            sh[static_cast<std::size_t>(k)].atom = k;
+          }
+          const Basis b(std::move(sh), Angular::Spherical);
+          Vec D(9, 0.0);
+          D[1 * 3 + 2] = D[2 * 3 + 1] = 1.0;
+          const std::vector<ShellPair> pairs = {{0, 0}, {1, 0}, {1, 1}, {2, 0}, {2, 1}, {2, 2}};
+          const Coulomb3cDerivBounds bd = coulomb_3c_deriv_bounds(b, pairs, b);
+          const double M = std::max(bd.pair_qd[1] * bd.pair_q[3], bd.pair_q[1] * bd.pair_qd[3]);
+          ExecOptions off;
+          off.screening = Screening::off();
+          const JKResult r0 = coulomb_4c_deriv_jk(b, D, kAll, true, true, off);
+          for (const double f : {1.0001, 1.9999, 2.0001, 4.0001}) {  // tau in units of 2M |D_12|
+            ExecOptions o;
+            o.screening.threshold = f * 2.0 * M;
+            const JKResult r = coulomb_4c_deriv_jk(b, D, kAll, true, true, o);
+            const double tau = o.screening.threshold;
+            const double eK = maxdiff(r.K, r0.K) / tau, eJ = maxdiff(r.J, r0.J) / tau;
+            worst = std::max({worst, eK, eJ});
+            INFO("e0 " << e0 << " e1 " << e1 << " y " << y << " x2 " << x2 << " tau/2M " << f << ": K " << eK << " tau, J "
+                       << eJ << " tau");
+            CHECK(eK < 1.0);
+            CHECK(eJ < 1.0);
+          }
+        }
+  MESSAGE("shared-shell reproducer: largest |change| / tau " << worst);
+}
+
 TEST_CASE("coulomb_4c_deriv_jk: argument checks and empty cases") {
   const auto atoms = water();
   const Basis b = load_basis(atoms, "sto-3g");
