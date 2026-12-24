@@ -242,7 +242,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     return drv::thread_need(Workload::BuildJK, orb, opt, a);
   });
   const int nt = opt.nthreads;
-  const double tau = screen_threshold(opt);
+  const double tau = screen_threshold_finite(opt, D, ndens * n * n);
   const bool scr = tau > 0.0;
 
   // Only K sees the extra antisymmetric planes. Its quartet images contribute -Kacc[Da]^T,

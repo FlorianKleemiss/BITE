@@ -11,6 +11,8 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -18,6 +20,14 @@
 #include "bite/drivers.hpp"
 
 namespace bite::drv {
+
+/// True if no element of p[0, n) is NaN or infinite (used to switch value screening off, see
+/// ctr::screen_threshold_finite).
+inline bool all_finite(const double* p, std::size_t n) {
+  bool ok = true;
+  for (std::size_t i = 0; i < n; ++i) ok &= std::fabs(p[i]) <= std::numeric_limits<double>::max();
+  return ok;
+}
 
 [[noreturn]] inline void throw_bad_omega(const char* where, double omega) {
   char v[32];

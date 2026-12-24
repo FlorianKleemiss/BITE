@@ -246,7 +246,7 @@ void deriv_jk_impl(const Basis& orb, size_t ndens, const double* D, std::span<co
   if (!any) return;  // no listed atom carries a shell: zero matrices
 
   const int nt = opt.nthreads;
-  const double tau = screen_threshold(opt);
+  const double tau = screen_threshold_finite(opt, D, ndens * n2);
   const bool scr = tau > 0.0;
   const JKDensityParts dens(D, ndens, n, false);  // (D + D^T)/2
   const std::vector<double>& Ds = dens.values;

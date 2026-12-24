@@ -1552,7 +1552,7 @@ The plan depends on the thread count (the target does). The values do not, for t
 1. **Tensor drivers.** Tasks only decide which thread computes a block. Every output element is produced by one kernel call whose arguments (pair data, auxiliary data, `omega`) do not depend on the plan. Pair data are built into per-thread arenas, but their content does not depend on which thread built them. For the batched $(ab|P)$ list kernel the composition of the list does change with the plan; its header (`kernels.hpp`) states that every block is independent of the other shells in the list (per-lane R bit-identical to the scalar recursion, fixed reduction order, every GEMM element the same FMA chain). Screened elements are exact zeros. Each element is written once, so there are no reductions.
 2. **Contracted drivers and `build_jk`.** These sum over pairs or quartets. The work is cut into chunks by `fixed_chunks`, whose boundaries depend only on the costs, not on $n_t$. One chunk is one task and is processed sequentially in a fixed order. Each chunk accumulates into its own buffer, and `OrderedFold` adds the buffers to the target in chunk order 0, 1, 2, ...:
 
-Source: `src/drivers/contracted_detail.hpp` lines 154–169
+Source: `src/drivers/contracted_detail.hpp` lines 164–179
 ```cpp
   void submit(size_t c, double* buf) {
     std::unique_lock<std::mutex> lk(m_);

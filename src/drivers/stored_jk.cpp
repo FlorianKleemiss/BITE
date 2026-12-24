@@ -958,7 +958,7 @@ static void contract_impl(const StoredJK::Impl& m, size_t ndens, const double* D
   const bool wantJ = J != nullptr, wantK = K != nullptr;
   if (ndens == 0 || n == 0 || (!wantJ && !wantK)) return;
   const int nt = opt.nthreads;
-  const double tau = screen_threshold(opt);
+  const double tau = screen_threshold_finite(opt, D, ndens * n2);
   const bool scr = tau > 0.0;
 
   const JKDensityParts densities(D, ndens, n, wantK && opt.nonsymmetric_k);

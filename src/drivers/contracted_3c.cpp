@@ -89,7 +89,7 @@ struct Contract3 {
   std::vector<size_t> lgrp;           // l groups of jset: [lgrp[g], lgrp[g + 1])
 
   Contract3(const Shells& o, const Shells& x, FitMetric m, Mode md, const ExecOptions& op, size_t ndv, const double* inp)
-      : O(o), X(x), metric(m), mode(md), opt(op), tau(screen_threshold(op)), nd(ndv), in(inp) {
+      : O(o), X(x), metric(m), mode(md), opt(op), tau(screen_threshold_finite(op, inp, md == Mode::Gamma ? ndv * o.nbf * o.nbf : ndv * x.nbf)), nd(ndv), in(inp) {
     const bool scr = tau > 0.0;
     const int nt = opt.nthreads;
     const size_t n = O.nbf, naux = X.nbf;
