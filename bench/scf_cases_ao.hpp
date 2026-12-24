@@ -239,8 +239,164 @@ void scf_cases_ao_dn(Ctx& c, const int hi) {
   }
 }
 
+//   "ao_q4 <sys> <sph|cart> d<n> @<N>t": ao_values the way a DFT grid calls it, for the ao_values speed pass of
+//      W52 Q4. Blocks of 128 points (per atom 32 radii 0.05 .. 15 bohr, geometric, x 64 Fibonacci directions; a block
+//      is 2 consecutive radii around one atom: 192 blocks for benzene), shell list per block from
+//      ao_shell_radii(1e-10, deriv) (every shell whose cutoff sphere reaches the block's bounding sphere around the
+//      atom), called from N = 1 and 16 OpenMP threads over the blocks (schedule(dynamic, 1), one output buffer per
+//      thread; 1 pass over the blocks at 1 thread, 8 at 16 threads), minimum of 7 runs. Systems: benzene
+//      def2-TZVP (l <= 3) and def2-QZVPPD (g on C, f on H; data/basis/def2-qzvppd.gbs), spherical and cartesian,
+//      deriv 0..4. Printed: a 64-bit hash of the output bytes of all blocks (compare two builds for bit-identical
+//      results) and whether the 16-thread pass gives the same bytes as the 1-thread pass (memcmp per block).
+//      16 threads need OpenMP (skipped otherwise). "libcint" fields 0 (no alternative).
+void scf_cases_ao_q4(Ctx& c) {
+  struct Sys {
+    const char* label;
+    const char* orb;
+  };
+  const std::vector<Atom> atoms = testing::benzene();
+  for (const Sys& s : {Sys{"benzene/def2-TZVP", "def2-tzvp"}, Sys{"benzene/def2-QZVPPD", "def2-qzvppd"}})
+    for (const bool sph : {true, false})
+      for (int deriv = 0; deriv <= 4; ++deriv) {
+        const std::string base = std::string("ao_q4 ") + s.label + (sph ? " sph" : " cart") + " d" + std::to_string(deriv);
+        bool any = false;
+        for (int nt : {1, 16})
+          any = any || c.opt.filter.empty() ||
+                ("scf/" + base + " @" + std::to_string(nt) + "t").find(c.opt.filter) != std::string::npos;
+        if (!any) continue;
+        const fs::path f = fs::path(BITE_SOURCE_DIR) / "data" / "basis" / (std::string(s.orb) + ".gbs");
+        const Basis b = make_basis(atoms, load_gaussian94(f), sph ? Angular::Spherical : Angular::Cartesian);
+        const std::vector<double> rad = ao_shell_radii(b, 1e-10, deriv);
+        std::vector<AoBlock> blocks;
+        {
+          const int nrad = 32, ndir = 64, per_block = 2;
+          const double r0 = 0.05, r1 = 15.0, golden = 2.399963229728653;
+          for (const Atom& at : atoms)
+            for (int blk = 0; blk < nrad / per_block; ++blk) {
+              AoBlock B;
+              double rmax = 0.0;
+              for (int ir = blk * per_block; ir < (blk + 1) * per_block; ++ir) {
+                const double r = r0 * std::pow(r1 / r0, ir / (nrad - 1.0));
+                rmax = std::max(rmax, r);
+                for (int k = 0; k < ndir; ++k) {
+                  const double z = 1.0 - (2.0 * k + 1.0) / ndir, rho = std::sqrt(1.0 - z * z);
+                  const double phi = golden * k + 0.37 * ir;
+                  B.pts.push_back(at.position[0] + r * rho * std::cos(phi));
+                  B.pts.push_back(at.position[1] + r * rho * std::sin(phi));
+                  B.pts.push_back(at.position[2] + r * z);
+                }
+              }
+              for (std::size_t sh = 0; sh < b.nshell(); ++sh) {
+                const ShellView sv = b.shell(sh);
+                const double d = std::hypot(sv.center[0] - at.position[0], sv.center[1] - at.position[1],
+                                            sv.center[2] - at.position[2]);
+                if (rad[sh] > 0.0 && d - rmax <= rad[sh]) {
+                  B.shells.push_back(sh);
+                  B.nbf_list += static_cast<std::size_t>(sv.nfunc);
+                }
+              }
+              blocks.push_back(std::move(B));
+            }
+        }
+        const int nc = ao_ncomp(deriv);
+        std::size_t maxsz = 0;
+        double work = 0.0;
+        std::vector<std::size_t> off(blocks.size() + 1, 0);
+        for (std::size_t ib = 0; ib < blocks.size(); ++ib) {
+          const std::size_t sz = static_cast<std::size_t>(nc) * (blocks[ib].pts.size() / 3) * blocks[ib].nbf_list;
+          maxsz = std::max(maxsz, sz);
+          off[ib + 1] = off[ib] + sz;
+          work += static_cast<double>(blocks[ib].pts.size() / 3 * blocks[ib].nbf_list);
+        }
+        const auto run = [&](const AoBlock& B, double* o) {
+          ao_values(b, B.shells, B.pts.size() / 3, B.pts.data(), deriv, o);
+        };
+        // reference bytes: every block once on this thread; hash for comparing builds
+        std::vector<double> all(off.back());
+        for (std::size_t ib = 0; ib < blocks.size(); ++ib) run(blocks[ib], all.data() + off[ib]);
+        std::uint64_t hash = 0xcbf29ce484222325ull;
+        for (double v : all) {
+          std::uint64_t u;
+          std::memcpy(&u, &v, sizeof u);
+          hash = mix64(hash ^ u);
+        }
+        for (int nt : {1, 16}) {
+          const std::string name = base + " @" + std::to_string(nt) + "t";
+          if (!c.opt.filter.empty() && ("scf/" + name).find(c.opt.filter) == std::string::npos) continue;
+#if !BITE_HAVE_OPENMP
+          if (nt > 1) {
+            std::printf("[scf  ] %s: skipped (built without OpenMP)\n", name.c_str());
+            continue;
+          }
+#endif
+          // the same bytes from nt threads (each block into its own slot)
+          bool same = true;
+          {
+            std::vector<double> mt(off.back());
+            const long nb = static_cast<long>(blocks.size());
+#if BITE_HAVE_OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+#endif
+            for (long k = 0; k < nb; ++k)
+              run(blocks[static_cast<std::size_t>(k)], mt.data() + off[static_cast<std::size_t>(k)]);
+            same = std::memcmp(mt.data(), all.data(), all.size() * sizeof(double)) == 0;
+          }
+          const int passes = nt == 1 ? 1 : 8;
+          const int reps = c.opt.quick ? 2 : 7;
+          std::vector<std::vector<double>> bufs(static_cast<std::size_t>(nt), std::vector<double>(maxsz));
+          const auto pass = [&]() {
+            const long nk = static_cast<long>(blocks.size()) * passes;
+            std::vector<double> sink(static_cast<std::size_t>(nt), 0.0);
+            const double t0 = now_s();
+#if BITE_HAVE_OPENMP
+#pragma omp parallel num_threads(nt)
+#endif
+            {
+#if BITE_HAVE_OPENMP
+              const int tid = omp_get_thread_num();
+#else
+              const int tid = 0;
+#endif
+              std::vector<double>& o = bufs[static_cast<std::size_t>(tid)];
+              double sk = 0.0;
+#if BITE_HAVE_OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+              for (long k = 0; k < nk; ++k) {
+                run(blocks[static_cast<std::size_t>(k) % blocks.size()], o.data());
+                sk += o[0];
+              }
+              sink[static_cast<std::size_t>(tid)] = sk;
+            }
+            const double t = now_s() - t0;
+            for (double v : sink) detail::g_sink += v;
+            return t;
+          };
+          pass();  // warm-up (first touch of the buffers)
+          std::vector<double> t;
+          for (int r = 0; r < reps; ++r) t.push_back(pass());
+          Result res;
+          res.suite = "scf";
+          res.name = name;
+          res.n_tuples = res.n_timed = blocks.size() * static_cast<std::size_t>(passes);
+          res.n_integrals = work * passes;
+          res.gt_min = *std::min_element(t.begin(), t.end());
+          res.gt_med = detail::median(t);
+          const double nsw = 1e9 * nt / (work * passes);
+          std::printf("[scf  ] %-40s %7.3f ns/(pt*bf*thread) [med %7.3f]  N=%d  %zu blocks  %.2e pt*bf/pass  "
+                      "hash %016llx  %dt-vs-1t %s\n",
+                      name.c_str(), nsw * res.gt_min, nsw * res.gt_med, reps, blocks.size(), work,
+                      static_cast<unsigned long long>(hash), nt, same ? "bit-identical" : "MISMATCH");
+          std::fflush(stdout);
+          if (!same) c.failures.push_back("scf/" + name);
+          c.results.push_back(std::move(res));
+        }
+      }
+}
+
 void scf_cases_ao(Ctx& c) {
   scf_cases_ao_threads(c);
   scf_cases_ao_dn(c, 3);
   scf_cases_ao_dn(c, 4);
+  scf_cases_ao_q4(c);
 }
