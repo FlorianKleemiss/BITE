@@ -57,10 +57,14 @@
 // shortcut: deriv 3 (third derivatives, 2026-12-12, for a GGA XC Hessian) shares the d0-d2 machinery and had no
 // speed pass of its own: known-zero cartesian third derivatives (l < 3) are multiplied out, cart->sph runs over all
 // 20 components, d3_out recomputes the Kronecker sums per function.
-// shortcut: deriv 4 (fourth derivatives, 2026-12-23, issue #48, for Hessians of Laplacian meta-GGAs) likewise had no
-// speed pass: cart->sph over all 35 components, the 35 radial derivatives d^gamma g per contraction also for shells
-// whose functions need only some of them (only the Leibniz terms of zero angular derivatives, |beta| > l, are left
-// out, for l <= 6); the l > 6 path keeps about 100 KB of stack (cart and sbuf of 35 components).
+// deriv 4 (fourth derivatives, 2026-12-23, issue #48, for Hessians of Laplacian meta-GGAs): since W52 Q4 (2026-12-24)
+// shells of one primitive with 1 <= l <= 6 form components 20..34 from the separable form c e P_i(x) P_j(y) P_k(z)
+// (shell_ang_d4sep in ao_grid_kernels.hpp; within 4e-16 of the component maximum of the Leibniz sum, components 0..19
+// unchanged), d4 0.87 to 0.92 of the time before at 1 thread (docs/benchmarks.md).
+// shortcut: deriv 4 for s shells, contracted shells and l > 6 keeps the Leibniz sum: the 35 radial derivatives
+// d^gamma g per contraction also for shells whose functions need only some of them (only the Leibniz terms of zero
+// angular derivatives, |beta| > l, are left out, for l <= 6); cart->sph over all 35 components; the l > 6 path keeps
+// about 100 KB of stack (cart and sbuf of 35 components).
 // FILES. The kernels (angular part, shell_out, the batch loop) are in ao_grid_kernels.hpp; deriv 3 is evaluated in
 // its own translation unit, ao_grid_d3.cpp, entered from the public functions below for deriv > 2 (not from the
 // dispatcher eval), and deriv 4 in ao_grid_d4.cpp, entered from ao_grid_d3.cpp. In this file, with the deriv-3 path inlined into the dispatcher or referenced from it as an

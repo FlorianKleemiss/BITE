@@ -2856,3 +2856,11 @@ views are taken once per call. First look (`ab.sh`, n = 3, shared AKL002G, `benc
 to 0.92, d1 0.94 to 0.96 where outside the interval, 12 faster / 0 slower / 28 no difference; every output hash equal
 to the base and 16 threads equal to 1 thread in all 40 cases.
 
+Step 2, deriv 4 separable form: shells of one primitive with 1 <= l <= 6 take components 20..34 from
+d^alpha (x^i y^j z^k e^(-a r^2)) = P_i^(ax)(x) P_j^(ay)(y) P_k^(az)(z) e^(-a r^2) (`shell_ang_d4sep`), so the Leibniz
+sum and the 35 radial derivatives per contraction drop out there. Deviation from the Leibniz form: at most 3.8e-16 of
+each component's maximum over the points (C API dump of benzene def2-TZVP / def2-QZVPPD / cc-pVQZ, water cc-pV6Z and
+random shells l <= 10, spherical and cartesian, 2.1e7 of 1.1e8 doubles differ); components 0..19 and orders 0 to 3
+bit-identical. First look (n = 3, `bench/20261224-133027-q4-try2`, l >= 2 only): d4 at 1 thread 0.870 to 0.918; p
+shells added: a further 0.963 to 0.971 (`bench/20261224-q4-sepL1`, n = 6, d4 cases, 1 thread).
+
