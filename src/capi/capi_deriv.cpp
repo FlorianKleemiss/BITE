@@ -593,6 +593,44 @@ int bite_coulomb_2c_deriv_atoms(const bite_basis* aux, const int64_t* shell_atom
   });
 }
 
+int bite_coulomb_3c_deriv_atoms_mo(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                   const int64_t* aux_shell_atom, int64_t natom, const double* c1, int64_t nmo1,
+                                   int64_t nc1, const double* c2, int64_t nmo2, int64_t nc2, const int64_t* atoms,
+                                   int64_t natoms_list, double* out, int64_t nout, const bite_exec_options* opts) {
+  return guard([&] {
+    const std::vector<int> at = atom_list_of(atoms, natoms_list, natom);
+    const AtomBasis o(B(orb, "orb"), orb_shell_atom, natom);
+    const AtomBasis x(B(aux, "aux"), aux_shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    check_shell_atoms(*o.b, natom);
+    check_shell_atoms(*x.b, natom);
+    const std::size_t n1 = count(nmo1, "nmo1"), n2 = count(nmo2, "nmo2"), n = nbf_of(*o.b);
+    check_in(c1, nc1, mul(n, n1), "c1");
+    check_in(c2, nc2, mul(n, n2), "c2");
+    check_out(out, nout, mul(mul(at.size(), 3), mul(n1, n2, nbf_of(*x.b))));
+    bite::coulomb_3c_deriv_atoms_mo(*o.b, *x.b, bite::MOCoefficients{n1, {c1, n * n1}},
+                                    bite::MOCoefficients{n2, {c2, n * n2}}, at, out, op);
+  });
+}
+
+int bite_coulomb_3c_deriv_atoms_half(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                     const int64_t* aux_shell_atom, int64_t natom, const double* c2, int64_t nmo2,
+                                     int64_t nc2, const int64_t* atoms, int64_t natoms_list, double* out, int64_t nout,
+                                     const bite_exec_options* opts) {
+  return guard([&] {
+    const std::vector<int> at = atom_list_of(atoms, natoms_list, natom);
+    const AtomBasis o(B(orb, "orb"), orb_shell_atom, natom);
+    const AtomBasis x(B(aux, "aux"), aux_shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    check_shell_atoms(*o.b, natom);
+    check_shell_atoms(*x.b, natom);
+    const std::size_t n2 = count(nmo2, "nmo2"), n = nbf_of(*o.b);
+    check_in(c2, nc2, mul(n, n2), "c2");
+    check_out(out, nout, mul(mul(at.size(), 3), mul(n, n2, nbf_of(*x.b))));
+    bite::coulomb_3c_deriv_atoms_half(*o.b, *x.b, bite::MOCoefficients{n2, {c2, n * n2}}, at, out, op);
+  });
+}
+
 // ---- element bounds for a caller's bite_deriv_engine_coulomb_3c loop (bite::coulomb_3c_deriv_bounds) ----------
 int bite_coulomb_3c_deriv_bounds(const bite_basis* orb, const int64_t* pairs, int64_t npair, const bite_basis* aux,
                                  double* pair_q, double* pair_qd, int64_t pair_capacity, double* aux_q, double* aux_qd,

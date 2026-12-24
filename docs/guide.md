@@ -561,10 +561,22 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   0.38 of the time. C: `bite_coulomb_3c_deriv_atoms_density`, `bite_coulomb_3c_deriv_atoms_coefficients`,
   `bite_coulomb_2c_deriv_atoms` (the arguments of `bite_coulomb_3c_gradient` / `bite_coulomb_2c_gradient` with
   `ndens`/`nvec` and `atoms[natoms_list]`).
-  These forms replace the dense derivative tensors only for the RI-J terms. RI-K and the erfc (range-separated)
-  exchange need the half-transformed `b^{pi,x} = sum_nu d(mu nu|P)/dR C_{nu i}`, which is not provided, so Hessians
-  and CPHF right-hand sides of hybrid functionals still need `coulomb_3c_deriv_orb/aux`; the memory saving above
-  applies to pure (non-hybrid) DFT.
+  These three forms cover the RI-J terms. RI exchange (RI-K, also the erfc exchange of range-separated hybrids)
+  contracts one orbital index with MO coefficients and needs the transformed derivatives:
+  `coulomb_3c_deriv_atoms_mo(orb, aux, c1, c2, atoms)` gives
+  `out[k][x][p][i][P] = sum_mn c1_mp c2_ni d(mn|P)/dR_{atoms[k] x}` and
+  `coulomb_3c_deriv_atoms_half(orb, aux, c2, atoms)` gives `out[k][x][mu][i][P] = sum_n c2_ni d(mu n|P)/dR` (c1 = the
+  identity), with `MOCoefficients` as for `mo_eri`. For DUSK's RI Hessian, c1 = all MOs and c2 = the occupied ones give
+  `b^{pi,x}_P = (pi|P)^x` (its first `nocc` rows of p are `(ij|P)^x`); unrestricted: one call per spin. One atom's
+  block is large (all MOs x occupied: 282 MB for decane def2-SVP + jkfit), so an overload streams the blocks to a
+  callback, one list entry at a time and in list order, on the calling thread. `ExecOptions::buffer_bytes` caps the
+  intermediate blocks and the atoms held per batch (default 4 GiB; the per-thread workspace cap of BITE #44 does not
+  cover these functions). Atom lists, omega, screening (rigorous: element bound times the coefficient weights of the
+  shells) and the bit-identical results over thread counts follow the forms above. For all atoms of decane, the
+  streamed call takes 0.78 of the time of the dense route (dense tensors, DUSK's transformations and per-atom
+  assembly) at the default cap, which it fills (4.0 GiB peak against 3.6 GiB); with `buffer_bytes` = 512 MiB it takes
+  0.92 of the time at 627 MiB. C: `bite_coulomb_3c_deriv_atoms_mo`, `bite_coulomb_3c_deriv_atoms_half` (pointer form;
+  batch the atom list instead of a callback).
 
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:

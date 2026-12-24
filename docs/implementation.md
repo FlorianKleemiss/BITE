@@ -1469,6 +1469,20 @@ $\bar A$, $\bar B$: $L_1$ norms of the shell blocks of the symmetrised densities
 
 **Error and cost.** See `docs/verification.md` and `docs/benchmarks.md` (sections "Per-atom contracted RI derivatives").
 
+#### 5.8 MO-transformed per-atom RI derivatives (`coulomb_3c_deriv_atoms_mo`, `_half`)
+
+**Problem.** RI exchange in CPHF right-hand sides and Hessians needs $b^{A x}_{p i P} = \sum_{\mu\nu} C^{(1)}_{\mu p} C^{(2)}_{\nu i}\, \partial(\mu\nu|P)/\partial R_{A x}$ per atom (DUSK: $p$ over all MOs, $i$ over the occupied ones). Through the dense tensors this costs $2 \cdot 3 n^2 n_{aux}$ doubles plus the transformed copies.
+
+**Mathematics.** The total derivative for atom $T$ is split into rows and an auxiliary part. Row $R_{\mu\nu P}$ ($\mu$ on $T$, every $\nu$) is the part carried by the centre of $\mu$: $\partial_A$ for $\mu$ in the first shell of a two-atom pair, $\partial_B = -(\partial_A + \partial_C)$ for the second (translational invariance, one kernel call), and $-\partial_C$ on the first shell's row for a pair on one atom (only $\partial_A + \partial_B$ counts; $-\partial_C/2$ on both orders for $i = j$). The auxiliary part $Y_{\mu\nu P} = \partial_C$ ($P$ on $T$, both orders). Then
+$G_{piP} = \sum_{\mu \in T} \bigl(C^{(1)}_{\mu p} (C^{(2)T} R)_{\mu i P} + C^{(2)}_{\mu i} (C^{(1)T} R)_{p \mu P}\bigr) + (C^{(1)T} Y C^{(2)})_{p i P}$,
+so the products with the full $C^{(1)}$ touch only the rows of the atom: summed over atoms they cost what the dense route's transformation of $3 n^2 n_{aux}$ costs. A triple on one atom is skipped ($-\partial_C$ on the row, $+\partial_C$ in $Y$).
+
+**Memory and scheduling.** A batch of atoms is processed in blocks of auxiliary shells: integral blocks are assigned into $R$ and $Y$ (auxiliary shells as tasks, each owning its columns), then single-threaded products in fixed tasks ($C^{(2)T} R$, $C^{(1)T} R$ per row, $Y C^{(2)}$ per $\mu$; then per atom, direction and 16 rows of $p$ the three terms in a fixed order, the first with $\beta = 0$). The pointer form uses one batch (every distinct listed atom, one integral pass); the streamed form uses batches of as many atoms as fit `buffer_bytes / 2` with their output blocks. Results are bit-identical for every thread count.
+
+**Screening.** A triple is skipped when the element bound of section 5.4 times $a_1(i) a_2(j) + a_1(j) a_2(i)$ is below $\tau$, with $a(s) = \max_p \sum_{\mu \in s} |C_{\mu p}|$ (identity: 1): each skipped triple changes each element by less than $\tau$.
+
+**Error and cost.** See `docs/verification.md` and `docs/benchmarks.md` (sections "MO-transformed per-atom RI derivatives").
+
 ### 6. Task scheduling and bit-identical results
 
 **Problem.** Shell tuples differ in cost by orders of magnitude ($l$, primitives, contractions, screening). A static split leaves threads idle, especially on hybrid CPUs with fast and slow cores. A dynamic split must not change any result bit.

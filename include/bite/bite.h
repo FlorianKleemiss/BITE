@@ -546,6 +546,24 @@ BITE_API int bite_coulomb_3c_deriv_atoms_coefficients(const bite_basis* orb, con
 BITE_API int bite_coulomb_2c_deriv_atoms(const bite_basis* aux, const int64_t* shell_atom, int64_t natom, int64_t nvec,
                                          const double* c, int64_t nc, const int64_t* atoms, int64_t natoms_list,
                                          double* out, int64_t nout, const bite_exec_options* opts);
+/* MO-transformed per-atom RI derivatives (bite::coulomb_3c_deriv_atoms_mo / _half; RI-K CPHF and Hessians), total
+ * derivative w.r.t. atoms[k] as above, out overwritten (n = nbf(orb), m = nbf(aux), K = natoms_list):
+ *   mo    out[k][x][p][i][P]  = sum_mn c1[m][p] c2[n][i] d(mn|P)/dR_{atoms[k],x}   nout >= K*3*nmo1*nmo2*m
+ *   half  out[k][x][mu][i][P] = sum_n c2[n][i] d(mu n|P)/dR_{atoms[k],x}          nout >= K*3*n*nmo2*m
+ * c1: n x nmo1 row-major (nc1 = n*nmo1), c2: n x nmo2 (nc2 = n*nmo2). Shell atoms, natom, atoms, omega and screening
+ * as bite_coulomb_3c_deriv_atoms_density (a triple is skipped when its rigorous element bound times the coefficient
+ * weight of its shells is below the threshold); opts->buffer_bytes caps the intermediate blocks. The streamed
+ * (callback) form of the C++ API has no C counterpart: batch the atom list instead. */
+BITE_API int bite_coulomb_3c_deriv_atoms_mo(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                            const int64_t* aux_shell_atom, int64_t natom, const double* c1, int64_t nmo1,
+                                            int64_t nc1, const double* c2, int64_t nmo2, int64_t nc2,
+                                            const int64_t* atoms, int64_t natoms_list, double* out, int64_t nout,
+                                            const bite_exec_options* opts);
+BITE_API int bite_coulomb_3c_deriv_atoms_half(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                              const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                              const double* c2, int64_t nmo2, int64_t nc2, const int64_t* atoms,
+                                              int64_t natoms_list, double* out, int64_t nout,
+                                              const bite_exec_options* opts);
 /* ===== end of derivatives ===================================================================== */
 
 /* ===== contracted drivers (bite/density_fitting.hpp, bite/fock.hpp) ======================= *

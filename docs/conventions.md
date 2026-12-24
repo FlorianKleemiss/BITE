@@ -307,6 +307,12 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   `[nvec][atoms.size()][3][naux]`. `D` follows the density convention of `coulomb_3c_gradient` (not required
   symmetric). The atom list follows the rules of `nuclear_deriv_atoms`, any `opt.omega`, shells `l <= 9`. Contracting
   with `c` or `D` gives `coulomb_3c_gradient`, and contracting the 2c form gives `coulomb_2c_gradient`.
+* MO-transformed per-atom RI derivatives (`derivatives.hpp`, follow-up of BITE #51; C:
+  `bite_coulomb_3c_deriv_atoms_mo`, `bite_coulomb_3c_deriv_atoms_half`): the same total derivative with the orbital
+  indices transformed. `coulomb_3c_deriv_atoms_mo(orb, aux, c1, c2, atoms)` writes `[atoms.size()][3][nmo1][nmo2][naux]`
+  with `out[k][x][p][i][P] = sum_mn c1[m][p] c2[n][i] d(mn|P)/dR`, `coulomb_3c_deriv_atoms_half(orb, aux, c2, atoms)`
+  writes `[atoms.size()][3][nbf][nmo2][naux]` (c1 = identity). Coefficients are row-major `[AO][MO]`
+  (`MOCoefficients`). The streamed overloads pass `block = out[k]` to `sink(k, block)` for k in list order.
 
 ## 7. Equality and symmetry guarantees
 
