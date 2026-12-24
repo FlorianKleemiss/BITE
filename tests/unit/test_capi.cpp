@@ -228,6 +228,30 @@ TEST_CASE("capi: ECP loading, ECP integrals and contracted gradients match C++ b
   CHECK(same(expected, actual));
   CHECK(bite_coulomb_4c_gradient(cb.h, shell_atom, 2, 1, D.data(), len(D), D.data(), len(D),
                                 cj, 1, nullptr, 1, actual.data(), len(actual), nullptr) == BITE_ERR_INVALID_ARGUMENT);
+
+  // per-atom derivative J / K: atoms {1, 0, 1}, J and K, K only, error paths
+  {
+    const std::vector<int> at = {1, 0, 1};
+    const int64_t at64[] = {1, 0, 1};
+    const JKResult jk = coulomb_4c_deriv_jk(basis, D, at);
+    Vec J(jk.J.size()), K(jk.K.size());
+    REQUIRE(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, 3, J.data(), len(J), K.data(),
+                                     len(K), nullptr) == BITE_OK);
+    CHECK(same(jk.J, J));
+    CHECK(same(jk.K, K));
+    const JKResult konly = coulomb_4c_deriv_jk(basis, D, at, false, true);
+    std::fill(K.begin(), K.end(), 0.0);
+    REQUIRE(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, 3, nullptr, 0, K.data(), len(K),
+                                     nullptr) == BITE_OK);
+    CHECK(same(konly.K, K));
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, 3, J.data(), len(J) - 1, nullptr,
+                                   0, nullptr) == BITE_ERR_BUFFER_TOO_SMALL);
+    const int64_t bad[] = {2};
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), bad, 1, J.data(), len(J), nullptr, 0,
+                                   nullptr) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D) - 1, at64, 3, J.data(), len(J), nullptr,
+                                   0, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  }
 }
 
 TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit") {

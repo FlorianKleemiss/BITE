@@ -132,8 +132,9 @@ typedef struct bite_exec_options {
   double omega;     /* range separation of the Coulomb classes (0, > 0 erf, < 0 erfc); finite, |omega| <= 1e100 */
   int screening;    /* bite_screening_mode */
   double threshold; /* finite absolute threshold (<= 0: off), ignored in BITE_SCREEN_OFF */
-  int64_t buffer_bytes; /* bite_build_jk: cap (bytes, >= 0) on the per-chunk accumulation buffers alive at a
-                           time; at least one is always allowed; bite_coulomb_4c_hessian: cap on its derivative
+  int64_t buffer_bytes; /* bite_build_jk, bite_coulomb_4c_deriv_jk: cap (bytes, >= 0) on the per-chunk
+                           accumulation buffers alive at a time; at least one is always allowed;
+                           bite_coulomb_4c_hessian: cap on its derivative
                            pair views (built in phases over blocks of ket tiles if all do not fit; one tile and
                            one bra pair always allowed); results do not depend on it */
 } bite_exec_options;
@@ -449,6 +450,19 @@ BITE_API int bite_nuclear_deriv_atoms(const bite_basis* basis, const int64_t* sh
                                           int64_t ncharge, const double* charge, const double* xyz,
                                           const int64_t* charge_atom, const int64_t* atoms, int64_t natoms_list,
                                           double* out, int64_t nout, const bite_exec_options* opts);
+/* Per-atom derivative J / K matrices (bite::coulomb_4c_deriv_jk) for CPHF right-hand sides:
+ * J[d][k][x][mu][nu] = sum_ls D[d]_ls d(mu nu|la si)/dR_{atoms[k],x}, K[d][k][x][mu][nu] = sum_ls D[d]_ls
+ * d(mu la|nu si)/dR_{atoms[k],x} (all centres of the atom move; D symmetrised), row-major
+ * [ndens][natoms_list][3][nbf][nbf], exactly symmetric in mu, nu. J or K may be NULL (not computed), else nJ / nK
+ * >= ndens*natoms_list*3*nbf^2. shell_atom (NULL: the basis's owners) and natom as bite_coulomb_4c_gradient;
+ * atoms[natoms_list] in [0, natom), any order, repeats allowed. omega and screening (opts) as
+ * bite_coulomb_4c_gradient (rigorous per element: each skipped quartet changes each element by less than the
+ * threshold); buffer_bytes caps the accumulation buffers alive at a time (results do not depend on it).
+ * Shells must have l <= 9. */
+BITE_API int bite_coulomb_4c_deriv_jk(const bite_basis* orb, const int64_t* shell_atom, int64_t natom,
+                                      int64_t ndens, const double* D, int64_t nD, const int64_t* atoms,
+                                      int64_t natoms_list, double* J, int64_t nJ, double* K, int64_t nK,
+                                      const bite_exec_options* opts);
 /* Density-contracted gradient. Da and Db each hold nterm row-major nbf x nbf matrices.
  * cj and ck each hold nterm weights (or NULL with length zero for no contribution).
  * out[atom][xyz]; shell_atom[nshell] or NULL to use the basis's existing owners. */

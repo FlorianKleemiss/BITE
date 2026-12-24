@@ -114,6 +114,16 @@ inline std::vector<Atom> alkane(int n) {
 
 inline std::vector<Atom> decane() { return alkane(10); }  // C10H22, ~12.5 A long
 
+inline std::vector<Atom> alanine() {  // neutral alanine C3H7NO2 (13 atoms), idealised: tetrahedral C-alpha, planar COOH
+  return {detail::atom_ang(6, 0.000, 0.000, 0.000),     detail::atom_ang(7, 0.849, 0.849, 0.849),
+          detail::atom_ang(6, 0.883, -0.883, -0.883),   detail::atom_ang(6, -0.883, 0.883, -0.883),
+          detail::atom_ang(1, -0.629, -0.629, 0.629),   detail::atom_ang(1, -1.512, 1.512, -0.254),
+          detail::atom_ang(1, -0.254, 1.512, -1.512),   detail::atom_ang(1, -1.512, 0.254, -1.512),
+          detail::atom_ang(1, 1.432, 1.432, 0.266),     detail::atom_ang(1, 0.266, 1.432, 1.432),
+          detail::atom_ang(8, 1.232, -0.491, -1.973),   detail::atom_ang(8, 1.273, -2.099, -0.446),
+          detail::atom_ang(1, 1.273, -2.390, 0.479)};
+}
+
 inline std::vector<Atom> he_single() {  // one atom away from the origin (bohr)
   return {Atom{2, {0.3, -1.2, 2.5}}};
 }
