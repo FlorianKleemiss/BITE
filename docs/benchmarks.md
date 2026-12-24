@@ -2905,6 +2905,31 @@ geometric mean of the paired ratios with 95 % interval:
 - Code: `libbite.a` text 9.79 MB (p0) -> 11.65 MB (pd) with MKL, 9.81 -> 11.79 MB without BLAS (+1.9 / +2.0 MB, +19 / +20 %);
   x86-64-v3 8.18 / 8.23 MB. `bite_bench` (static) 27.5 -> 29.3 MB.
 
+### W52 Q20: `StoredJK::contract` K block and value prefetch (2026-12-24)
+
+Bound first (`audit/w52/Q20_STOREDJK_CONTRACT.md`): J + K of the core density read the store at 4.3 GB/s (1 thread) and
+50-55 GB/s (16 threads) against 10.1 / 111 GB/s of a plain parallel read on the Xeon 8160; with the K arithmetic replaced
+by a plain sum of the values K only ran at the read rate, so the K block (D gathers, lane inserts / extracts) and the
+per-quartet overhead were the bound. Change: `k_block` (K in lanes over the last ket index with more than one function,
+contiguous loads and broadcasts only; row and per-run kernels share it), software prefetch 4 KiB ahead of every block,
+J lane updates without extracts (bit-identical). New bench cases: `StoredJK contract J+K Malbac-like/def2-SVP` (52 atoms,
+Pd of NoSpherA2's malbac.xyz replaced by Ni without f, 566 functions, 25.6 GB at 1e-12; filter must name `Malbac`) and
+P1_test J + K at 16 threads. `ab.sh w52-q20-base w52-q20-storedjk scf`, exclusive nodes (Xeon Platinum 8160), minimum per
+round, geometric mean new / old with 95 % t interval:
+
+| case | 1 thread | 8 threads | 16 threads |
+|---|---|---|---|
+| Malbac-like J + K (AKL006, n = 10, `bench/20261224-235248-q20-malbac-final`) | 0.867 [0.848, 0.886] (6.3 -> 5.4 s) | | 0.791 [0.776, 0.806] (0.49 -> 0.40 s) |
+| P1_test J + K (AKL002G, n = 12, `bench/20261224-235322-q20-p1-final`) | 0.804 [0.801, 0.807] (0.74 -> 0.59 s) | 0.832 [0.813, 0.850] | 0.787 [0.762, 0.814] (0.076 -> 0.061 s) |
+| P1_test dD 1e-6 / 1e-10 / 1e-16 | 0.842 / 0.861 / 0.990 [0.977, 1.003] | 0.877 / 0.944 / 0.988 [0.952, 1.025] | |
+| benzene def2-SVP J + K | 0.796 [0.786, 0.806] | 0.806 [0.798, 0.814] | |
+| water cc-pVTZ J + K | 0.954 [0.948, 0.961] | 0.973 [0.933, 1.015] (no difference) | |
+
+10 faster, 0 slower, 3 no difference (P1 run); 2 of 2 faster (Malbac run). Bits: J memcmp-equal to the base; K differs by
+8.0e-17 (P1_test) and 3.8e-16 (Malbac-like) of max |K| (largest relative difference over the elements above 1e-6 of the
+largest: 1.4e-12 / 1.2e-11), against 1.8e-15 / 2.7e-15 between the base and `build_jk`; identical at 1 and 16 threads.
+Memory: + 3 doubles per density array, chunk buffer and streaming window.
+
 ## AKL002, 2026-12-24: `multipole_hessian` work distribution (BITE #43 follow-up, backlog row 38)
 
 `bench/scf_cases_mphess.hpp` (new), origin (0.3, -0.2, 0.1), `ab.sh w52-q5-base w52-q5-multipole-par scf --filter mphess

@@ -194,7 +194,8 @@ inline bool nonsymmetric(const double* D, size_t n) {
 }
 
 // The first ndens planes hold the symmetric parts. Additional planes hold only the nonzero
-// antisymmetric parts, in density order. J uses the first ndens planes and K uses all of them.
+// antisymmetric parts, in density order. J uses the first ndens planes and K uses all of them. `pad` zeros follow
+// the last plane (for kernels that load whole vectors at row ends; StoredJK's k_block).
 // shortcut: a non-symmetric density costs a second K plane and four more K updates per integral (backlog row 3;
 // one loop over the block for both parts was tried on 2026-12-11 and gave no speed-up).
 struct JKDensityParts {
@@ -203,7 +204,7 @@ struct JKDensityParts {
   std::vector<double> values;
   std::vector<size_t> antisymmetric_planes;
 
-  JKDensityParts(const double* D, size_t ndens, size_t n, bool need_antisymmetric) : count(ndens) {
+  JKDensityParts(const double* D, size_t ndens, size_t n, bool need_antisymmetric, size_t pad = 0) : count(ndens) {
     const size_t n2 = n * n;
     if (need_antisymmetric)
       for (size_t d = 0; d < ndens; ++d)
@@ -211,7 +212,7 @@ struct JKDensityParts {
           if (antisymmetric_planes.empty()) antisymmetric_planes.assign(ndens, symmetric_only);
           antisymmetric_planes[d] = count++;
         }
-    values.resize(count * n2);
+    values.resize(count * n2 + pad);
     for (size_t d = 0; d < ndens; ++d) {
       const size_t plane = antisymmetric_plane(d);
       double* const symmetric = values.data() + d * n2;
