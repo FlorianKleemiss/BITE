@@ -46,6 +46,12 @@ inline int blas_int(std::size_t a, std::size_t b, const char* what) {
 /// true if the MKL path is compiled in.
 bool have_mkl() noexcept;
 
+/// Test hook: enables (default) or disables, for the whole process, the AVX-512 clone of the built-in (no BLAS)
+/// product kernel of trmm_right_upper* and gemm (run only on CPUs with AVX-512, in AVX2 + FMA builds). The clone gives
+/// the same bits as the AVX2 kernel; the hook lets a test compare the two. Returns the previous setting (false where
+/// the clone is not compiled in, e.g. with a BLAS). Not for concurrent use with running products.
+bool set_avx512_products(bool enabled) noexcept;
+
 /// Frees the work buffers the BLAS keeps between calls. MKL: mkl_free_buffers(), which releases the idle
 /// buffers of its memory manager on every thread (the packing buffers of the level-3 routines, a few MiB
 /// per thread that ran one); a buffer in use by a running call is kept. No-op for the other back ends.
@@ -74,7 +80,8 @@ void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, cons
           int nthreads = 0);
 
 /// B <- B U in place: B is m x n row-major, U n x n row-major upper triangular (only the upper triangle is
-/// read). Half the work of the general product.
+/// read). Half the work of the general product. Without BLAS the zeros below the diagonal are multiplied as well
+/// inside 8-column blocks: an Inf or NaN in B then also makes the up to 7 columns left of it in its block NaN.
 void trmm_right_upper(int m, int n, const double* U, double* B, int nthreads = 0);
 
 /// Same result as trmm_right_upper (up to rounding), computed in column tiles of width `tile`: one dtrmm on the

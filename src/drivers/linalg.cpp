@@ -3,6 +3,7 @@
 #include "drivers/linalg.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -953,9 +954,9 @@ void panel_nn(int m, int kc, const double* A, int lda, const double* Bp, double*
 // AVX-512 clone of the product kernel, chosen at run time by CPUID as the StoredJK row kernels (stored_jk.cpp), only
 // in an AVX2 + FMA build (BITE_LA_AVX512 at the top; else, or with BITE_AVX512_DISPATCH=OFF, the kernel above alone),
 // whose simd::fmadd is the same fused operation. A register tile of 8 rows covers two adjacent full panels (16
-// columns, one 512-bit vector each), and every element is the same fused chain over the same chunk as in tile_nn. A
-// panel paired with the next one also runs over that panel's extra rows, where its packed U is exactly zero, and
-// adding a * 0 to a chain that started at +0 never changes it (finite inputs), so the bits equal those of tile_nn.
+// columns, one 512-bit vector each), and every element is the same fused chain over the same rows of the same chunk
+// as in tile_nn (the first panel stops at its own last row), so the bits equal those of tile_nn, also for non-finite
+// inputs. la::set_avx512_products(false) switches the clone off (test hook).
 #if BITE_LA_AVX512
 #if defined(__clang__)
 #define BITE_LA_TARGET_V4 __attribute__((target("arch=x86-64-v4")))
@@ -974,14 +975,16 @@ BITE_LA_TARGET_V4 inline v8d v8_fma(v8d a, v8d b, v8d c) {
 #endif
 }
 
-/// tile_nn for MR rows and the 2 kNR columns of the panels B0, B1 (both full)
+/// tile_nn for MR rows and the 2 kNR columns of the panels B0 (rows [0, kc0)) and B1 (rows [0, kc)), both full,
+/// kc0 <= kc
 template <int MR>
-BITE_LA_TARGET_V4 void tile2_v4(int kc, const double* A, int lda, const double* B0, const double* B1, double* C, int ldc,
-                                bool first) {
+BITE_LA_TARGET_V4 void tile2_v4(int kc0, int kc, const double* A, int lda, const double* B0, const double* B1, double* C,
+                                int ldc, bool first) {
   static_assert(kNR == 8, "one 512-bit vector per panel row");
   v8d acc0[MR], acc1[MR];
   BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) acc0[r] = acc1[r] = v8d{0, 0, 0, 0, 0, 0, 0, 0};
-  for (int p = 0; p < kc; ++p) {
+  int p = 0;
+  for (; p < kc0; ++p) {
     v8d b0, b1;
     std::memcpy(&b0, B0 + p * kNR, sizeof b0);
     std::memcpy(&b1, B1 + p * kNR, sizeof b1);
@@ -989,6 +992,15 @@ BITE_LA_TARGET_V4 void tile2_v4(int kc, const double* A, int lda, const double* 
       const double x = A[at(r, p, lda)];
       const v8d a = {x, x, x, x, x, x, x, x};
       acc0[r] = v8_fma(a, b0, acc0[r]);
+      acc1[r] = v8_fma(a, b1, acc1[r]);
+    }
+  }
+  for (; p < kc; ++p) {  // the diagonal rows of the second panel only (at most kNR)
+    v8d b1;
+    std::memcpy(&b1, B1 + p * kNR, sizeof b1);
+    BITE_UNROLL_FULL for (int r = 0; r < MR; ++r) {
+      const double x = A[at(r, p, lda)];
+      const v8d a = {x, x, x, x, x, x, x, x};
       acc1[r] = v8_fma(a, b1, acc1[r]);
     }
   }
@@ -1008,22 +1020,22 @@ BITE_LA_TARGET_V4 void tile2_v4(int kc, const double* A, int lda, const double* 
 }
 
 template <int R>
-BITE_LA_TARGET_V4 void tile2_v4_rows(int rows, int kc, const double* A, int lda, const double* B0, const double* B1,
-                                     double* C, int ldc, bool first) {
+BITE_LA_TARGET_V4 void tile2_v4_rows(int rows, int kc0, int kc, const double* A, int lda, const double* B0,
+                                     const double* B1, double* C, int ldc, bool first) {
   if constexpr (R >= 1) {
     if (rows == R)
-      tile2_v4<R>(kc, A, lda, B0, B1, C, ldc, first);
+      tile2_v4<R>(kc0, kc, A, lda, B0, B1, C, ldc, first);
     else
-      tile2_v4_rows<R - 1>(rows, kc, A, lda, B0, B1, C, ldc, first);
+      tile2_v4_rows<R - 1>(rows, kc0, kc, A, lda, B0, B1, C, ldc, first);
   }
 }
 
-/// panel_nn for the two full panels B0, B1 (columns [0, 2 kNR) of C)
-BITE_LA_TARGET_V4 void panel2_v4(int m, int kc, const double* A, int lda, const double* B0, const double* B1, double* C,
-                                 int ldc, bool first) {
+/// panel_nn for the two full panels B0 (rows [0, kc0)) and B1 (rows [0, kc)): columns [0, 2 kNR) of C
+BITE_LA_TARGET_V4 void panel2_v4(int m, int kc0, int kc, const double* A, int lda, const double* B0, const double* B1,
+                                 double* C, int ldc, bool first) {
   int i = 0;
-  for (; i + 8 <= m; i += 8) tile2_v4<8>(kc, A + at(i, 0, lda), lda, B0, B1, C + at(i, 0, ldc), ldc, first);
-  if (i < m) tile2_v4_rows<7>(m - i, kc, A + at(i, 0, lda), lda, B0, B1, C + at(i, 0, ldc), ldc, first);
+  for (; i + 8 <= m; i += 8) tile2_v4<8>(kc0, kc, A + at(i, 0, lda), lda, B0, B1, C + at(i, 0, ldc), ldc, first);
+  if (i < m) tile2_v4_rows<7>(m - i, kc0, kc, A + at(i, 0, lda), lda, B0, B1, C + at(i, 0, ldc), ldc, first);
 }
 
 /// AVX-512 F/CD/BW/DQ/VL on this CPU with their register state enabled by the OS (as stored_jk.cpp)
@@ -1038,13 +1050,15 @@ bool cpu_x86_64_v4() {
   const unsigned need = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
   return (b & need) == need;
 }
-bool use_v4() {
+std::atomic<bool> g_v4_enabled{true};  // la::set_avx512_products (test hook)
+bool cpu_v4() {
   static const bool v4 = cpu_x86_64_v4();
   return v4;
 }
+bool use_v4() { return cpu_v4() && g_v4_enabled.load(std::memory_order_relaxed); }
 #else
 bool use_v4() { return false; }
-void panel2_v4(int, int, const double*, int, const double*, const double*, double*, int, bool) {}
+void panel2_v4(int, int, int, const double*, int, const double*, const double*, double*, int, bool) {}
 #endif
 
 /// Bp[p][cc] = U[p0 + p][c0 + cc] for p < kk, cc < nc and p0 + p <= c0 + cc (upper triangle), else exactly 0.
@@ -1078,14 +1092,15 @@ void trmm_rn_blocked(int m, int n, const double* U, double* B, int q0, int q1) {
       for (int j0 = std::max(p0, q0) / kNR * kNR; j0 < q1;) {
         // AVX-512: panel pairs starting at an even panel (a pair never straddles a chunk), both full and needed
         const bool pair = v4 && j0 % (2 * kNR) == 0 && j0 + kNR < q1 && n - j0 >= 2 * kNR;
-        const int nc = std::min(kNR, n - j0), kk = std::min(p1, j0 + (pair ? 2 * kNR : nc)) - p0;
-        pack_upper(kk, U, n, p0, j0, nc, bp.data());
-        if (pair) {
-          pack_upper(kk, U, n, p0, j0 + kNR, kNR, bp1);
-          panel2_v4(mb, kk, a.data(), kw, bp.data(), bp1, Bi + j0, n, j0 < p1);
+        const int nc = std::min(kNR, n - j0), kk0 = std::min(p1, j0 + nc) - p0;
+        pack_upper(kk0, U, n, p0, j0, nc, bp.data());
+        if (pair) {  // the second panel runs over up to kNR more rows (its diagonal block), the first one does not
+          const int kk1 = std::min(p1, j0 + 2 * kNR) - p0;
+          pack_upper(kk1, U, n, p0, j0 + kNR, kNR, bp1);
+          panel2_v4(mb, kk0, kk1, a.data(), kw, bp.data(), bp1, Bi + j0, n, j0 < p1);
           j0 += 2 * kNR;
         } else {
-          panel_nn(mb, kk, a.data(), kw, bp.data(), Bi + j0, n, nc, j0 < p1);
+          panel_nn(mb, kk0, a.data(), kw, bp.data(), Bi + j0, n, nc, j0 < p1);
           j0 += kNR;
         }
       }
@@ -1136,7 +1151,7 @@ void gemm_blocked(bool transA, bool transB, int m, int n, int k, double alpha, c
         for (int jb = 0; jb < njb;) {
           const int c0 = j0 + jb * kNR;
           if (v4 && n - c0 >= 2 * kNR && jb + 1 < njb) {
-            panel2_v4(mb, kw, a.data(), kw, bj + jb * panel, bj + (jb + 1) * panel, C + at(i0, c0, ldc), ldc, false);
+            panel2_v4(mb, kw, kw, a.data(), kw, bj + jb * panel, bj + (jb + 1) * panel, C + at(i0, c0, ldc), ldc, false);
             jb += 2;
           } else {
             panel_nn(mb, kw, a.data(), kw, bj + jb * panel, C + at(i0, c0, ldc), ldc, std::min(kNR, n - c0), false);
@@ -1259,6 +1274,15 @@ double cholesky_condition(int n, const double* L, double anorm1, int nthreads) {
   require_size(n);
   if (n <= kCondSerial) return fallback::cholesky_condition(n, L, anorm1);
   return anorm1 * inverse_norm1_estimate(n, [&](double* x) { cholesky_solve_blocked(n, L, x, nthreads); });
+}
+
+bool set_avx512_products(bool enabled) noexcept {
+#if BITE_LA_AVX512
+  return g_v4_enabled.exchange(enabled);
+#else
+  (void)enabled;
+  return false;
+#endif
 }
 
 }  // namespace bite::la

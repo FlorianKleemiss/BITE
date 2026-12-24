@@ -3,6 +3,7 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -332,6 +333,82 @@ TEST_CASE("linalg: triangular and general products on larger sizes (blocked with
       CAPTURE(tb);
       CHECK(e <= 1e-12);
     }
+}
+
+TEST_CASE("linalg: the AVX-512 clone of the built-in products has the bits of the AVX2 kernel") {
+  // Both kernels run only without BLAS, in an AVX2 + FMA build, on a CPU with AVX-512; elsewhere the two calls take
+  // the same path and the comparison holds trivially.
+  struct Restore {
+    ~Restore() { la::set_avx512_products(true); }
+  } restore;
+  const auto same = [](const Vec& a, const Vec& b) {  // bitwise, or NaN in both
+    for (std::size_t i = 0; i < a.size(); ++i)
+      if (std::memcmp(&a[i], &b[i], sizeof(double)) != 0 && !(std::isnan(a[i]) && std::isnan(b[i]))) return false;
+    return true;
+  };
+  for (int n : {1, 9, 16, 17, 24, 255, 256, 257, 300}) {
+    const std::size_t un = static_cast<std::size_t>(n);
+    Vec U = random_matrix(n, n, 41u + static_cast<unsigned>(n));
+    for (std::size_t i = 0; i < un; ++i)
+      for (std::size_t j = 0; j < i; ++j) U[i * un + j] = std::nan("");  // below the diagonal: never read
+    for (int m : {1, 7, 9, 130}) {
+      const Vec B = random_matrix(m, n, 43u);
+      Vec v4 = B, v3 = B;
+      la::set_avx512_products(true);
+      la::trmm_right_upper(m, n, U.data(), v4.data(), 1);
+      la::set_avx512_products(false);
+      la::trmm_right_upper(m, n, U.data(), v3.data(), 1);
+      CAPTURE(n);
+      CAPTURE(m);
+      CHECK(std::memcmp(v4.data(), v3.data(), v4.size() * sizeof(double)) == 0);
+      const int q0 = n / 3, q1 = n - n / 4;
+      if (q0 < q1) {
+        v4 = B, v3 = B;
+        la::set_avx512_products(true);
+        la::trmm_right_upper_tiled_range(m, n, U.data(), v4.data(), 256, q0, q1, 1);
+        la::set_avx512_products(false);
+        la::trmm_right_upper_tiled_range(m, n, U.data(), v3.data(), 256, q0, q1, 1);
+        CHECK(std::memcmp(v4.data(), v3.data(), v4.size() * sizeof(double)) == 0);
+      }
+    }
+  }
+  {  // an Inf in B: the same NaN pattern in both, and no NaN outside the 8-column block of the Inf
+    const int m = 9, n = 64;
+    const std::size_t un = static_cast<std::size_t>(n);
+    Vec U(un * un, 0.0), B(static_cast<std::size_t>(m) * un, 1.0);
+    for (std::size_t i = 0; i < un; ++i)
+      for (std::size_t j = i; j < un; ++j) U[i * un + j] = 0.5;
+    B[3 * un + 12] = std::numeric_limits<double>::infinity();
+    Vec v4 = B, v3 = B;
+    la::set_avx512_products(true);
+    la::trmm_right_upper(m, n, U.data(), v4.data(), 1);
+    la::set_avx512_products(false);
+    la::trmm_right_upper(m, n, U.data(), v3.data(), 1);
+    CHECK(same(v4, v3));
+    bool finite = true;
+    for (int r = 0; r < m; ++r)
+      for (int j = 0; j < (r == 3 ? 8 : n); ++j) finite = finite && std::isfinite(v4[static_cast<std::size_t>(r) * un + static_cast<std::size_t>(j)]);
+    CHECK(finite);
+  }
+  for (const auto& s : {std::array<int, 3>{9, 17, 33}, std::array<int, 3>{130, 40, 257}, std::array<int, 3>{5, 2100, 20}}) {
+    const int m = s[0], n = s[1], k = s[2];
+    for (int ta = 0; ta < 2; ++ta)
+      for (int tb = 0; tb < 2; ++tb) {
+        const int lda = ta ? m + 1 : k + 2, ldb = tb ? k + 3 : n + 1, ldc = n + 2;
+        const Vec A = random_matrix(ta ? k : m, lda, 47u), Bm = random_matrix(tb ? n : k, ldb, 48u);
+        const Vec C0 = random_matrix(m, ldc, 49u);
+        Vec v4 = C0, v3 = C0;
+        la::set_avx512_products(true);
+        la::gemm(ta, tb, m, n, k, 0.9, A.data(), lda, Bm.data(), ldb, 0.3, v4.data(), ldc, 1);
+        la::set_avx512_products(false);
+        la::gemm(ta, tb, m, n, k, 0.9, A.data(), lda, Bm.data(), ldb, 0.3, v3.data(), ldc, 1);
+        CAPTURE(m);
+        CAPTURE(n);
+        CAPTURE(ta);
+        CAPTURE(tb);
+        CHECK(std::memcmp(v4.data(), v3.data(), v4.size() * sizeof(double)) == 0);
+      }
+  }
 }
 
 TEST_CASE("linalg: fixed-tile Cholesky and inverse transpose are correct and have the same bits for every thread count") {
