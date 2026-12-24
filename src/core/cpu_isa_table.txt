@@ -55,6 +55,11 @@ check AVX2      __AVX2__                                        7           0 EB
 check VAES      __VAES__                                        7           0 ECX  9 1
 check VPCLMULQDQ __VPCLMULQDQ__                                 7           0 ECX 10 1
 check AVXVNNI   __AVXVNNI__                                     7           1 EAX  4 1
+check AVXVNNIINT8 __AVXVNNIINT8__                               7           1 EDX  4 1
+check AVXNECONVERT __AVXNECONVERT__                             7           1 EDX  5 1
+check AVXIFMA   __AVXIFMA__                                     7           1 EAX 23 1
+check CMPCCXADD __CMPCCXADD__                                   7           1 EAX  7 0
+check PREFETCHI __PREFETCHI__                                   7           1 EDX 14 0
 # AVX-512 state (opmask + zmm)
 check AVX512F   __AVX512F__                                     7           0 EBX 16 2
 check AVX512DQ  __AVX512DQ__                                    7           0 EBX 17 2
@@ -74,6 +79,7 @@ check AVX512BF16 __AVX512BF16__                                 7           1 EA
 check AMX_BF16  __AMX_BF16__                                    7           0 EDX 22 3
 check AMX_TILE  __AMX_TILE__                                    7           0 EDX 24 3
 check AMX_INT8  __AMX_INT8__                                    7           0 EDX 25 3
+check AMX_FP16  __AMX_FP16__                                    7           1 EAX 21 3
 #
 ignore __SGX__        privileged / enclave only, often disabled in firmware
 ignore __PCONFIG__    privileged
@@ -93,3 +99,4 @@ ignore __HLE__        same as RTM
 ignore __PKU__        needs OSPKE, WRPKRU only via intrinsics
 ignore __SHSTK__      CET, enabled per process by the OS, not an instruction the compiler needs
 ignore __UINTR__      intrinsic only, OS dependent
+ignore __LWP__        AMD Lightweight Profiling, needs OS enabling (XCR0 bit 62), intrinsic only

@@ -55,6 +55,7 @@ bite_apply_options(bite)
 # tests/cpu_guard_isa.cmake checks the object).
 include(CpuIsa)
 bite_generate_cpu_isa("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_isa_table.txt" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+bite_warn_unchecked_isa("${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_isa_table.txt" "${BITE_ARCH}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|x64|x86|i[3-6]86)$")
   if(MSVC AND NOT BITE_CLANG_CL)
     set(_nofeat /arch:SSE2)
