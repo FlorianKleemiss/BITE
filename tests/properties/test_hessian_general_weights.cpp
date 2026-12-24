@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -714,6 +715,355 @@ TEST_CASE("C ABI bite_coulomb_2c_hessian_general / bite_coulomb_3c_hessian_gener
 }
 
 // =====================================================================================================================
+// low-rank weights (coulomb_3c_hessian_lowrank) and the C ABI callback form
+// =====================================================================================================================
+
+namespace {
+
+using bite::detail::LowRankRoute;
+
+// Gamma[mu][nu][P] = sum_t a[mu][t] b[nu][t] c[P][t]
+Vec gamma_factors(std::size_t n, std::size_t m, std::size_t rank, const Vec& a, const Vec& b, const Vec& c) {
+  Vec G(n * n * m, 0.0);
+  for (std::size_t mu = 0; mu < n; ++mu)
+    for (std::size_t nu = 0; nu < n; ++nu)
+      for (std::size_t t = 0; t < rank; ++t) {
+        const double ab = a[mu * rank + t] * b[nu * rank + t];
+        for (std::size_t P = 0; P < m; ++P) G[(mu * n + nu) * m + P] += ab * c[P * rank + t];
+      }
+  return G;
+}
+
+// the RI-K term of the first k occupied orbitals as factors (pair i <= j, c doubled for i < j) and as dense Gamma
+struct LowRank {
+  std::size_t n = 0, m = 0, rank = 0;
+  Vec a, b, c, Gamma;
+};
+LowRank rik_factors(const RiK& r, std::size_t k) {
+  LowRank f;
+  f.n = r.n;
+  f.m = r.m;
+  f.rank = k * (k + 1) / 2;
+  f.a.resize(r.n * f.rank);
+  f.b.resize(r.n * f.rank);
+  f.c.resize(r.m * f.rank);
+  std::size_t t = 0;
+  for (std::size_t i = 0; i < k; ++i)
+    for (std::size_t j = 0; j <= i; ++j, ++t) {
+      for (std::size_t mu = 0; mu < r.n; ++mu) {
+        f.a[mu * f.rank + t] = r.C[mu * r.nocc + i];
+        f.b[mu * f.rank + t] = r.C[mu * r.nocc + j];
+      }
+      for (std::size_t P = 0; P < r.m; ++P)
+        f.c[P * f.rank + t] = (i == j ? 1.0 : 2.0) * r.d[(i * r.nocc + j) * r.m + P];
+    }
+  f.Gamma.assign(r.n * r.n * r.m, 0.0);  // sum_{ij < k} C_mi C_nj d_ij
+  for (std::size_t mu = 0; mu < r.n; ++mu)
+    for (std::size_t nu = 0; nu < r.n; ++nu)
+      for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j < k; ++j) {
+          const double w = r.C[mu * r.nocc + i] * r.C[nu * r.nocc + j];
+          for (std::size_t P = 0; P < r.m; ++P) f.Gamma[(mu * r.n + nu) * r.m + P] += w * r.d[(i * r.nocc + j) * r.m + P];
+        }
+  return f;
+}
+
+// sum of `rank` factorised calls, D_t = a_t b_t^T
+Vec lowrank_factorised(const Basis& orb, const Basis& aux, const LowRank& f, int natom, const ExecOptions& o) {
+  const std::size_t g = 3 * static_cast<std::size_t>(natom);
+  Vec H(g * g, 0.0), h(g * g), D(f.n * f.n), c(f.m);
+  for (std::size_t t = 0; t < f.rank; ++t) {
+    for (std::size_t mu = 0; mu < f.n; ++mu)
+      for (std::size_t nu = 0; nu < f.n; ++nu) D[mu * f.n + nu] = f.a[mu * f.rank + t] * f.b[nu * f.rank + t];
+    for (std::size_t P = 0; P < f.m; ++P) c[P] = f.c[P * f.rank + t];
+    coulomb_3c_hessian(orb, aux, D.data(), c.data(), natom, h.data(), o);
+    for (std::size_t e = 0; e < g * g; ++e) H[e] += h[e];
+  }
+  return H;
+}
+
+Vec lowrank_route(const Basis& orb, const Basis& aux, const LowRank& f, int natom, const ExecOptions& o,
+                  LowRankRoute route) {
+  Vec H(9 * static_cast<std::size_t>(natom) * static_cast<std::size_t>(natom), -7.0);  // overwritten
+  bite::detail::coulomb_3c_hessian_lowrank_route(orb, aux, f.a.data(), f.b.data(), f.c.data(), f.rank, natom,
+                                                 H.data(), o, route);
+  return H;
+}
+
+}  // namespace
+
+TEST_CASE("coulomb_3c_hessian_lowrank: RI-K factors vs the dense general call and the factorised sum, both routes") {
+  const auto atoms = water();
+  double worst = 0.0;
+  for (const Angular ang : {Angular::Spherical, Angular::Cartesian}) {
+    const Basis orb = make_basis(atoms, load("def2-svp"), ang), aux = make_basis(atoms, load("def2-universal-jkfit"), ang);
+    const RiK r = make_rik(orb, aux, atoms);
+    const int na = natom_of(orb, aux);
+    for (const std::size_t k : {std::size_t{1}, std::size_t{2}, std::size_t{3}, r.nocc}) {
+      const LowRank f = rik_factors(r, k);
+      for (const double omega : {0.0, -0.3})
+        for (const bool screen : {false, true}) {
+          const ExecOptions o = opts(0, omega, screen);
+          const Vec Hd = coulomb_3c_hessian_general(orb, aux, f.Gamma, o);
+          const Vec Hf = lowrank_factorised(orb, aux, f, na, o);
+          const double s = max_abs(Hd);
+          for (const LowRankRoute route : {LowRankRoute::Auto, LowRankRoute::Factorised, LowRankRoute::Fused, LowRankRoute::General}) {
+            const Vec H = lowrank_route(orb, aux, f, na, o, route);
+            const double d = max_abs_diff(H, Hd), df = max_abs_diff(H, Hf);
+            worst = std::max(worst, d / s);
+            CAPTURE(tag(ang));
+            CAPTURE(k);
+            CAPTURE(omega);
+            CAPTURE(screen);
+            CAPTURE(static_cast<int>(route));
+            CHECK(d <= (screen ? 1e-11 : 1e-13) * s);
+            CHECK(df <= (screen ? 1e-11 : 1e-13) * s);
+          }
+          // the public call is the Auto route; exact symmetry
+          const Vec Ha = coulomb_3c_hessian_lowrank(orb, aux, f.a, f.b, f.c, f.rank, o);
+          CHECK(bit_equal(Ha, lowrank_route(orb, aux, f, na, o, LowRankRoute::Auto)));
+          const std::size_t g = 3 * static_cast<std::size_t>(na);
+          double asym = 0.0;
+          for (std::size_t x = 0; x < g; ++x)
+            for (std::size_t y = 0; y < g; ++y) asym = std::max(asym, std::fabs(Ha[x * g + y] - Ha[y * g + x]));
+          CHECK(asym == 0.0);
+        }
+    }
+  }
+  MESSAGE("largest relative deviation from the dense general call: " << worst);
+}
+
+TEST_CASE("coulomb_3c_hessian_lowrank: random non-symmetric factors, synthetic contracted system (orb l <= 4, aux l <= 8)") {
+  for (const Angular ang : {Angular::Spherical, Angular::Cartesian}) {
+    const Basis orb = synthetic_orb(ang), aux = hessian_test_basis(ang);
+    const std::size_t n = orb.nbf(), m = aux.nbf();
+    const int na = natom_of(orb, aux);
+    for (const std::size_t rank : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{7}}) {
+      LowRank f;
+      f.n = n;
+      f.m = m;
+      f.rank = rank;
+      f.a = random_vector(n * rank, 300 + static_cast<unsigned>(rank));
+      f.b = random_vector(n * rank, 400 + static_cast<unsigned>(rank));
+      f.c = random_vector(m * rank, 500 + static_cast<unsigned>(rank));
+      f.Gamma = gamma_factors(n, m, rank, f.a, f.b, f.c);
+      for (const double omega : {0.0, -0.3}) {
+        const ExecOptions o = opts(0, omega, false);
+        const Vec Hd = coulomb_3c_hessian_general(orb, aux, f.Gamma, o);
+        const double s = max_abs(Hd);
+        for (const LowRankRoute route : {LowRankRoute::Factorised, LowRankRoute::Fused, LowRankRoute::General}) {
+          const Vec H = lowrank_route(orb, aux, f, na, o, route);
+          CAPTURE(tag(ang));
+          CAPTURE(rank);
+          CAPTURE(omega);
+          CAPTURE(static_cast<int>(route));
+          CHECK(max_abs_diff(H, Hd) <= 1e-13 * s);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("coulomb_3c_hessian_lowrank: threads bit-identical, zero ranks, rank 0, argument checks") {
+  const auto atoms = water();
+  const Basis orb = make_basis(atoms, load("def2-svp"), Angular::Spherical),
+              aux = make_basis(atoms, load("def2-universal-jkfit"), Angular::Spherical);
+  const RiK r = make_rik(orb, aux, atoms);
+  const int na = natom_of(orb, aux);
+  for (const std::size_t k : {std::size_t{2}, std::size_t{4}}) {
+    const LowRank f = rik_factors(r, k);
+    for (const bool screen : {false, true})
+      for (const LowRankRoute route : {LowRankRoute::Auto, LowRankRoute::Factorised, LowRankRoute::Fused, LowRankRoute::General}) {
+        const Vec h1 = lowrank_route(orb, aux, f, na, opts(1, 0.0, screen), route);
+        CHECK(bit_equal(h1, lowrank_route(orb, aux, f, na, opts(3, 0.0, screen), route)));
+        CHECK(bit_equal(h1, lowrank_route(orb, aux, f, na, opts(16, 0.0, screen), route)));
+      }
+  }
+  // a rank with a zero factor contributes nothing; all ranks zero: zero result
+  LowRank f = rik_factors(r, 2);
+  LowRank g = f;
+  for (std::size_t mu = 0; mu < g.n; ++mu) g.a[mu * g.rank + 1] = 0.0;
+  for (const LowRankRoute route : {LowRankRoute::Fused, LowRankRoute::General}) {
+    LowRank h = f;  // reference: the same weights with the zero rank removed
+    h.rank = 2;
+    h.a.clear(); h.b.clear(); h.c.clear();
+    for (std::size_t mu = 0; mu < g.n; ++mu) {
+      h.a.push_back(g.a[mu * 3]); h.a.push_back(g.a[mu * 3 + 2]);
+      h.b.push_back(g.b[mu * 3]); h.b.push_back(g.b[mu * 3 + 2]);
+    }
+    for (std::size_t P = 0; P < g.m; ++P) {
+      h.c.push_back(g.c[P * 3]); h.c.push_back(g.c[P * 3 + 2]);
+    }
+    const Vec Hg = lowrank_route(orb, aux, g, na, opts(0, 0.0, false), route);
+    const Vec Hh = lowrank_route(orb, aux, h, na, opts(0, 0.0, false), route);
+    CHECK(max_abs_diff(Hg, Hh) <= 1e-13 * max_abs(Hh));
+    LowRank z = g;
+    std::fill(z.a.begin(), z.a.end(), 0.0);
+    CHECK(max_abs(lowrank_route(orb, aux, z, na, opts(2, 0.0, true), route)) == 0.0);
+  }
+  Vec out(9 * static_cast<std::size_t>(na) * static_cast<std::size_t>(na), 5.0);
+  coulomb_3c_hessian_lowrank(orb, aux, nullptr, nullptr, nullptr, 0, na, out.data());
+  CHECK(max_abs(out) == 0.0);
+  CHECK(max_abs(coulomb_3c_hessian_lowrank(orb, aux, Vec{}, Vec{}, Vec{}, 0)) == 0.0);
+  // arguments
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, f.a.data(), f.b.data(), f.c.data(), f.rank, na - 1, out.data()),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, nullptr, f.b.data(), f.c.data(), f.rank, na, out.data()),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, f.a.data(), nullptr, f.c.data(), f.rank, na, out.data()),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, f.a.data(), f.b.data(), nullptr, f.rank, na, out.data()),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, f.a.data(), f.b.data(), f.c.data(), f.rank, na, nullptr),
+                  std::invalid_argument);
+  Vec shorta(f.a.begin(), f.a.end() - 1);
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, shorta, f.b, f.c, f.rank), std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, f.a, f.b, f.c, f.rank + 1), std::invalid_argument);
+  ExecOptions bad = opts(2);
+  bad.omega = std::nan("");
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(orb, aux, f.a, f.b, f.c, f.rank, bad), std::invalid_argument);
+}
+
+namespace {
+// state of a C callback: the RI-K block callback of the first k orbitals, a call counter, an optional failure
+struct CbState {
+  const Basis* orb;
+  const LowRank* f;
+  std::atomic<long> calls{0};
+  long fail_at = -1;     // 1-based call number that returns fail_code
+  int fail_code = 7;
+  bool bound_fail = false;
+  std::atomic<long> bound_calls{0};
+};
+int cb_block(void* user, int64_t ish, int64_t jsh, double* buf) {
+  CbState& s = *static_cast<CbState*>(user);
+  const long k = ++s.calls;
+  if (s.fail_at > 0 && k == s.fail_at) return s.fail_code;
+  const LowRank& f = *s.f;
+  const ShellView a = s.orb->shell(static_cast<std::size_t>(ish)), b = s.orb->shell(static_cast<std::size_t>(jsh));
+  const std::size_t di = static_cast<std::size_t>(a.nfunc), dj = static_cast<std::size_t>(b.nfunc);
+  for (std::size_t x = 0; x < di; ++x)
+    for (std::size_t y = 0; y < dj; ++y) {
+      double* o = buf + (x * dj + y) * f.m;
+      std::fill(o, o + f.m, 0.0);
+      for (std::size_t t = 0; t < f.rank; ++t) {
+        const std::size_t mu = a.offset + x, nu = b.offset + y;  // symmetrised factor weight (Gamma_mn = Gamma_nm)
+        const double w = 0.5 * (f.a[mu * f.rank + t] * f.b[nu * f.rank + t] + f.a[nu * f.rank + t] * f.b[mu * f.rank + t]);
+        for (std::size_t P = 0; P < f.m; ++P) o[P] += w * f.c[P * f.rank + t];
+      }
+    }
+  return 0;
+}
+int cb_bound(void* user, int64_t, int64_t, double* bound) {
+  CbState& s = *static_cast<CbState*>(user);
+  ++s.bound_calls;
+  if (s.bound_fail) return 3;
+  *bound = 1e300;  // never skips
+  return 0;
+}
+}  // namespace
+
+TEST_CASE("C ABI bite_coulomb_3c_hessian_lowrank / bite_coulomb_3c_hessian_general_cb: results, error paths") {
+  const auto atoms = water();
+  const std::filesystem::path dir = std::filesystem::path(BITE_SOURCE_DIR) / "data" / "basis";
+  std::vector<int> Z;
+  std::vector<double> xyz;
+  for (const Atom& a : atoms) {
+    Z.push_back(a.Z);
+    xyz.insert(xyz.end(), a.position.begin(), a.position.end());
+  }
+  bite_basis *ho = nullptr, *hx = nullptr;
+  REQUIRE(bite_basis_from_gaussian94(&ho, (dir / "def2-svp.gbs").string().c_str(), 3, Z.data(), xyz.data(), 1,
+                                     BITE_NORM_UNIT) == 0);
+  REQUIRE(bite_basis_from_gaussian94(&hx, (dir / "def2-universal-jkfit.gbs").string().c_str(), 3, Z.data(), xyz.data(),
+                                     1, BITE_NORM_UNIT) == 0);
+  const Basis orb = make_basis(atoms, load("def2-svp"), Angular::Spherical);
+  const Basis aux = make_basis(atoms, load("def2-universal-jkfit"), Angular::Spherical);
+  const RiK r = make_rik(orb, aux, atoms);
+  bite_exec_options o{};
+  REQUIRE(bite_exec_options_init(&o) == BITE_OK);
+  o.omega = -0.3;
+  o.nthreads = 3;
+  Vec h(81);
+  for (const std::size_t k : {std::size_t{2}, std::size_t{4}}) {  // rank 3 (fused) and 10 (general route)
+    const LowRank f = rik_factors(r, k);
+    const int64_t rk = static_cast<int64_t>(f.rank), na_ = static_cast<int64_t>(f.n * f.rank),
+                  nc_ = static_cast<int64_t>(f.m * f.rank);
+    CHECK(bite_coulomb_3c_hessian_lowrank(ho, nullptr, hx, nullptr, 3, f.a.data(), na_, f.b.data(), na_, f.c.data(),
+                                          nc_, rk, h.data(), 81, &o) == BITE_OK);
+    CHECK(bit_equal(h, coulomb_3c_hessian_lowrank(orb, aux, f.a, f.b, f.c, f.rank, opts(1, -0.3))));
+    CHECK(bite_coulomb_3c_hessian_lowrank(ho, nullptr, hx, nullptr, 3, f.a.data(), na_, f.b.data(), na_, f.c.data(),
+                                          nc_, rk, h.data(), 80, &o) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_coulomb_3c_hessian_lowrank(ho, nullptr, hx, nullptr, 3, f.a.data(), na_ - 1, f.b.data(), na_, f.c.data(),
+                                          nc_, rk, h.data(), 81, &o) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_3c_hessian_lowrank(ho, nullptr, hx, nullptr, 3, f.a.data(), na_, f.b.data(), na_ + 1, f.c.data(),
+                                          nc_, rk, h.data(), 81, &o) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_3c_hessian_lowrank(ho, nullptr, hx, nullptr, 3, f.a.data(), na_, f.b.data(), na_, nullptr, nc_,
+                                          rk, h.data(), 81, &o) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_3c_hessian_lowrank(ho, nullptr, hx, nullptr, 3, f.a.data(), na_, f.b.data(), na_, f.c.data(),
+                                          nc_, -1, h.data(), 81, &o) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_3c_hessian_lowrank(nullptr, nullptr, hx, nullptr, 3, f.a.data(), na_, f.b.data(), na_,
+                                          f.c.data(), nc_, rk, h.data(), 81, &o) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_3c_hessian_lowrank(ho, nullptr, hx, nullptr, 3, nullptr, 0, nullptr, 0, nullptr, 0, 0, h.data(),
+                                          81, &o) == BITE_OK);
+    CHECK(max_abs(h) == 0.0);
+
+    // callback form: symmetric weights (RI-K), with and without bound and screening off / default
+    CbState st;
+    st.orb = &orb;
+    st.f = &f;
+    Coulomb3cWeights w;
+    w.symmetric = true;
+    w.block = [&st](std::size_t i, std::size_t j, double* buf) { cb_block(&st, static_cast<int64_t>(i), static_cast<int64_t>(j), buf); };
+    for (const bool screen : {false, true}) {
+      o.screening = screen ? BITE_SCREEN_RIGOROUS : BITE_SCREEN_OFF;
+      const Vec ref = coulomb_3c_hessian_general(orb, aux, w, opts(1, -0.3, screen));
+      for (const bite_hessian_bound_fn bf : {static_cast<bite_hessian_bound_fn>(nullptr), &cb_bound}) {
+        for (const int sym : {1, 0}) {
+          st.calls = 0;
+          const int rc = bite_coulomb_3c_hessian_general_cb(ho, nullptr, hx, nullptr, 3, &cb_block, bf, sym, &st, h.data(),
+                                                            81, &o);
+          CHECK(rc == BITE_OK);
+          // symmetric Gamma: both flags give the same Hessian to rounding; sym = 1 is bit-identical to the C++ form
+          if (sym == 1) CHECK(bit_equal(h, ref));
+          CHECK(max_abs_diff(h, ref) <= 1e-13 * max_abs(ref));
+          CHECK(st.calls.load() > 0);
+        }
+      }
+    }
+    // error paths: the callback fails at its first / a later call, in bound, NULL block
+    for (const long at : {1L, 5L}) {
+      st.calls = 0;
+      st.fail_at = at;
+      st.fail_code = 7;
+      Vec hh(81, 3.5);
+      const int rc = bite_coulomb_3c_hessian_general_cb(ho, nullptr, hx, nullptr, 3, &cb_block, nullptr, 1, &st,
+                                                        hh.data(), 81, &o);
+      CHECK(rc == BITE_ERR_INTERNAL);
+      CHECK(std::string(bite_last_error()).find("block callback returned 7") != std::string::npos);
+      for (double v : hh) CHECK(v == 3.5);  // result untouched on failure
+    }
+    st.fail_at = -1;
+    st.bound_fail = true;
+    o.screening = BITE_SCREEN_RIGOROUS;
+    CHECK(bite_coulomb_3c_hessian_general_cb(ho, nullptr, hx, nullptr, 3, &cb_block, &cb_bound, 1, &st, h.data(), 81,
+                                             &o) == BITE_ERR_INTERNAL);
+    CHECK(std::string(bite_last_error()).find("bound callback returned 3") != std::string::npos);
+    st.bound_fail = false;
+    CHECK(bite_coulomb_3c_hessian_general_cb(ho, nullptr, hx, nullptr, 3, nullptr, nullptr, 1, &st, h.data(), 81, &o) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_3c_hessian_general_cb(ho, nullptr, hx, nullptr, 3, &cb_block, nullptr, 1, &st, h.data(), 80, &o) ==
+          BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_coulomb_3c_hessian_general_cb(nullptr, nullptr, hx, nullptr, 3, &cb_block, nullptr, 1, &st, h.data(), 81,
+                                             &o) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_3c_hessian_general_cb(ho, nullptr, hx, nullptr, 3, &cb_block, nullptr, 1, &st, nullptr, 81, &o) ==
+          BITE_ERR_INVALID_ARGUMENT);
+  }
+  bite_basis_destroy(ho);
+  bite_basis_destroy(hx);
+}
+
+// =====================================================================================================================
 // measurement (skipped by default)
 // =====================================================================================================================
 
@@ -800,4 +1150,131 @@ TEST_CASE("measure: RI-K three-index Hessian term, one general call vs nocc(nocc
   std::printf("[i50] max|H_general - H_factorised| = %.3e (%.3e rel), callback %.3e, max|H| %.3e\n",
               max_abs_diff(Hg, Hf), max_abs_diff(Hg, Hf) / s, max_abs_diff(Hc, Hf), s);
   CHECK(max_abs_diff(Hg, Hf) <= 1e-11 * s);
+}
+
+// Low-rank route against the dense general call and the factorised loop for the RI-K term of the first k occupied
+// orbitals (rank k (k + 1) / 2), interleaved rounds (rotating order), default screening. BITE_LR_NOCC ("1,2,3,5,10"),
+// BITE_I50_ROUNDS (default 10), BITE_I50_THREADS (8), BITE_I50_WATERS ("3x2x1"). Per k: median times, the paired
+// geometric-mean ratio route / reference with the 95 % t-interval, deviations from the dense result.
+TEST_CASE("measure: low-rank RI-K Hessian term vs dense general call and factorised loop" * doctest::skip()) {
+  auto env_int = [](const char* k, int d) {
+    const char* v = std::getenv(k);
+    return v ? std::atoi(v) : d;
+  };
+  const int rounds = env_int("BITE_I50_ROUNDS", 10), nt = env_int("BITE_I50_THREADS", 8);
+  int wx = 3, wy = 2, wz = 1;
+  if (const char* v = std::getenv("BITE_I50_WATERS")) std::sscanf(v, "%dx%dx%d", &wx, &wy, &wz);
+  std::vector<std::size_t> ks;
+  {
+    std::string s = std::getenv("BITE_LR_NOCC") ? std::getenv("BITE_LR_NOCC") : "1,2,3,5,10";
+    for (std::size_t p = 0; p < s.size();) {
+      const std::size_t q = s.find(',', p);
+      ks.push_back(static_cast<std::size_t>(std::atoi(s.substr(p, q == std::string::npos ? q : q - p).c_str())));
+      if (q == std::string::npos) break;
+      p = q + 1;
+    }
+  }
+  const auto atoms = water_cluster(wx, wy, wz);
+  const Basis orb = load_basis(atoms, "def2-svp"), aux = load_basis(atoms, "def2-universal-jkfit");
+  const int natom = static_cast<int>(atoms.size());
+  const RiK r = make_rik(orb, aux, atoms);
+  std::printf("[lr] (H2O)_%d def2-SVP / jkfit: nbf %zu, naux %zu, %d threads, %d rounds\n", natom / 3, r.n, r.m, nt,
+              rounds);
+  const ExecOptions o = opts(nt);
+  auto timed = [](auto&& f) {
+    const auto a = std::chrono::steady_clock::now();
+    f();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+  };
+  auto interval = [](const std::vector<double>& lv, double& gm, double& lo, double& hi) {
+    const std::size_t nn = lv.size();
+    double mean = 0.0, var = 0.0;
+    for (double x : lv) mean += x;
+    mean /= static_cast<double>(nn);
+    for (double x : lv) var += (x - mean) * (x - mean);
+    var /= static_cast<double>(nn - 1);
+    static const double tq[31] = {0,     12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+                                  2.201, 2.179,  2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080,
+                                  2.074, 2.069,  2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042};
+    const double hw = tq[std::min<std::size_t>(nn - 1, 30)] * std::sqrt(var / static_cast<double>(nn));
+    gm = std::exp(mean);
+    lo = std::exp(mean - hw);
+    hi = std::exp(mean + hw);
+  };
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    const std::size_t nn = v.size();
+    return nn % 2 ? v[nn / 2] : 0.5 * (v[nn / 2 - 1] + v[nn / 2]);
+  };
+  std::vector<std::size_t> rks;  // explicit ranks (first `rank` pairs of 10 occupied orbitals)
+  if (const char* v = std::getenv("BITE_LR_RANKS")) {
+    std::string sr = v;
+    for (std::size_t p = 0; p < sr.size();) {
+      const std::size_t q = sr.find(',', p);
+      rks.push_back(static_cast<std::size_t>(std::atoi(sr.substr(p, q == std::string::npos ? q : q - p).c_str())));
+      if (q == std::string::npos) break;
+      p = q + 1;
+    }
+    ks.clear();
+    ks = rks;
+  }
+  for (const std::size_t k : ks) {
+    LowRank f;
+    if (rks.empty()) {
+      f = rik_factors(r, k);
+    } else {  // truncate the factors of 10 occupied orbitals (55 pairs) to rank k
+      const LowRank f10 = rik_factors(r, 10);
+      f.n = f10.n;
+      f.m = f10.m;
+      f.rank = k;
+      f.a.resize(f.n * k);
+      f.b.resize(f.n * k);
+      f.c.resize(f.m * k);
+      for (std::size_t mu = 0; mu < f.n; ++mu)
+        for (std::size_t t = 0; t < k; ++t) {
+          f.a[mu * k + t] = f10.a[mu * f10.rank + t];
+          f.b[mu * k + t] = f10.b[mu * f10.rank + t];
+        }
+      for (std::size_t P = 0; P < f.m; ++P)
+        for (std::size_t t = 0; t < k; ++t) f.c[P * k + t] = f10.c[P * f10.rank + t];
+      f.Gamma = gamma_factors(f.n, f.m, k, f.a, f.b, f.c);
+    }
+    const std::size_t g = 3 * static_cast<std::size_t>(natom);
+    Vec Hd(g * g), Ha, Hfu, Hge, Hfa;
+    // columns: 0 auto, 1 fused, 2 general-from-factors, 3 dense general (Gamma prebuilt), 4 factorised loop
+    // (rank k = number of pairs when BITE_LR_RANKS is set, nocc otherwise)
+    const char* nm[5] = {"auto", "fused", "genfac", "dense", "factorised"};
+    std::vector<double> t[5];
+    for (int rd = 0; rd < rounds; ++rd) {
+      double tt[5] = {0, 0, 0, 0, 0};
+      auto run = [&](int c) {
+        switch (c) {
+          case 0: tt[0] = timed([&] { Ha = lowrank_route(orb, aux, f, natom, o, LowRankRoute::Auto); }); break;
+          case 1: tt[1] = timed([&] { Hfu = lowrank_route(orb, aux, f, natom, o, LowRankRoute::Fused); }); break;
+          case 2: tt[2] = timed([&] { Hge = lowrank_route(orb, aux, f, natom, o, LowRankRoute::General); }); break;
+          case 3: tt[3] = timed([&] { coulomb_3c_hessian_general(orb, aux, f.Gamma.data(), natom, Hd.data(), o); }); break;
+          default: tt[4] = timed([&] { Hfa = lowrank_factorised(orb, aux, f, natom, o); }); break;
+        }
+      };
+      for (int c = 0; c < 5; ++c) run((c + rd) % 5);
+      for (int c = 0; c < 5; ++c) t[c].push_back(tt[c]);
+    }
+    std::printf("[lr] nocc %zu (rank %zu): median s:", k, f.rank);  // with BITE_LR_RANKS: first number = rank
+    for (int c = 0; c < 5; ++c) std::printf(" %s %.4f", nm[c], median(t[c]));
+    std::printf("\n");
+    for (int c : {0, 1, 2}) {
+      for (int ref : {3, 4}) {
+        std::vector<double> lv;
+        for (int rd = 0; rd < rounds; ++rd) lv.push_back(std::log(t[c][static_cast<std::size_t>(rd)] / t[ref][static_cast<std::size_t>(rd)]));
+        double gm, lo, hi;
+        interval(lv, gm, lo, hi);
+        std::printf("[lr]   nocc %zu: %s / %s = %.3f [%.3f, %.3f]\n", k, nm[c], nm[ref], gm, lo, hi);
+      }
+    }
+    const double s = max_abs(Hd);
+    std::printf("[lr]   nocc %zu: rel dev vs dense: auto %.2e fused %.2e genfac %.2e factorised %.2e\n", k,
+                max_abs_diff(Ha, Hd) / s, max_abs_diff(Hfu, Hd) / s, max_abs_diff(Hge, Hd) / s,
+                max_abs_diff(Hfa, Hd) / s);
+    CHECK(max_abs_diff(Ha, Hd) <= 1e-11 * s);
+  }
 }

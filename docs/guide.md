@@ -539,7 +539,24 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     calls: 70 times faster than the `nocc (nocc + 1) / 2 = 465` factorised calls of the RI-K term of
     (H2O)6 def2-SVP / def2-universal-jkfit at 8 threads (70 at 1 thread; `docs/benchmarks.md`). C (dense form):
     `bite_coulomb_2c_hessian_general(aux, shell_atom, natom, G, nG, ...)`,
-    `bite_coulomb_3c_hessian_general(orb, orb_shell_atom, aux, aux_shell_atom, natom, Gamma, nGamma, ...)`.
+    `bite_coulomb_3c_hessian_general(orb, orb_shell_atom, aux, aux_shell_atom, natom, Gamma, nGamma, ...)`; the
+    callback form through a C function pointer: `bite_coulomb_3c_hessian_general_cb(..., block, bound, symmetric, user,
+    ...)` with `int block(void* user, int64_t ish, int64_t jsh, double* buf)` (0 = success; any other value aborts the
+    call with `BITE_ERR_INTERNAL` and "block callback returned N" in `bite_last_error()`, the result array is left
+    unchanged), an optional `int bound(void* user, int64_t ish, int64_t jsh, double* bound)` and the `symmetric` flag
+    of `Coulomb3cWeights`. `block` and `bound` are called concurrently from bite's threads for different pairs and
+    must be thread-safe; they must not throw or longjmp across the call (undefined behaviour) nor call bite handles of
+    the same call.
+  * `coulomb_3c_hessian_lowrank(orb, aux, a, b, c, rank)` (BITE #50 follow-up) = the same sum for weights in factor
+    form `Gamma_mn^P = sum_{t < rank} a[m][t] b[n][t] c[P][t]` (`a`, `b`: `nbf x rank`, `c`: `naux x rank`, row-major).
+    The RI-K term has one `t` per pair `i <= j` of occupied orbitals (`a_t = C_i`, `b_t = C_j`, `c_t = d_ij`, doubled
+    for `i < j`; the Hessian only sees `a b^T + b a^T`), rank `nocc (nocc + 1) / 2`. The route is a function of the
+    rank only (never of the data or the thread count): rank 1 one `coulomb_3c_hessian` call; rank 2..9 the factorised
+    driver with the rank loop inside (per auxiliary shell one kernel call shares the R evaluation of all ranks);
+    rank >= 10 `coulomb_3c_hessian_general` with a callback building the pair block from the factors (no `n^2 naux`
+    tensor). Equal to the dense general call to <= 1e-13 relative (screening off), bit-identical for every thread
+    count; never slower than the better of the dense general call and the `rank` factorised calls (measured, below
+    in `docs/benchmarks.md`). C: `bite_coulomb_3c_hessian_lowrank(..., a, na, b, nb, c, nc, rank, ...)`.
   * `coulomb_4c_hessian(orb, nterm, Da, Db, cj, ck)` = the exact four-centre J/K term
     `sum_t sum_{mn kl} W^t_{mnkl} d^2(mn|kl)` with the densities, weights, symmetry and omega of
     `coulomb_4c_gradient` (J only: `ck = nullptr` or zeros; K only: `cj`; RHF: one term, `Da = Db = D`,

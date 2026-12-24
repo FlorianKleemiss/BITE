@@ -27,4 +27,12 @@ Hess3cCount coulomb_3c_hessian_counted(const Basis& orb, const Basis& aux, const
 Hess3cCount coulomb_3c_hessian_general_counted(const Basis& orb, const Basis& aux, const double* Gamma, int natom,
                                                double* out, const ExecOptions& opt = {});
 
+/// Inner algorithm of coulomb_3c_hessian_lowrank (hessians_3c_lowrank.cpp): Auto picks Factorised for rank 1, Fused
+/// for rank <= kLowRankFusedMaxRank, else General; the others force a route (tests and measurements).
+enum class LowRankRoute { Auto, Factorised, Fused, General };
+inline constexpr std::size_t kLowRankFusedMaxRank = 9;
+void coulomb_3c_hessian_lowrank_route(const Basis& orb, const Basis& aux, const double* a, const double* b,
+                                      const double* c, std::size_t rank, int natom, double* out,
+                                      const ExecOptions& opt, LowRankRoute route);
+
 }  // namespace bite::detail

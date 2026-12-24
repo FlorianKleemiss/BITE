@@ -325,6 +325,34 @@ the pair's uncontracted views, `implementation.md` part 2 section 5.5), so the g
 `nocc (nocc + 1) / 2 / 6.6` and grows with nocc; building the blocks through the callback costs about as much as
 reading the dense tensor.
 
+### Low-rank weights: the RI-K three-index Hessian term for small nocc (W52 q7, AKL007, 2026-12-24)
+
+`coulomb_3c_hessian_lowrank(a, b, c, rank)` with `rank = nocc (nocc + 1) / 2` (the first nocc core-guess orbitals of the
+(H2O)6 def2-SVP / def2-universal-jkfit system above, `c` = Coulomb-fitted pair coefficients, default screening, 8
+threads) against the dense `coulomb_3c_hessian_general` call (tensor built outside the timing, 100 MB) and against the factorised loop of `rank` `coulomb_3c_hessian` calls. `ab.sh` (suite scf,
+filter "hess3c rik", n = 12, exclusive node AKL005 / AKL006, trees identical except for the route in `bench/scf_cases_hess3c.hpp`),
+ratio new / old, geometric mean with 95 % interval:
+
+| nocc | rank | route | vs dense general | vs factorised loop |
+|---|---|---|---|---|
+| 1 | 1 | one `coulomb_3c_hessian` | 0.197 [0.193, 0.201] | 1.008 [0.993, 1.024] (same code) |
+| 2 | 3 | fused | 0.427 [0.416, 0.438] | 0.762 [0.744, 0.780] |
+| 3 | 6 | fused | 0.697 [0.684, 0.710] | 0.713 [0.698, 0.729] |
+| 5 | 15 | general (callback from factors) | no difference (inside interval) | 0.419 [0.414, 0.423] |
+| 10 | 55 | general (callback from factors) | 1.035 [1.022, 1.047] | 0.118 [0.116, 0.119] |
+
+At rank >= 10 the call is the general call plus building the pair blocks from the factors: 1.014 [1.012, 1.015] of the
+dense call alone at nocc 10 (n = 15, same-binary rounds), and it needs no `n^2 naux` tensor (the caller's own build of
+it costs `n^2 naux rank` multiply-adds, 0.8 G at rank 55 and 6.5 G at the rank 465 of nocc 30). Crossover (same-binary interleaved rounds,
+`properties.test_hessian_general_weights` "measure: low-rank ...", `--no-skip`, BITE_LR_NOCC / BITE_LR_RANKS /
+BITE_I50_THREADS): fused / general at rank 7, 8, 9, 10, 12 = 0.76, 0.85, 0.94, 1.05, 1.25 of the dense call (fused / factorised
+loop 0.69 throughout, 0.72 at rank 3, 0.65 at rank 55), hence the route switches above rank 9. The same ratios at 1
+thread (n = 10): nocc 1, 2, 3, 5, 10 vs dense 0.19, 0.40, 0.68, 1.00, 1.025; vs factorised 1.02 [0.97, 1.08], 0.72, 0.70, 0.44, 0.12. The fused
+driver shares the seeds and R boxes of the ranks, the factorised loop does not: 0.69 of the loop's time per rank.
+Deviation from the dense call (relative to max|H|, screening default): 1.1e-14 (nocc 1), 4.2e-13 (3), 9.6e-15 (5), 1.5e-15 (10);
+the factorised loop deviates 1.1e-14 to 6.2e-12 (its screen is looser), so with screening the routes skip different triples
+(each changes an element by less than 1e-14); screening off: <= 1e-13 asserted, water jkfit 2.2e-14 at most.
+
 ### `coulomb_4c_hessian` against the gradient (S6-15/16, AKL007, 2026-12-12)
 
 RHF two-electron term (one term, Da = Db = core-Hamiltonian density, cj = 1/2, ck = -1/4), spherical, omega 0,

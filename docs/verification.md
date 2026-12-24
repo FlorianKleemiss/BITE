@@ -487,6 +487,24 @@ unscreened one by at most (skipped triples) x threshold. `properties.test_hessia
   49.5 % of 22.8 M triples, 4.1e-13 (max|H| 97), of which the summation order alone (threshold 1e-300, which only cuts
   the chunks differently) gives 4.2e-13; decane with random D and c: 14.2 %, 1.4e-14.
 
+### Low-rank weights and the C callback form (W52 q7, AKL007, 2026-12-24)
+
+`properties.test_hessian_general_weights`, relative to max|H|:
+
+* `coulomb_3c_hessian_lowrank` (every route forced: factorised, fused, general, and Auto) against the dense
+  `coulomb_3c_hessian_general` of the same Gamma and against the sum of `rank` factorised calls: water def2-SVP +
+  jkfit, RI-K factors of the first 1, 2, 3 and all occupied orbitals (rank 1, 3, 6, 15), spherical and cartesian,
+  omega 0 / -0.3, screening off (<= 1e-13 asserted) and default (<= 1e-11 asserted): largest measured 2.2e-14.
+  Random non-symmetric factors on the synthetic system (orb l <= 4, aux l <= 8, coincident atoms), rank 1, 2, 4, 7, both
+  routes, omega 0 / -0.3, spherical and cartesian: <= 1e-13 asserted.
+* 1 / 3 / 16 threads: bit-identical for every route, rank 3 and 10, screening off and default; zero factors, a rank of
+  zeros, rank 0 (zero result), argument errors (null pointers, wrong span sizes, bad omega, wrong natom).
+* C ABI: `bite_coulomb_3c_hessian_lowrank` bit-identical to the C++ call (rank 3 and 10), size / null / negative-rank errors;
+  `bite_coulomb_3c_hessian_general_cb` bit-identical to the C++ callback form (symmetric flag 1) and within 1e-13 for
+  flag 0, with and without `bound`, screening off / default; a failing `block` (first or fifth call, code 7) and a
+  failing `bound` give `BITE_ERR_INTERNAL` with the message and leave the output array unchanged; NULL block, NULL
+  handle, NULL out and a too small `nout` give the argument / buffer errors.
+
 ### General weights: `coulomb_3c_hessian_general`, `coulomb_2c_hessian_general` (W52 i50, AKL007, 2026-12-23)
 
 `properties.test_hessian_general_weights`, relative to max|H|:

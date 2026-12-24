@@ -278,7 +278,8 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   | `coulomb_2c_hessian(aux, c, c2)` | `sum c_P c2_Q d^2(P\|Q)` | `bite_coulomb_2c_hessian` |
   | `coulomb_3c_hessian(orb, aux, D, c)` | `sum D_mn c_P d^2(mn\|P)` (density convention of `coulomb_3c_gradient`) | `bite_coulomb_3c_hessian` |
   | `coulomb_2c_hessian_general(aux, G)` | `sum G_PQ d^2(P\|Q)` (general weights, BITE #50; `G = c c2^T` gives `coulomb_2c_hessian` bit for bit) | `bite_coulomb_2c_hessian_general` |
-  | `coulomb_3c_hessian_general(orb, aux, Gamma)` | `sum Gamma_mn^P d^2(mn\|P)` (general weights, e.g. the RI-K term; dense `[mu][nu][P]` or a `Coulomb3cWeights` callback per shell pair) | `bite_coulomb_3c_hessian_general` (dense) |
+  | `coulomb_3c_hessian_general(orb, aux, Gamma)` | `sum Gamma_mn^P d^2(mn\|P)` (general weights, e.g. the RI-K term; dense `[mu][nu][P]` or a `Coulomb3cWeights` callback per shell pair) | `bite_coulomb_3c_hessian_general` (dense), `bite_coulomb_3c_hessian_general_cb` (callback) |
+  | `coulomb_3c_hessian_lowrank(orb, aux, a, b, c, rank)` | `sum Gamma_mn^P d^2(mn\|P)`, `Gamma_mn^P = sum_t a_mt b_nt c_Pt` (factor form of the RI-K term, rank `nocc (nocc + 1) / 2`; route chosen from the rank) | `bite_coulomb_3c_hessian_lowrank` |
   | `coulomb_4c_hessian(orb, Da, Db, cj, ck)` | `sum_t cj[t] Da_mn Db_ls d^2(mn\|ls) + ck[t] Da_ml Db_ns d^2(mn\|ls)` (arguments and density conventions of `coulomb_4c_gradient`) | `bite_coulomb_4c_hessian` |
   | `ecp_hessian(b, centers, D)` (`ecp.hpp`) | `sum D_mn d^2 U_mn`, semi-local ECP (function and ECP-centre blocks; centres move with `EcpCenter::atom`, `-1` fixed, as `ecp_gradient`) | `bite_ecp_hessian` |
   | `multipole_hessian(b, O, order, D)` | `sum D_mn d^2 M^c_mn` per multipole component `c` (order 0..4, components of `multipole`), `[comp][3 natom][3 natom]`; origin `O` fixed, so the row sums are the origin derivative `e_y(c) g^(c - e_y)`, not zero | `bite_multipole_hessian` |
