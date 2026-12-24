@@ -162,6 +162,7 @@ element unless said otherwise.
 
 | `coulomb_3c_deriv_atoms_density`, `coulomb_3c_deriv_atoms_coefficients`, `coulomb_2c_deriv_atoms` (omega 0 / erf / erfc, spherical and Cartesian, l <= 9, an auxiliary-only atom) | plain-loop contraction of the dense `coulomb_3c_deriv_orb/aux` and `coulomb_2c_deriv` tensors (screening off); 5-point central differences (h = 1e-3 bohr) of `sum D (mn\|P)`, `sum c (mn\|P)` and `(P\|Q) c` from `coulomb_3c` / `coulomb_2c`; contraction against `coulomb_3c_gradient` / `coulomb_2c_gradient`; sum over atoms; see the section below | `properties.test_deriv_atoms_coulomb` | dense 5.9e-15 (l <= 9: 1.6e-13); FD 3.8e-12 (l <= 9: 1.7e-10); gradient 1.3e-14; invariance 2.1e-15 |
 | `coulomb_4c_deriv_jk` (J, K, two densities one non-symmetric, omega 0 / 0.3 / -0.3, spherical and Cartesian, all atoms, subsets with repeats, single atoms, an atom without shells) | a loop over every ordered shell quartet of `DerivEngine::coulomb(a, b, c, d)` blocks (all four centres) contracted in the test; `tr(D' J)`, `tr(D' K)` against `coulomb_4c_gradient`; 5-point central differences (h = 1e-3 bohr) of the `build_jk` matrices; sum over atoms; screening 1e-14 .. 1e-6 against off; see the section below | `properties.test_deriv_jk_atoms`, `unit.test_capi` | loop 2.3e-14 relative; gradient 4.4e-15; FD 5.7e-12 (max \|K\| 0.81); screening <= threshold x skipped quartets; one skipped quartet (R12 shared-shell reproducer) <= 0.98 threshold |
+| `coulomb_3c_deriv_atoms_mo`, `coulomb_3c_deriv_atoms_half` (omega 0 / erf / erfc, spherical and Cartesian, l <= 9, an auxiliary-only atom, non-contiguous atom shells) | plain-loop contraction of the dense `coulomb_3c_deriv_orb/aux` tensors with c1, c2 (screening off); 5-point central differences (h = 1e-3 bohr) of the half- and fully transformed `coulomb_3c`; sum over atoms; mo = c1^T half; see the section below | `properties.test_deriv_atoms_mo` | dense 6.0e-14 (real bases 1.1e-15); FD 2.4e-11 (real bases 1.1e-12); invariance 2.7e-15 |
 | `build_jk` (both overloads, several densities, non-symmetric density, J only / K only, erf, erfc, screening off / 1e-14 / 1e-9), `StoredJK` | libcint `int2e`, contracted in the test | `ref.test_ref_jk` | about 1e-13 |
 | `contract_3c_density`, `contract_3c_coefficients`, `DensityFitter::fit` / `solve`, `fit_density`, `coulomb_matrix`, `coulomb_matrix_ri` (Coulomb and overlap metric; solver Auto, Cholesky, Eigen) | libcint `int3c2e`, `int2c2e`, overlaps; long-double Gauss-Jordan in the test | `ref.test_ref_fitting` | contractions 2e-14; c 1.3e-9 (metric condition 5.5e7); J 1.8e-11 |
 | `inverse_root`, `apply_inverse_root`, `b_tensor_packed`, `b_tensor_pairs` (also a Q range) | the same; compared are X X^T with V^-1 and B B^T with (ab\|P) V^-1 (Q\|cd), since B is unique only up to a rotation | `ref.test_ref_fitting` | X X^T 2.4e-10; B B^T 3.2e-11 |
@@ -715,6 +716,31 @@ geometries and tau = 1.0001, 1.9999, 2.0001, 4.0001 x 2M the largest change of a
 -0.3, both angular types). `bite_coulomb_4c_deriv_jk` returns the C++ result bit for bit (J and K; K alone).
 alanine/def2-SVP (bench case `scf/derivjk`, default screening): `J - K/2` against DUSK's loop (`add_jk_deriv_exact`,
 ported into the bench) agrees to 6.1e-14 at max |F| 8.94 (6.9e-15 relative; every one of 24 runs, 1 and 8 threads).
+
+### MO-transformed per-atom RI derivatives (AKL007, 2026-12-24, follow-up of BITE #51)
+
+`tests/properties/test_deriv_atoms_mo.cpp`, random coefficient matrices (c1: nbf x (nbf - 3), c2: nbf x 5), every
+atom listed, screening off unless stated. Reference: the dense tensors `coulomb_3c_deriv_orb` (also read transposed for
+the nu centre) and `coulomb_3c_deriv_aux`, assigned to atoms and contracted with c2, then c1, by plain loops. Values are
+max |out - ref| / max |ref|, the largest over omega 0, 0.3 and -0.3; criterion 1e-12.
+
+| System | mo form | half form | sum over atoms (mo / half) | mo against c1^T half |
+|---|---|---|---|---|
+| water/def2-SVP + jkfit sph / cart | 4.4e-16 / 4.7e-16 | 3.5e-16 / 4.1e-16 | 3.8e-16 / 4.9e-16 | 4.3e-16 |
+| COFNH2/def2-SVP + jkfit sph / cart | 8.8e-16 / 1.1e-15 | 9.8e-16 / 8.8e-16 | 7.5e-16 / 8.1e-16 | 1.2e-15 |
+| synthetic l <= 9 sph / cart (aux-only atom, atom 0 shells not contiguous) | 2.5e-14 / 2.5e-15 | 6.0e-14 / 6.5e-15 | 2.7e-15 | 1.7e-15 |
+
+5-point central differences (h = 1e-3 bohr, every shell of the atom moved, omega 0 and -0.3) of
+`sum_n c2_ni (mu n|P)` and `sum_mn c1_mp c2_ni (mn|P)` from `coulomb_3c`, criterion 1e-9 max |out|: water 1.1e-12,
+synthetic l <= 9 2.4e-11 (half form, cartesian). With 1, 3 and 8 threads (COFNH2, list with a repeat and a shell-less
+atom, screening off and default, omega 0 and -0.3, both Angular types), the results are bit-identical; the streamed
+form returns the same bits in list order; a subset of the atoms equals the full list bit for bit here; buffer_bytes
+of three output blocks and of one byte (one auxiliary shell per block, one atom per batch) agree with the default to
+6.6e-16. Screening (water dimer 10 A, tau 1e-8 / 1e-10 / 1e-12, omega 0 and -0.3): the error stays below the sum of
+bound x weight over the skipped triples (2.4e-9 against 9.1e-7 at 1e-8, with 48 % of the triples skipped). The C
+entry points return the C++ result bit for bit. The bench program (`audit/w52/i51b/bench_mo.cpp` under the BITE root)
+compares all atoms of decane against DUSK's dense route (dense tensors, transformations and per-atom assembly):
+at most 8.0e-14 relative (default screening).
 
 ### `ecp_hessian` and `ecp_deriv_atoms` (AKL007, 2026-12-11)
 

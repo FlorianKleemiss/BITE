@@ -143,6 +143,13 @@ struct ExecOptions {
   /// coulomb_4c_hessian: cap (bytes) on its derivative pair views. If the views of all kept shell pairs exceed it,
   /// they are built in phases over blocks of ket tiles instead of once (slower; threads wait while the cap admits no
   /// further work; one tile of 32 ket pairs and one bra pair are always allowed); the results do not depend on it.
+  /// coulomb_3c_deriv_atoms_mo / _half (derivatives.hpp): cap on their work buffers (column blocks of the rows and
+  /// auxiliary part; streamed form: half for these, half for the atom batch's output blocks), not on the RSS: one
+  /// atom's output block, the pair data (<= 256 MiB) and scratch always come on top (decane def2-SVP + jkfit, all MOs
+  /// x occupied: about 430 MiB at the smallest cap), and a cap below one atom's block is exceeded by that block.
+  /// For them the results depend on the cap at the rounding level (about 1e-14; blocking of the products) and are
+  /// bit-identical only across thread counts. Recommended there: 2 GiB (decane: 0.83 of the dense route's time at
+  /// 1870 MiB; the default 4 GiB is filled: 0.80 at 4044 MiB, more than the dense route's 3691 MiB).
   std::size_t buffer_bytes = std::size_t{4} << 30;
   /// build_jk: false (default) builds K from (D + D^T)/2. true: K[mu][nu] = sum (mu la|nu si) D[la][si] for D
   /// exactly as passed. Each nonsymmetric density adds one antisymmetric K contraction. The integrals are

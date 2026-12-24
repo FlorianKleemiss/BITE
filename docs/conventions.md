@@ -329,6 +329,12 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   not computed): `sum D' J[d][k][x]` = `coulomb_4c_gradient(orb, D', D[d], cj = 1)` component `3 atoms[k] + x` (`K`:
   `ck = 1`). The same list and batching rules (an atom's matrices agree for every list to rounding: the list changes
   only the summation order); shells `l <= 9`.
+* MO-transformed per-atom RI derivatives (`derivatives.hpp`, follow-up of BITE #51; C:
+  `bite_coulomb_3c_deriv_atoms_mo`, `bite_coulomb_3c_deriv_atoms_half`): the same total derivative with the orbital
+  indices transformed. `coulomb_3c_deriv_atoms_mo(orb, aux, c1, c2, atoms)` writes `[atoms.size()][3][nmo1][nmo2][naux]`
+  with `out[k][x][p][i][P] = sum_mn c1[m][p] c2[n][i] d(mn|P)/dR`, `coulomb_3c_deriv_atoms_half(orb, aux, c2, atoms)`
+  writes `[atoms.size()][3][nbf][nmo2][naux]` (c1 = identity). Coefficients are row-major `[AO][MO]`
+  (`MOCoefficients`). The streamed overloads pass `block = out[k]` to `sink(k, block)` for k in list order.
 
 ## 7. Equality and symmetry guarantees
 

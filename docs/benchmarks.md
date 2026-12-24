@@ -419,6 +419,32 @@ form contracts the ket intermediate with the vectors, so the per-triple products
 times as long on alanine (head node, 4 threads, indicative). The two 3c forms each evaluate the same R tensors and ket
 gathers. A combined call for one density and its fitted coefficients would share them (backlog row 31).
 
+### MO-transformed per-atom RI derivatives against the dense route (AKL007, 2026-12-24, follow-up of BITE #51)
+
+The blocks `b^{pi,x}_P = (pi|P)^x` (p: all MOs, i: occupied; random coefficients) of every atom, in the form DUSK's RI
+Hessian consumes them, one atom at a time. New: `coulomb_3c_deriv_atoms_mo` (streamed form, all atoms in one call), at
+the default `buffer_bytes` (4 GiB) and at 512 MiB. Dense route, as in DUSK's `hessian/analytic.cpp`:
+`coulomb_3c_deriv_orb`, then `O = C^T d3` (MKL dgemm), `coulomb_3c_deriv_aux`, then `Aa = C^T d3 Co`, then the per-atom
+assembly of `bx` from `O` and `Aa` (OpenMP loops). One process per run (peak RSS from `getrusage`, minus the RSS after
+set-up), def2-SVP + def2-universal-jkfit, spherical, default screening, 8 threads (`OMP_PROC_BIND=close`), shared Slurm
+node AKL005 (16 cpus reserved), Slurm job 2927468. The order alternates over 10 paired rounds. Each ratio is the
+geometric mean of new/dense with a 95 % t-interval (program and raw data: `audit/w52/i51b/` under the BITE root,
+`bench_mo.cpp`, `results-2927468.jsonl`, `summary.py`). The blocks agree to 8.0e-14 relative (decane, check run).
+
+| System (n, naux, nocc, atoms) | dense route (s): tensors / transforms / assembly | new, default cap (s) | ratio | new, 512 MiB (s) | ratio | peak over set-up: dense / new / new 512 MiB |
+|---|---|---|---|---|---|---|
+| decane (250, 1146, 41, 32) | 3.026: 1.276 / 0.375 / 0.940 | 2.353 | 0.779 [0.776, 0.783] | 2.782 | 0.922 [0.918, 0.925] | 3691 / 4045 / 627 MiB |
+| C14H30 (346, 1590, 57, 44) | 9.352: 3.105 / 1.232 / 3.869 | 7.080 | 0.756 [0.753, 0.759] | 8.240 | 0.879 [0.875, 0.883] | 9737 / 2808 / 1396 MiB |
+
+One atom's output block is 282 MB (decane) or 750 MB (C14H30), and the blocks of all atoms total 9.0 GB and 33 GB:
+both routes are bounded by writing them. The default cap lets the streamed form hold the blocks of 7 (decane) or 2
+(C14H30) atoms per batch, which shares the integrals of pairs that span them; at 512 MiB each batch is one atom, and the
+triples of pairs on two atoms and the pair data are computed again per batch. Profile of the decane call at the default
+cap (stage timers, 8 threads, indicative): integrals into the rows and the auxiliary part 1.09 s (0.77 s in a single
+batch), first products 0.45 s, output terms 0.78 s, zeroing 0.09 s. A first version that zeroed the output blocks
+serially and value-initialised its buffers took 4.24 s (0.78 s of zeroing in the stages, 1.5 s for the output blocks).
+Backlog row 37.
+
 ### ECP Hessian and per-atom ECP derivative matrices against the gradient (AKL007, 2026-12-11)
 
 `ecp_hessian` (full 3N x 3N) and `ecp_deriv_atoms` (all atoms in one call) against `ecp_gradient` (random
