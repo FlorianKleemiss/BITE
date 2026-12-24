@@ -183,6 +183,19 @@ void coulomb_3c_deriv(const DerivPair& ab, const ShellPairData& c, double omega,
 void coulomb_4c_deriv(const DerivPair& ab, const DerivPair& cd, double omega, unsigned mask, Workspace& ws,
                       double* out);
 
+/// Per-atom RI drivers (coulomb_deriv_atoms.cpp): the pair with the ROWS of its plain and A-derivative Hermite -> AO
+/// matrices contracted with nw weight vectors w[d][r] (stride wstride, r over the pair block in row order). The views
+/// have nw (base) and 3 nw (da, rows [x][d]) rows, so coulomb_3c_deriv on the result returns contracted blocks:
+/// A: [3][nw][c], C: [3][nw][c] (B by translational invariance on the contracted values). The primitive arrays still
+/// point into the original pair's workspace; the new matrices live in ws. da only if ab has it.
+DerivPair contract_deriv_pair_rows(const DerivPair& ab, int nw, const double* w, std::size_t wstride, Workspace& ws);
+/// d(ab|c) contracted over the auxiliary functions with nvec coefficient vectors cvec[v][col] (stride cstride, col over
+/// the block columns of c): gA[v][x][r] = sum_col cvec[v][col] d(ab|c)[r][col]/dA_x (mask kDerivA, needs ab.da), gC
+/// the same for d/dC_x (mask kDerivC); rows r in pair order. Written (zeros if empty) only for the selected centres.
+/// W1 is formed as in the block kernel and contracted before the Hermite -> AO products.
+void coulomb_3c_deriv_ket_contracted(const DerivPair& ab, const ShellPairData& c, double omega, unsigned mask,
+                                     int nvec, const double* cvec, std::size_t cstride, Workspace& ws, double* gA,
+                                     double* gC);
 /// Density-contracted (ab|c) gradient pieces (RI-J), all centres:
 ///   g[centre][x] = sum_{rows r, cols f} w[r] cvec[f] d(ab|c)[r][f] / d centre_x,   centres A, B, C
 /// with the contracted bra (contract_deriv_bra) of one pair and one density block w. No block is formed.

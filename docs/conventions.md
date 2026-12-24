@@ -311,6 +311,15 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   `nuclear_deriv_atoms` and `nuclear_gradient` in everything (layouts, atom mapping of shells and charges, argument
   checks, symmetry, bit-identical threads); `sum D out[k][x]` = `pnucp_gradient` component `3 atoms[k] + x`. bite
   `dW/dA = -` libcint `int1e_ippnucp`. Differentiated shells `l <= 8` (the centre derivative needs `l + 1`).
+* Per-atom contracted RI derivatives (`derivatives.hpp`, BITE #51; C: `bite_coulomb_3c_deriv_atoms_density`,
+  `bite_coulomb_3c_deriv_atoms_coefficients`, `bite_coulomb_2c_deriv_atoms`): the total derivative with respect to atom
+  `atoms[k]` (orbital and auxiliary functions through `Shell::atom`), contracted over one index. Layouts are row-major
+  and `out` is overwritten: `coulomb_3c_deriv_atoms_density(orb, aux, D, atoms)` writes
+  `[ndens][atoms.size()][3][naux]`, `coulomb_3c_deriv_atoms_coefficients(orb, aux, c, atoms)` writes
+  `[nvec][atoms.size()][3][nbf][nbf]` (exactly symmetric) and `coulomb_2c_deriv_atoms(aux, c, atoms)` writes
+  `[nvec][atoms.size()][3][naux]`. `D` follows the density convention of `coulomb_3c_gradient` (not required
+  symmetric). The atom list follows the rules of `nuclear_deriv_atoms`, any `opt.omega`, shells `l <= 9`. Contracting
+  with `c` or `D` gives `coulomb_3c_gradient`, and contracting the 2c form gives `coulomb_2c_gradient`.
 
 ## 7. Equality and symmetry guarantees
 

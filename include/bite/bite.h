@@ -554,6 +554,29 @@ BITE_API int bite_coulomb_3c_deriv_bounds(const bite_basis* orb, const int64_t* 
                                           const bite_basis* aux, double* pair_q, double* pair_qd,
                                           int64_t pair_capacity, double* aux_q, double* aux_qd,
                                           int64_t aux_capacity, const bite_exec_options* opts);
+/* Per-atom contracted RI derivatives (bite::coulomb_3c_deriv_atoms_density / _coefficients, coulomb_2c_deriv_atoms;
+ * total derivative w.r.t. atom atoms[k], every orbital and auxiliary function of the atom moving), row-major, out
+ * overwritten (n = nbf(orb), m = nbf(aux), K = natoms_list):
+ *   density       out[d][k][x][P]      = sum_mn D[d][m][n] d(mn|P)/dR_{atoms[k],x} nout >= ndens*K*3*m, nD = ndens*n*n
+ *   coefficients  out[v][k][x][mu][nu] = sum_P c[v][P] d(mn|P)/dR_{atoms[k],x}   nout >= nvec*K*3*n*n, nc = nvec*m
+ *   2c            out[v][k][x][P]      = sum_Q d(P|Q)/dR_{atoms[k],x} c[v][Q]   nout >= nvec*K*3*m, nc = nvec*m
+ * orb / aux shell atoms and natom as bite_coulomb_3c_gradient (2c: as bite_coulomb_2c_gradient); atoms[natoms_list]
+ * in [0, natom), any order, repeats allowed. omega and screening from opts (3c forms: decided per density / vector,
+ * a triple is skipped for density d (vector v) when its rigorous element bound times the weight sum of d (v) over the
+ * triple is below the threshold, so each result equals that of a call with it alone; 2c: exact). Shells l <= 9. */
+BITE_API int bite_coulomb_3c_deriv_atoms_density(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                                 const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                                 int64_t ndens, const double* D, int64_t nD, const int64_t* atoms,
+                                                 int64_t natoms_list, double* out, int64_t nout,
+                                                 const bite_exec_options* opts);
+BITE_API int bite_coulomb_3c_deriv_atoms_coefficients(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                                      const bite_basis* aux, const int64_t* aux_shell_atom,
+                                                      int64_t natom, int64_t nvec, const double* c, int64_t nc,
+                                                      const int64_t* atoms, int64_t natoms_list, double* out,
+                                                      int64_t nout, const bite_exec_options* opts);
+BITE_API int bite_coulomb_2c_deriv_atoms(const bite_basis* aux, const int64_t* shell_atom, int64_t natom, int64_t nvec,
+                                         const double* c, int64_t nc, const int64_t* atoms, int64_t natoms_list,
+                                         double* out, int64_t nout, const bite_exec_options* opts);
 /* ===== end of derivatives ===================================================================== */
 
 /* ===== contracted drivers (bite/density_fitting.hpp, bite/fock.hpp) ======================= *

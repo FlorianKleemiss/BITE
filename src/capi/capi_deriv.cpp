@@ -101,6 +101,20 @@ void dengine_block(std::size_t needed, double* out, int64_t nout, int64_t* nwrit
   if (needed != 0) std::memcpy(out, r.data(), needed * sizeof(double));
 }
 
+// atoms[natoms_list] of the per-atom functions as the int list of the C++ API, every entry in [0, natom)
+std::vector<int> atom_list_of(const int64_t* atoms, int64_t natoms_list, int64_t natom) {
+  (void)count(natom, "natom");
+  require(natom <= std::numeric_limits<int>::max(), "natom too large");
+  const std::size_t nl = count(natoms_list, "natoms_list");
+  require(nl == 0 || atoms != nullptr, "atoms is NULL");
+  std::vector<int> at(nl);
+  for (std::size_t k = 0; k < nl; ++k) {
+    require(atoms[k] >= 0 && atoms[k] < natom, "atoms entry outside [0, natom)");
+    at[k] = static_cast<int>(atoms[k]);
+  }
+  return at;
+}
+
 }  // namespace
 
 extern "C" {
@@ -596,6 +610,60 @@ int bite_coulomb_4c_hessian(const bite_basis* orb, const int64_t* shell_atom, in
     natom_checked_hessian(natom, nout, out);
     const AtomBasis ab(b, shell_atom, natom);
     bite::coulomb_4c_hessian(*ab.b, nt, Da, Db, cj, ck, static_cast<int>(natom), out, op);
+  });
+}
+
+// ---- per-atom contracted RI derivatives (bite::coulomb_3c_deriv_atoms_*, coulomb_2c_deriv_atoms) --------------
+
+int bite_coulomb_3c_deriv_atoms_density(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                        const int64_t* aux_shell_atom, int64_t natom, int64_t ndens, const double* D,
+                                        int64_t nD, const int64_t* atoms, int64_t natoms_list, double* out,
+                                        int64_t nout, const bite_exec_options* opts) {
+  return guard([&] {
+    const std::vector<int> at = atom_list_of(atoms, natoms_list, natom);
+    const AtomBasis o(B(orb, "orb"), orb_shell_atom, natom);
+    const AtomBasis x(B(aux, "aux"), aux_shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    check_shell_atoms(*o.b, natom);
+    check_shell_atoms(*x.b, natom);
+    const std::size_t nd = count(ndens, "ndens"), n = nbf_of(*o.b);
+    check_in(D, nD, mul(nd, n, n), "D");
+    check_out(out, nout, mul(mul(nd, at.size()), mul(3, nbf_of(*x.b))));
+    bite::coulomb_3c_deriv_atoms_density(*o.b, *x.b, nd, D, at, out, op);
+  });
+}
+
+int bite_coulomb_3c_deriv_atoms_coefficients(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                             const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                             int64_t nvec, const double* c, int64_t nc, const int64_t* atoms,
+                                             int64_t natoms_list, double* out, int64_t nout,
+                                             const bite_exec_options* opts) {
+  return guard([&] {
+    const std::vector<int> at = atom_list_of(atoms, natoms_list, natom);
+    const AtomBasis o(B(orb, "orb"), orb_shell_atom, natom);
+    const AtomBasis x(B(aux, "aux"), aux_shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    check_shell_atoms(*o.b, natom);
+    check_shell_atoms(*x.b, natom);
+    const std::size_t nv = count(nvec, "nvec"), n = nbf_of(*o.b);
+    check_in(c, nc, mul(nv, nbf_of(*x.b)), "c");
+    check_out(out, nout, mul(mul(nv, at.size()), mul(3, n, n)));
+    bite::coulomb_3c_deriv_atoms_coefficients(*o.b, *x.b, nv, c, at, out, op);
+  });
+}
+
+int bite_coulomb_2c_deriv_atoms(const bite_basis* aux, const int64_t* shell_atom, int64_t natom, int64_t nvec,
+                                const double* c, int64_t nc, const int64_t* atoms, int64_t natoms_list, double* out,
+                                int64_t nout, const bite_exec_options* opts) {
+  return guard([&] {
+    const std::vector<int> at = atom_list_of(atoms, natoms_list, natom);
+    const AtomBasis x(B(aux), shell_atom, natom);
+    const bite::ExecOptions op = exec_of(opts);
+    check_shell_atoms(*x.b, natom);
+    const std::size_t nv = count(nvec, "nvec"), m = nbf_of(*x.b);
+    check_in(c, nc, mul(nv, m), "c");
+    check_out(out, nout, mul(mul(nv, at.size()), mul(3, m)));
+    bite::coulomb_2c_deriv_atoms(*x.b, nv, c, at, out, op);
   });
 }
 
