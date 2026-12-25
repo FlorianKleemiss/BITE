@@ -38,8 +38,12 @@
 // coordinate takes the per-point test). The block tests pay off for points in spatial order, consecutive points close
 // together (a grid sorted into spatial blocks); scattered points fall through to the per-point test.
 //
-// REPRODUCIBILITY. Tasks are blocks of points; each G row (A slice) is owned by one task and accumulated over the
-// shell pairs in a fixed order: results are BIT-IDENTICAL for every thread count.
+// REPRODUCIBILITY. Tasks are blocks of points, or consecutive ranges of a block's shell pairs (segments; their number
+// depends on the number of blocks only: contracted values below 48 blocks of 128 points, every gradient call); each
+// G row (A slice) is accumulated over the pairs of a task in a fixed order and the segments' partial sums are added
+// in segment order: results are BIT-IDENTICAL for every thread count. Since W52 Q24 (segments; one fused
+// multiply-add chain per element for the Hermite-to-AO product instead of the BLAS) results differ from earlier
+// versions by rounding only (about 1e-15 of the largest element; gradient up to 1e-14).
 //
 // PLAN. Every call without a plan rebuilds the shell-pair data (benzene / def2-SVP, 1 thread: about 0.7 ms, half of
 // a one-point call). PointPotentialPlan builds them once per basis; the overloads taking a plan give results
