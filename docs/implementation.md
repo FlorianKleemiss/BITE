@@ -1445,7 +1445,9 @@ With $\Gamma = D \otimes c$ the result equals `coulomb_3c_hessian` to rounding, 
 
 * $A$, $B$ on one atom: $(ab|d_2\,cd)$ (21 contracted components: CC, CD, DD); the bra group by invariance.
 * else $C$, $D$ on one atom: $(d_2\,ab|cd)$ (AA, AB, BB); the ket group by invariance.
-* else $(d_2\,ab|cd)$ (21), $(d_1\,ab|\partial_C\,cd)$ (18: AC, BC; `contract_coulomb_4c_deriv2` contracts both derivative indices) and $(ab|\partial^2_{CC}\,cd)$ (6): 45 components; centre $D$ by invariance.
+* else $(d_2\,ab|cd)$ (21), $(d_1\,ab|\partial_C\,cd)$ (18: AC, BC, both derivative indices contracted) and $(ab|\partial^2_{CC}\,cd)$ (6): 45 components; centre $D$ by invariance.
+
+All blocks of a quartet come from one call of `kernel::contract_coulomb_4c_hess` (`hess_4c_contract.cpp`, W52 Q13): $R_{h+h'}$ once per primitive quartet (one order for all blocks), and the weights are taken into one pair first, $F_y[h'][c_Y r_X] = \sum_{r_Y} E^Y_y[h'][c_Y r_Y]\, w[r_X][r_Y]$ (ket sign included), then $G_x[h] = \sum_{y,h'} R_{h+h'} F_y[h']$ and $T[c_X][c_Y] = \sum_{x,h,r_X} E^X_x[h][c_X r_X] G_x[h][c_Y r_X]$; which pair plays $X$ is chosen per block by the flop count, so no integral block is formed (the three energy-kernel calls formed $(21 n_{ab}) \times n_{cd}$ etc. and reduced them). $G$ runs as register tiles over the columns, or over the summed primitives when those are $\ge 4$ (lanes padded to whole vectors); the driver builds its views component-minor (`kHessCompMinor`, rows $[r][c]$) so that $T$ accumulates contiguous component rows in registers.
 
 With the computed blocks $G_{ij}$ and the derived group $k$: $G_{ik} = -\sum_j G_{ij}$, $G_{kk} = -\sum_i G_{ik}^T$. All four centres on one atom contribute nothing (skipped). The blocks go to the `HessianAccumulator` (section 6); items are bra pairs with all their ket pairs $\le$ (tiles of 32 ket pairs), cost = shell costs of the pairs (screened quartets 1 %).
 
