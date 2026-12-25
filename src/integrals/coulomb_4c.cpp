@@ -44,6 +44,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -1404,6 +1405,207 @@ void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double om
   }
 }
 
+// ---- J-engine quartets (build_jk's J-only quartets; kernels.hpp, coulomb_4c_jengine) --------------------
+// One bra pair X = ab against a list of ket pairs Y_j (same L). Per ket the primitive quartets of coulomb_4c (the
+// rule of screen / screening_needed, evaluated with the same expression), lanes (k, l) with PC = Q_l - P_k and the
+// scale 2 pi^(5/2) / (p q sqrt(p + q)) times the ket's scale, so G_kl[h][h'] = sgn[h] R~_kl[h + h'] (coulomb_4c_core's
+// convention). Lanes are ordered by bra primitive k, then ket, then l: a segment of one k spans all kets, so the
+// bra density is constant over it and the bra potential is a sum over its lanes. Segments share R batches (lane_r,
+// at most maxlanes lanes; the batches never depend on nd). Per batch and density d, vectorised over the lanes s
+// (blocks of 2 SIMD vectors, accumulators in registers):
+//   P[h][s]  = sum_h' R~_s[h + h'] Dcd_{j_s}[d][l_s][h'],    Vab[d][k][h]        += sgn[h] sum_{s in segment k} P[h][s]
+//   Q[h'][s] = sum_h  R~_s[h + h'] sgn[h] Dab[d][k][h],       V_{j_s}[d][l_s][h'] += Q[h'][s]   (lane order)
+// The segment sums use SIMD partial sums (a fixed order for a given batch).
+void coulomb_4c_jengine_core(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, double thr,
+                             Workspace& ws, std::size_t nd, const double* Dab, std::size_t ldab, double* Vab) {
+  if (kets.empty() || ab.nprim == 0 || nd == 0) return;
+  const ShellPairData& X = ab;
+  const int nX = X.nprim, nhX = X.nherm, LY = kets[0].cd->L, nhY = md::nherm(LY);
+  const std::size_t nk = kets.size();
+  int nYmax = 0;
+  for (const JEngineKet& kt : kets) {
+    check_pairs(ab, *kt.cd);
+    if (kt.cd->L != LY) throw std::invalid_argument("bite::kernel::coulomb_4c_jengine: kets of different L in one call");
+    nYmax = std::max(nYmax, kt.cd->nprim);
+  }
+  if (nYmax == 0) return;
+  const int L = X.L + LY;
+  const int nR = md::nherm(L);
+  const Plan4& plan = plan4(X.L, LY);
+  constexpr int kB = 2 * simd::width;  // lanes per register block
+  constexpr int W = simd::width;
+  // lanes per batch: R (nR rows) and the rows of Ag / Dg / P / Q of one density within a soft budget
+  constexpr std::size_t kBudget = 24576;
+  const std::size_t rows = sz(nR) + 2 * (sz(nhX) + sz(nhY));
+  const int maxlanes = static_cast<int>(std::min<std::size_t>(256, std::max<std::size_t>(8, kBudget / rows)));
+  const std::size_t ldr = r8(sz(maxlanes) + kB);
+  // cut (screening threshold) per ket; at least 256 entries, so that the arena need depends only on the shell
+  // shapes for lists up to build_jk's kJBlock kets (bite::workspace_bytes probes small bases)
+  const std::size_t n_ket = r8(std::max<std::size_t>(nk, 256));
+  const std::size_t n_seg = r8(sz(maxlanes) + 1);           // segment starts (as doubles: ints in the first half)
+  const std::size_t n_ptr = 3 * ldr;                        // per lane: density row, potential row, ld
+  const std::size_t n_lane = 7 * ldr, n_Rb = sz(nR) * ldr;
+  const std::size_t n_scr =
+      r8(std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, sz(maxlanes))));
+  const std::size_t hx = sz(nhX) * ldr, hy = sz(nhY) * ldr;  // Ag / P (hx), Dg / Q (hy): one density
+  Workspace::Scope scope(ws);
+  double* base = ws.alloc(n_ket + 2 * n_seg + n_ptr + n_lane + n_Rb + n_scr + 2 * (hx + hy));
+  double* cut = base;                                       // per ket; < 0: no screening
+  int* seg0 = reinterpret_cast<int*>(base + n_ket);         // first lane of each segment of the batch
+  int* segk = reinterpret_cast<int*>(base + n_ket + n_seg); // bra primitive of each segment
+  const double** lane_dc = reinterpret_cast<const double**>(base + n_ket + 2 * n_seg);
+  double** lane_v = reinterpret_cast<double**>(base + n_ket + 2 * n_seg + ldr);
+  std::size_t* lane_ld = reinterpret_cast<std::size_t*>(base + n_ket + 2 * n_seg + 2 * ldr);
+  double* alpha = base + n_ket + 2 * n_seg + n_ptr;  // before the batch's prefactor loop: q of the lane
+  double* PCx = alpha + ldr;
+  double* PCy = PCx + ldr;
+  double* PCz = PCy + ldr;
+  double* scale = PCz + ldr;    // before the prefactor loop: the ket's scale
+  double* pkl = scale + ldr;    // p of the lane
+  double* Rb = alpha + n_lane;
+  double* scratch = Rb + n_Rb;
+  double* Ag = scratch + n_scr;  // [h][s]   sgn[h] Dab[d][k_s][h]
+  double* Dg = Ag + hx;          // [h'][s]  Dcd_{j_s}[d][l_s][h']
+  double* Pa = Dg + hy;          // [h][s]
+  double* Qa = Pa + hx;          // [h'][s]
+  const double* sgn = plan.sgn.data();
+
+  // primitive-quartet screening per ket: est_kl = bound_k bound_l sqrt(alpha_kl) >= thr max est (screen())
+  for (std::size_t j = 0; j < nk; ++j) {
+    const ShellPairData& Y = *kets[j].cd;
+    cut[j] = -1.0;
+    if (Y.nprim == 0 || !screening_needed(X, Y, thr)) continue;
+    double emax = 0.0;
+    for (int k = 0; k < nX; ++k) {
+      const double p = X.p[k], bp = X.bound[k];
+      for (int l = 0; l < Y.nprim; ++l) emax = std::max(emax, bp * Y.bound[l] * std::sqrt(p * Y.p[l] / (p + Y.p[l])));
+    }
+    cut[j] = thr * emax;
+  }
+
+  // ---- one batch of nseg segments: prefactors, R, then per density the lane densities, P and Q, the sums ----
+  auto flush = [&](int nl, int nseg) {
+    if (nl == 0) return;
+    seg0[nseg] = nl;
+    {
+      double* __restrict al = alpha;
+      double* __restrict sc = scale;
+      const double* __restrict pp = pkl;
+      for (int s = 0; s < nl; ++s) {
+        const double pk = pp[s], q = al[s];
+        const double t = 1.0 / (pk + q);
+        al[s] = pk * q * t;
+        sc[s] = kTwoPi52 / (pk * q) * std::sqrt(t) * sc[s];
+      }
+    }
+    const int* idx = lane_r(L, nl, alpha, PCx, PCy, PCz, scale, omega, Rb, ldr, scratch, plan);
+    const int nlp = (nl + kB - 1) / kB * kB;  // padded lanes: zero R and densities (finite, never summed)
+    if (nlp > nl) {
+      for (int n = 0; n < nR; ++n) std::fill(Rb + sz(n) * ldr + sz(nl), Rb + sz(n) * ldr + sz(nlp), 0.0);
+      for (int h = 0; h < nhX; ++h) std::fill(Ag + sz(h) * ldr + sz(nl), Ag + sz(h) * ldr + sz(nlp), 0.0);
+      for (int h2 = 0; h2 < nhY; ++h2) std::fill(Dg + sz(h2) * ldr + sz(nl), Dg + sz(h2) * ldr + sz(nlp), 0.0);
+    }
+    for (std::size_t d = 0; d < nd; ++d) {
+      for (int s = 0; s < nl; ++s) {
+        const double* __restrict dc = lane_dc[s] + d * lane_ld[s];
+        double* __restrict g = Dg + sz(s);
+        for (int h2 = 0; h2 < nhY; ++h2) g[sz(h2) * ldr] = dc[h2];
+      }
+      for (int g = 0; g < nseg; ++g) {
+        const double* __restrict dk = Dab + d * ldab + sz(segk[g]) * sz(nhX);
+        for (int h = 0; h < nhX; ++h) std::fill(Ag + sz(h) * ldr + sz(seg0[g]), Ag + sz(h) * ldr + sz(seg0[g + 1]), sgn[h] * dk[h]);
+      }
+      for (int s = 0; s < nlp; s += kB) {
+        // P: row h of R~ against Dg, two vectors of lanes in registers over h'
+        for (int h = 0; h < nhX; ++h) {
+          const int* __restrict id = idx + sz(h) * sz(nhY);
+          simd::vd p0 = simd::set1(0.0), p1 = simd::set1(0.0);
+          for (int h2 = 0; h2 < nhY; ++h2) {
+            const double* r = Rb + sz(id[h2]) * ldr + sz(s);
+            const double* gr = Dg + sz(h2) * ldr + sz(s);
+            p0 = simd::fmadd(simd::load(r), simd::load(gr), p0);
+            p1 = simd::fmadd(simd::load(r + W), simd::load(gr + W), p1);
+          }
+          simd::store(Pa + sz(h) * ldr + sz(s), p0);
+          simd::store(Pa + sz(h) * ldr + sz(s) + W, p1);
+        }
+        // Q: column h' of R~ against Ag
+        for (int h2 = 0; h2 < nhY; ++h2) {
+          simd::vd q0 = simd::set1(0.0), q1 = simd::set1(0.0);
+          for (int h = 0; h < nhX; ++h) {
+            const double* r = Rb + sz(idx[sz(h) * sz(nhY) + sz(h2)]) * ldr + sz(s);
+            const double* a = Ag + sz(h) * ldr + sz(s);
+            q0 = simd::fmadd(simd::load(r), simd::load(a), q0);
+            q1 = simd::fmadd(simd::load(r + W), simd::load(a + W), q1);
+          }
+          simd::store(Qa + sz(h2) * ldr + sz(s), q0);
+          simd::store(Qa + sz(h2) * ldr + sz(s) + W, q1);
+        }
+      }
+      // bra potential: segment sums (SIMD partial sums, then the remainder)
+      for (int g = 0; g < nseg; ++g) {
+        const int s0 = seg0[g], s1 = seg0[g + 1];
+        double* __restrict vk = Vab + d * ldab + sz(segk[g]) * sz(nhX);
+        for (int h = 0; h < nhX; ++h) {
+          const double* p = Pa + sz(h) * ldr;
+          int s = s0;
+          double t = 0.0;
+          if (s1 - s0 >= W) {
+            simd::vd acc = simd::load(p + s);
+            for (s += W; s + W <= s1; s += W) acc = acc + simd::load(p + s);
+            t = simd::hsum(acc);
+          }
+          for (; s < s1; ++s) t += p[s];
+          vk[h] += sgn[h] * t;
+        }
+      }
+      // ket potentials, lane by lane
+      for (int s = 0; s < nl; ++s) {
+        double* __restrict vj = lane_v[s] + d * lane_ld[s];
+        const double* __restrict q = Qa + sz(s);
+        for (int h2 = 0; h2 < nhY; ++h2) vj[h2] += q[sz(h2) * ldr];
+      }
+    }
+  };
+
+  int nl = 0, nseg = 0;
+  for (int k = 0; k < nX; ++k) {
+    const double pk = X.p[k], xk = X.Px[k], yk = X.Py[k], zk = X.Pz[k], bk = X.bound[k];
+    bool open = false;  // a segment of k is open in the current batch
+    for (std::size_t j = 0; j < nk; ++j) {
+      const JEngineKet& kt = kets[j];
+      const ShellPairData& Y = *kt.cd;
+      const int nY = Y.nprim;
+      const double cj = cut[j], ksc = kt.scale;
+      for (int l = 0; l < nY; ++l) {
+        if (cj >= 0.0 && !(bk * Y.bound[l] * std::sqrt(pk * Y.p[l] / (pk + Y.p[l])) >= cj)) continue;
+        if (nl == maxlanes) {
+          flush(nl, nseg);
+          nl = nseg = 0;
+          open = false;
+        }
+        if (!open) {
+          seg0[nseg] = nl;
+          segk[nseg] = k;
+          ++nseg;
+          open = true;
+        }
+        alpha[nl] = Y.p[l];
+        pkl[nl] = pk;
+        scale[nl] = ksc;
+        PCx[nl] = Y.Px[l] - xk;
+        PCy[nl] = Y.Py[l] - yk;
+        PCz[nl] = Y.Pz[l] - zk;
+        lane_dc[nl] = kt.D + sz(l) * sz(nhY);
+        lane_v[nl] = kt.V + sz(l) * sz(nhY);
+        lane_ld[nl] = kt.ld;
+        ++nl;
+      }
+    }
+  }
+  flush(nl, nseg);
+}
+
 void check_l(const ShellView& s) {
   if (s.l < 0 || s.l > kMaxL)
     throw std::invalid_argument("bite::kernel::coulomb_4c: shell angular momentum outside [0, 10]");
@@ -1422,6 +1624,8 @@ void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd
 void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag);
 void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
                 Angular ang, Workspace& ws, double* out);
+void coulomb_4c_jengine(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, Workspace& ws,
+                        std::size_t nd, const double* Dab, std::size_t ldab, double* Vab, double threshold);
 }  // namespace avx2
 #endif
 BITE_ISA_BEGIN
@@ -1448,6 +1652,12 @@ void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd
 void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag) {
   BITE_ISA_TRY_AVX2(coulomb_4c_diag(ab, omega, ws, diag));
   coulomb_4c_diag_core(ab, omega, ws, diag);
+}
+
+void coulomb_4c_jengine(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, Workspace& ws,
+                        std::size_t nd, const double* Dab, std::size_t ldab, double* Vab, double threshold) {
+  BITE_ISA_TRY_AVX2(coulomb_4c_jengine(ab, kets, omega, ws, nd, Dab, ldab, Vab, threshold));
+  coulomb_4c_jengine_core(ab, kets, omega, threshold, ws, nd, Dab, ldab, Vab);
 }
 
 void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,

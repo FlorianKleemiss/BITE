@@ -3483,3 +3483,129 @@ heptane def2-SVP 1 t 0.993 [0.935, 1.055], 16 t 0.996 [0.935, 1.061]; decane def
 0.987 [0.940, 1.036]; propane 1 t 0.986 [0.933, 1.043]: no difference. Result hashes identical over the 10 rounds and for
 1 and 16 threads; they differ from the old code by the removed rounding only (largest deviation on synthetic molecules
 with exponents up to 2e5: 6.1e-13 of max|H|; with the (aa|bb) quartets left out both codes are memcmp-identical).
+## AKL002G / AKL005 / AKL006, 2026-12-25: `build_jk` J-engine for J-only quartets (W52 Q27, backlog row 41)
+
+Question (W52 Q25): in gly15's J + K build 38 % of the thread time went to quartets that only `J` needs (K bound below
+the threshold), formed as full AO blocks; a J-only build does that for every quartet. Change: such quartets take the
+J-engine path (implementation.md section 10, "J-engine"): Hermite densities of every kept pair built once per call,
+`kernel::coulomb_4c_jengine` contracts the R tables of one bra pair with the Hermite densities of its kets (per bra row
+and ket L, blocks of 256 ket pairs, lanes of all kets in one R batch), `hermite_apply` gives the J rows. Quartets that
+`K` needs keep the full path. Bench cases `build_jk conv @<nt>t <system> <mode>` (bench/scf_cases_buildjk.hpp, modes
+J, J+K, dJ+dK and the new K; converged RHF densities, threshold 1e-12, DUSK's buffers).
+
+`ab.sh` n = 10, new / old with 95 % interval, old = 4176e83 (`wt/w52-q27-base`: the w8 head f8ef1a8 plus the bench
+commits), medians of the minimum time old -> new:
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15 def2-SVP (1089 bf), 16 t, exclusive AKL005 | 0.593 [0.566, 0.620], 10.84 -> 6.61 s | 0.845 [0.812, 0.881], 12.40 -> 10.48 s | 0.761 [0.734, 0.790] | 0.952 [0.916, 0.989] |
+| C33H68 def2-SVP (802 bf), 16 t, shared AKL002G | 0.615 [0.604, 0.627], 7.12 -> 4.32 s | 0.928 [0.905, 0.950], 8.07 -> 7.39 s | 0.858 [0.834, 0.883] | 0.934 [0.903, 0.966] |
+| sucrose def2-SVP, 16 t, exclusive AKL006 | 0.616 [0.602, 0.632], 3.33 -> 2.08 s | 0.994 [0.964, 1.025] | 1.011 [0.981, 1.043] | 0.968 [0.941, 0.997] |
+| decane def2-SVP (250 bf), 1 t, shared AKL002G | 0.707 [0.690, 0.725], 7.57 -> 5.32 s | 1.031 [1.006, 1.057] | 1.034 [1.025, 1.042] | 0.996 [0.980, 1.011] |
+
+Directories `bench/20261225-062419-q27b-gly15-16t`, `-062427-q27b-c33-16t`, `-062427-q27b-sucrose-16t`,
+`-062428-q27b-decane-1t`. K alone runs the unchanged full path (the faster ratios are the cheaper split test; inside
+noise on shared nodes). The small 1-thread J + K regression (decane +3 %) is the J-engine's overhead where few quartets
+are J-only: there the J-only quartets are cheap on the full path (profile with the J-engine switched off for J + K,
+`scratch/w52-q27/p6`: the J-engine took 1.9 % / 4.3 % of the samples of J + K / dJ + dK, the full-path samples fell by
+0 / 4 %), and the per-call Hermite densities and the second split test add about 1 %. Larger systems gain because the
+share of J-only quartets grows with size (gly15 J + K -15 %).
+
+Accuracy: J against the old build (`BITE_BENCH_DUMP`, every case above): max |J_new - J_old| <= 2.6e-13 (gly15),
+relative to max |J| <= 5.7e-15; K alone bit-identical; K of J + K differs by <= 7.7e-12 (quartets whose K bound is below
+the threshold are no longer added to K; inside the per-quartet bound). Error against `Screening::off()` (bench
+`build_jk conv accuracy`): the J errors of the new build equal the old ones in every printed digit (decane / sucrose, tau 1e-10 and 1e-12, J
+alone, J + K and dJ + dK: 23-115 tau, `scratch/w52-q27/acc2`); K of J + K 8.3 -> 10.1 tau (decane, 1e-12), 26.0 -> 23.8 tau
+(sucrose, 1e-10), all far inside nfunc^2 tau. Peak RSS (gly15, 16 t): J 857 against 875 MiB, J + K 1171 / 1165 MiB,
+dJ + dK 1296 / 1234 MiB (+5 %); the Hermite densities are at most 8 nd sum_pairs nprim nherm bytes (gly15: <= 16 MiB per
+density).
+
+Follow-up runs on 7f39c6c (same old tree): many densities (`build_jk multi @16t decane/def2-SVP nd=<k>`, J + K, `ab.sh`
+n = 10, exclusive AKL005, `bench/20261225-072209-q27b-multi-16t`): nd 1, 2, 3, 9, 24 no difference (0.989-1.014),
+nd 69 1.024 [1.016, 1.031] (2.945 -> 3.017 s), the small-system J + K overhead above. Sucrose J + K at 1 thread (`ab.sh` n = 10,
+shared AKL006, `bench/20261225-074303-q27c-sucrose-1t`): 0.994 [0.921, 1.072], no difference (medians 54.5 -> 56.0 s; two
+rounds under node load widen the interval).
+DUSK end to end (`scripts/e2e_run.py` workload D6, sucrose B3LYP/def2-SVP exact-K SCF + gradient, 16 threads, shared
+AKL006, 2 rounds alternating, DUSK 8ea8a18 against f8ef1a8 and 7f39c6c, `scratch/w52-q27/e2e`): 60.3 -> 61.1 s (no gain,
+as the sucrose J + K bench case); energy deviation 2.1e-11 Eh, gradient 2.6e-11 relative to its largest element.
+
+### Follow-up (W52 Q27 review): J-engine in J + K only above a work share of 0.3
+
+The J + K slowdowns above (decane 1 t +3 %, sucrose 1 t +2.6 %, nd 69 +2.4 %, DUSK sucrose +1.3 %, no gain for
+sucrose at 16 t) came from calls with few J-only quartets. J + K now measures the share of the work (sum of
+pcost_p pcost_q over the quartets with (p + q) % 32 == 0 from 1024 kept pairs on, per row in q order, rows in row
+order) that falls on J-only quartets, and uses the J-engine only if it is at least `kJengMinShare` = 0.3; otherwise
+the single screening test of before Q27 decides and every quartet takes the full path (the decision depends on basis,
+densities and threshold only, never on the thread count). J alone always uses the J-engine. Shares (def2-SVP,
+converged densities, threshold 1e-12; J + K / dJ + dK; full sum, the lattice agrees to 0.001): decane 0.023 / 0.062,
+sucrose 0.036 / 0.099, C33H68 0.193 / 0.428, gly15 0.407 / 0.640, nd 69 decane 0.005. The sampled pass takes 7-8 ms
+for decane at 1 t (the full cost-model pass 43-64 ms; a full share pass added about 0.4 %, `ab.sh` decane dJ + dK 1 t
+1.003 [1.000, 1.006] with identical hashes). With the J-engine the cases at 0.1 and below were 1-3 % slower;
+C33H68 J + K (0.193) gained nothing at 16 t (ab79aad, 0.998 [0.992, 1.003] on AKL005) and was not reliably faster at
+1 t (`bench/20261225-092316-q27d-c33-1t-jk`, 8 rounds on a loaded node: 1.042 [0.956, 1.136]; quiet rounds 105.6 vs
+105.9 s); gly15 (0.407) and C33H68 dJ + dK (0.428) were faster. Hence 0.3. Below it J and K are bit-identical to the
+old build (same hashes).
+
+`ab.sh` n = 10 on ab79aad (threshold 0.11, full share pass), new / old (old = 4176e83 as above), 16 threads; 0.3
+decides alike except C33H68 J + K (now the old path):
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15, AKL006 (`bench/20261225-101821-q27f-gly15-16t`) | 0.605 [0.584, 0.627] | 0.865 [0.832, 0.899], 12.15 -> 10.54 s | 0.779 [0.750, 0.808] | 0.954 [0.911, 0.999] |
+| C33H68, AKL005 (`-101834-q27f-c33-16t`) | 0.651 [0.648, 0.654] | 0.998 [0.992, 1.003] | 0.924 [0.919, 0.929] | 0.995 [0.990, 1.001] |
+| sucrose, AKL005 (`-101835-q27f-sucrose-16t`) | 0.596 [0.593, 0.600] | 0.993 [0.984, 1.002] | 0.996 [0.986, 1.006] | 0.990 [0.980, 1.000] |
+
+Also on ab79aad: decane nd 69 16 t 0.975 [0.966, 0.983] (`-110105-q27f-multi-16t`); sucrose 1 t J 0.630 [0.628, 0.632],
+J + K 1.000 [0.997, 1.002] (`-110912-q27f-sucrose-1t-j`), K 0.995 [0.952, 1.039] (`-111114-q27f-sucrose-1t-k`).
+
+`ab.sh` n = 10 on the final rule (554162e: 0.3, sampled pass), new / old (4176e83):
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15 16 t, AKL006 (`bench/20261225-121414-q27h-gly15-16t`) | 0.598 [0.585, 0.611] | 0.844 [0.824, 0.864], 12.33 -> 10.40 s | 0.756 [0.738, 0.775] | 0.948 [0.925, 0.970] |
+| decane 16 t, AKL005 (`-135850-q27h-decane-16t`) | 0.676 [0.665, 0.688] | 0.980 [0.957, 1.004] | 0.987 [0.966, 1.007] | 0.976 [0.957, 0.995] |
+| decane 1 t, AKL005 (`-132309-q27h-decane-1t`) | 0.709 [0.698, 0.720] | 0.994 [0.983, 1.006] | 0.992 [0.976, 1.008] | 1.000 [0.989, 1.011] |
+| sucrose 1 t, AKL005 (`-143914-q27h-sucrose-1t-djdk`) | | | 1.000 [0.993, 1.007] (31.49 -> 31.53 s) | |
+
+No case is slower. C33H68 and sucrose at 16 t, nd 69 and sucrose 1 t J / J + K / K were measured on ab79aad only: the
+final rule takes the same path for them (C33H68 J + K now the old one) with a cheaper share pass. Not measured at
+1 t: gly15 and C33H68 (1 t calls of 2 min). DUSK D6 sucrose exact-K SCF + gradient (16 t, 5 interleaved rounds,
+`scratch/w52-q27/e2e3`): f8ef1a8 59.2 s, 554162e 59.4 s (medians; paired ratios 0.982-1.008, median 1.002, i.e.
+no difference; 7f39c6c was 60.3 -> 61.1 s), energy 6.9e-11 Eh and gradient 2.9e-12 from the base.
+
+### Follow-up (W52 Q27, review R30): the J-engine only for a single density
+
+R30 found the J-engine slower than the AO path from two densities on (reviewer harness `scratch/w52-r30/r30.cpp`,
+random def2-SVP-like 30-atom chain, 285 functions, tau 1e-9, 12 threads, new / old): J alone nd 1 0.78, nd 4 1.68,
+nd 12 3.1, nd 69 9.7; J + K with the J-engine chosen 0.92, 1.09, 1.32, 2.4; peak RSS J + K nd 12 471 -> 826 MiB.
+The R tables were already built once per batch for all densities; what grows is the Hermite contraction,
+2 nd nherm_ab nherm_cd per primitive quartet, against one AO block per contracted quartet that the AO path digests
+per density. A contraction over the densities as a small GEMM would at best halve that part, while nd 4 needs 2.3
+times and nd 69 11 times less to break even, so the rule now takes nd: the J-engine only for ndens = 1
+(`kJEngineMaxDensities`, `src/drivers/jk_rule.hpp`). At nd 2 the head node (8 threads, best of 3, new / old) gave
+0.91 for the chain (J), 1.00 (J + K), 1.2 for a compact 14-atom molecule (J, 0.5 -> 0.6 s) and above 1.33 for a
+heavily contracted basis (J, 75 s -> over 100 s), against 0.81, 0.97, 0.6 and 0.67 at nd 1. The Hermite densities
+(8 sum nprim nherm bytes) are bounded by 512 MiB (`kJEngineMaxHermite`, else no J-engine) and counted once in
+workspace_bytes(BuildJK) (ThreadNeed::shared, the field of Q22; on this branch the budget does not yet take it off
+the cap, Q22 does); with ndens > 1 the estimate no longer probes the J-engine path, as in w8.
+
+Reviewer harness again (head node, 8 threads, best of 3, w8 / 611627f): J nd 1 1.158 -> 0.953 s; nd 4 1.350 / 1.309,
+nd 12 1.974 / 1.932, nd 69 3.758 / 3.403 s; J + K nd 1 2.544 / 2.426, nd 4 3.397 / 3.262, nd 12 5.868 / 5.613, nd 69
+11.90 / 12.41 s; for nd > 1 the J hashes equal w8's (the AO path), RSS J + K nd 12 336 / 335 MiB, nd 69 2547 / 2548
+MiB (was 826 and 4577 MiB with the J-engine).
+
+`ab.sh` (b6e5d9e / 4176e83 + the same bench commit, decane def2-SVP, the first k of the 69 trial densities of the
+`build_jk multi` cases, threshold 1e-12; new / old [95 %]; last column the process peak RSS after the case, old ->
+new MiB):
+
+| case | nd 1 | nd 4 | nd 12 | nd 69 | RSS nd 12 / nd 69 |
+|---|---|---|---|---|---|
+| J 16 t (`bench/20261225-201432-r30-dec-j-16t`, n 10) | 0.645 [0.623, 0.667] | 0.958 [0.906, 1.013] | 0.966 [0.907, 1.029] | 1.000 [0.953, 1.050] | 453 -> 456 / 2294 -> 2199 |
+| J + K 16 t (`-213738-r30-dec-jk-16t`, n 10) | 0.943 [0.904, 0.984] | 0.933 [0.893, 0.974] | 0.945 [0.916, 0.975] | 0.981 [0.961, 1.001] | 635 -> 598 / 3405 -> 2996 |
+| J 1 t (`-214141-r30-dec-j-1t`, n 10) | 0.712 [0.704, 0.720] | 0.990 [0.958, 1.022] | 0.987 [0.960, 1.015] | 0.986 [0.956, 1.018] | 193 -> 193 / 287 -> 289 |
+| J + K 1 t (`-214946-r30-dec-jk-1t`, n 9, 2 h limit) | 0.981 [0.953, 1.009] | 0.983 [0.946, 1.023] | 0.999 [0.970, 1.028] | 0.978 [0.954, 1.002] | 193 -> 196 / 405 -> 407 |
+
+No case is slower. J + K of decane takes the old path at every nd (share below 0.3), and its J and K hashes equal
+the old build's, so the 16 t J + K "faster" verdicts (0.93-0.95) come from the shared node, not the code. Nodes AKL005
+/ 006, loads 16-70. gly15 was not rerun with the nd scan: its single-density J + K (0.844) is above.
+

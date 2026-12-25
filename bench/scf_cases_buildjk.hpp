@@ -10,7 +10,8 @@
 // once and both sides of an A/B run contract the same densities. Per case the FNV-1a hash of the bytes of J and K is
 // printed: equal hashes over thread counts and between builds mean identical bits.
 // "build_jk conv accuracy" prints, per system and density (and for J alone), max |X - X_off| for X = J, K at tau = 1e-10 and 1e-12
-// against Screening::off() (not selected by the timing filters). Linux: the process peak RSS after each case.
+// against Screening::off() (not selected by the timing filters). BITE_BENCH_DUMP=<dir>: every timed case writes J then
+// K of its last call as raw doubles to <dir>/<case name, '/', ' ', '@', '+' -> '_'>.bin (cross-build comparisons). Linux: the process peak RSS after each case.
 // Included by suite_scf.hpp (inside bench/main.cpp's anonymous namespace).
 
 namespace buildjk_conv {
@@ -396,6 +397,16 @@ void scf_cases_buildjk_conv(Ctx& c) {
         std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin, detail::median(tn),
                     static_cast<unsigned long long>(J ? buildjk_conv::fnv(J, nb2) : 0),
                     static_cast<unsigned long long>(K ? buildjk_conv::fnv(K, nb2) : 0), tn.size());
+        if (const char* dump = std::getenv("BITE_BENCH_DUMP"); dump && *dump) {  // J then K of the last call, raw doubles
+          std::string tag = name;
+          for (char& ch : tag)
+            if (ch == '/' || ch == ' ' || ch == '@' || ch == '+') ch = '_';
+          if (FILE* fp = std::fopen((std::filesystem::path(dump) / (tag + ".bin")).string().c_str(), "wb")) {
+            if (J) std::fwrite(J, sizeof(double), nb2, fp);
+            if (K) std::fwrite(K, sizeof(double), nb2, fp);
+            std::fclose(fp);
+          }
+        }
 #ifdef __linux__
         rusage ru{};
         getrusage(RUSAGE_SELF, &ru);
