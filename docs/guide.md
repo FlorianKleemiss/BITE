@@ -868,9 +868,9 @@ counted once in the estimate and taken off the cap before the threads, the rest 
 |---|---|---|---|---|
 | `build_jk`, `coulomb_3c_packed` / `_pairs`, `b_tensor_*`, `contract_3c_*` (Coulomb), `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`), `mo_eri`, `mo_eri_half` | `BuildJK`, `ThreeCenter`, ..., `MoEri` (#44) | probe + `nbf` parts | 0 | fewer threads, then `workspace_limit_error` |
 | `nuclear_deriv_atoms`, `multipole_deriv_atoms`, `pnucp_deriv_atoms`, `pnucp_gradient` (#45) | `NuclearDerivAtoms` (`natoms` listed atoms, `order`) | probe (buffers grow with `natoms`) | 0 | fewer threads, error |
-| `coulomb_3c_deriv_atoms_density` / `_coefficients`, `coulomb_2c_deriv_atoms` (#48) | `CoulombDerivAtoms` (`aux`, `ndens`, `natoms`; no `aux`: the 2c form on `orb`) | probe | pair weights `ndens n^2 / 2` (3c) | fewer threads; the pair-data phases (256 MiB) shrink to what is left (bit-identical); error |
-| `coulomb_3c_deriv_atoms_mo` / `_half` (i51b) | `CoulombDerivAtomsMo` (`aux`, `natoms`, `nmo` = {nmo1, nmo2}, nmo1 = 0 for `_half`) | probe | one auxiliary shell of work blocks R, T1, T2, Y, W | fewer threads; blocks and phases take what is left (like a smaller `buffer_bytes`: rounding-level deviation about 1e-14); error |
-| `coulomb_4c_deriv_jk` (#49) | `Coulomb4cDerivJK` (`ndens`, `natoms`) | probe on four centres | reduction buffer + one accumulation slot (`2 x 2 ndens natoms 3 nbf^2` doubles) | fewer threads; the accumulation window shrinks to what is left (bit-identical: chunks are folded in order); error |
+| `coulomb_3c_deriv_atoms_density` / `_coefficients`, `coulomb_2c_deriv_atoms` (#51) | `CoulombDerivAtoms` (`aux`, `ndens`, `natoms`; no `aux`: the 2c form on `orb`) | probe | pair weights `ndens n^2 / 2` (3c) | fewer threads; the pair-data phases (256 MiB) shrink to what is left (bit-identical); error |
+| `coulomb_3c_deriv_atoms_mo` / `_half` (i51b) | `CoulombDerivAtomsMo` (`aux`, `natoms`, `nmo` = {nmo1, nmo2}, nmo1 = 0 for `_half`) | probe | one auxiliary shell of work blocks R, T1, T2, Y, W | fewer threads; blocks and phases take what is left (like a smaller `buffer_bytes`: rounding-level deviation about 1e-14), sized for the largest team the cap and the machine allow, so the same cap gives the same bytes at any `nthreads`; error |
+| `coulomb_4c_deriv_jk` (#49) | `Coulomb4cDerivJK` (`ndens`, `natoms`) | probe on four centres | reduction buffer + one accumulation slot (`2 x 2 ndens natoms 3 nbf^2` doubles) + the shell-pair data of all pairs (measured per shell class, decane/def2-SVP about 215 MB) | fewer threads; the accumulation window shrinks to what is left (bit-identical: chunks are folded in order); error |
 | `coulomb_3c_hessian_general` / `_lowrank`, `coulomb_2c_hessian_general` (#50) | `HessianGeneral` (`aux`, `ndens` = rank, `natoms` = natom; no `aux`: the 2c form on `orb`) | probe over every route | chunk accumulators (`<= 128` upper triangles of `3 natom`, at most 128 MiB), transposed c, rank-1 density | fewer threads; error (the chunk plan is fixed: results are bit-identical, so it cannot shrink) |
 | `multipole_hessian` | `MultipoleHessian` (`order`, `natoms` = natom) | probe | the larger of the slot array (`<= 32 MiB`) and the chunk accumulators | fewer threads; error |
 
@@ -880,9 +880,15 @@ the blocks of their blocked matrix products and so changes the rounding (documen
 1e-11 of the largest element, measured about 1e-14). Under a cap these drivers set the work buffers of an uncapped
 call (`buffer_bytes`, the 256 MiB pair-data phases) to what the cap leaves beyond the estimate, never above the
 uncapped value, and never below one unit (one auxiliary shell of blocks, one pair, one accumulation slot); the
-estimate counts that minimum, so a cap equal to the estimate runs, slowly. Not counted for these drivers: the
-output, shell-pair data (`dp` of `coulomb_4c_deriv_jk`, the one-centre data), the per-call weights and bound
-tables of the screening, and the pair data of one pair.
+estimate counts that minimum, so a cap equal to the estimate runs, slowly. The batch of `_mo` / `_half` is the cap
+minus the estimate for the largest team (`min(cap / per-thread need, max(nthreads, default team))`), a function of the
+cap and the problem only: a team smaller than that leaves the surplus unused. Not counted for these drivers: the
+output, the per-call weights and bound tables of the screening, and one constant: the first call after
+`release_memory()` allocates about 8 to 9 MB of one-time data and pool blocks (measured 8.1 to 9.3 MB, hexane and decane,
+any driver, 1 or 16 threads; not counted, so the cap of a small driver is exceeded by that on a cold start). Measured
+slack over the cap (decane / hexane, cap = estimate): warm calls 1.00 to 1.06; the first call the constant above
+(`coulomb_4c_deriv_jk` decane: 413 MB against 412 MB, the shell-pair data are counted now; before 2.2); the cold
+`_mo` / `_half` 1.3 (decane) to 1.8 (hexane) of a 11 to 29 MB cap. `ao_values` (#48, `deriv` 0..4) is covered with the other `AOValues` calls.
 
 How tight: estimate per thread / measured high-water mark of the busiest thread (issue #44 evaluation, Xeon 8160,
 1, 8 and 16 threads, def2-universal-jkfit, 1000 points, 8 MOs; ranges over the thread counts):

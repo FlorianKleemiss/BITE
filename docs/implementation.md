@@ -1624,7 +1624,8 @@ Estimate and cap of the per-atom derivative drivers, the general Hessians and `m
 probe (`ThreadNeed`), plus `ThreadNeed::shared`: doubles the call holds once whatever the thread count (the fixed
 chunk plan of `HessianAccumulator`, the multipole slots, the pair weights of the density form, one unit of each batch).
 `WorkspaceBudget` takes `shared` off the cap, divides the rest over the threads (`Budget::per_thread`) and records what
-is left beyond the estimate (`Budget::spare`) for the batched buffers: `budget_batch_bytes(wanted, min_unit, frac)` is
+is left beyond the estimate of the largest team the cap and the machine allow (`Budget::spare`, independent of the requested
+`nthreads`, so that a cap gives the same batches and the same bytes at any thread count) for the batched buffers: `budget_batch_bytes(wanted, min_unit, frac)` is
 the buffer an uncapped call would take, reduced to `min_unit + frac * spare`. Batched: the accumulation window of
 `coulomb_4c_deriv_jk` (chunks fold in order: bit-identical), the 256 MiB pair-data phases of the density form (each
 output element is summed over the pairs in a fixed order: bit-identical) and the blocks and phases of the MO forms
@@ -1633,6 +1634,12 @@ under a cap: one minimum block of 128 KiB on top of the arena) and list one char
 buffers grow with them); `coulomb_4c_deriv_jk` is probed on a four-centre envelope (`envelope_basis(b, 4)`) because a
 quartet on four atoms uses the three-centre kernel set. Every `ThreadState` vector of these drivers is sized with
 `ThreadState::fit` / `fit_zero` (exact capacity under a limit, plain `resize` / `assign` without).
+The shell-pair data that `coulomb_4c_deriv_jk` holds for the whole call are in `shared`: `deriv_pair_doubles` builds one
+`DerivPair` per shell class combination (l, primitives, contractions), reads its arena peak and multiplies by the
+number of pairs of the combination. The probes use at most two densities (and ranks up to 11 for the low-rank Hessian);
+the need is taken linear beyond (`per_dens`). All arithmetic on `natoms` / `ndens` saturates, and
+`workspace_bytes` throws `std::length_error` (C: `BITE_ERR_INVALID_ARGUMENT`) if the estimate does not fit; an `order`
+outside 0..4 is `std::invalid_argument`.
 
 #### 7.2 Pair-data arena pool
 
