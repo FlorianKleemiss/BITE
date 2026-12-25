@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <stdexcept>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -205,7 +207,7 @@ struct Setup {
            mo_eri(orb, m, m, m, m, out, o);
            return out;
          }},
-        // per-atom derivative drivers (#45, #48, #49, #51, i51b), the general Hessians (#50), multipole_hessian
+        // per-atom derivative drivers (#45, #49, #51, i51b), the general Hessians (#50), multipole_hessian
         {"nuclear_deriv_atoms", Workload::NuclearDerivAtoms, wat,
          [this](const ExecOptions& o) { return nuclear_deriv_atoms(orb, charges, {}, atom_list, o); }},
         {"multipole_deriv_atoms", Workload::NuclearDerivAtoms, wat,
@@ -260,8 +262,18 @@ TEST_CASE("workspace_bytes: options default, argument checks, scaling with threa
   CHECK(workspace_bytes(Workload::BuildJK, s.orb, o4) == static_cast<std::size_t>(drv::resolve_threads(4)) * e1);
   CHECK_THROWS_AS(workspace_bytes(Workload::ThreeCenter, s.orb, o1), std::invalid_argument);  // aux required
   WorkspaceArgs a;
-  a.deriv = 4;
+  a.deriv = 5;
   CHECK_THROWS_AS(workspace_bytes(Workload::AOValues, s.orb, o1, a), std::invalid_argument);
+  a.deriv = -1;
+  CHECK_THROWS_AS(workspace_bytes(Workload::AOValues, s.orb, o1, a), std::invalid_argument);
+  // ao_values at deriv 4 (#48) is covered: an estimate, not an error, never below deriv 3
+  a.deriv = 3;
+  const std::size_t ao3 = workspace_bytes(Workload::AOValues, s.orb, o1, a);
+  a.deriv = 4;
+  std::size_t ao4 = 0;
+  CHECK_NOTHROW(ao4 = workspace_bytes(Workload::AOValues, s.orb, o1, a));
+  CHECK(ao4 >= ao3);
+  CHECK(ao4 > 0);
   CHECK_THROWS_AS(workspace_bytes(static_cast<Workload>(99), s.orb, o1), std::invalid_argument);
 }
 
@@ -527,7 +539,7 @@ TEST_CASE("workspace_bytes_max: a refused call leaves its output untouched") {
   CHECK(untouched(K));
 }
 
-TEST_CASE("workspace_bytes_max: per-atom derivative, general Hessian and multipole_hessian drivers (#45, #48-#51, i51b)") {
+TEST_CASE("workspace_bytes_max: per-atom derivative, general Hessian and multipole_hessian drivers (#45, #49-#51, i51b)") {
   const Setup s("def2-svp");
   ExecOptions o, o1;
   o.nthreads = 4;
@@ -624,6 +636,78 @@ TEST_CASE("workspace_bytes_max: per-atom derivative, general Hessian and multipo
   }
 }
 
+TEST_CASE("workspace_bytes_max: i51b mo/half batches depend on the cap, not on the thread count") {
+  const Setup s("def2-svp");
+  ExecOptions o1, o4;
+  o1.nthreads = 1;
+  o4.nthreads = 4;
+  for (const Case& c : s.cases()) {
+    const std::string name = c.name;
+    if (name != "coulomb_3c_deriv_atoms_mo" && name != "coulomb_3c_deriv_atoms_half") continue;
+    CAPTURE(name);
+    const std::size_t e1 = workspace_bytes(c.w, c.on(s.orb), o1, c.args), e4 = workspace_bytes(c.w, c.on(s.orb), o4, c.args);
+    for (double f : {0.0, 0.1, 0.5, 1.0, 3.0}) {
+      const std::size_t cap = e1 + static_cast<std::size_t>(f * static_cast<double>(std::max(e4 - e1, e1)));
+      CAPTURE(cap);
+      Vec first;
+      for (int nt : {1, 2, 4}) {
+        ExecOptions oc;
+        oc.nthreads = nt;
+        oc.workspace_bytes_max = cap;
+        release_memory();
+        const Vec v = c.run(oc);
+        if (first.empty()) first = v;
+        else CHECK(same(first, v));  // the same bytes at any thread count
+      }
+    }
+  }
+}
+
+TEST_CASE("workspace_bytes: argument checks of the per-atom workloads (overflow, ndens, order)") {
+  const Setup s("def2-svp");
+  ExecOptions o;
+  o.nthreads = 2;
+  const std::size_t huge = std::numeric_limits<std::size_t>::max() / 2;
+  for (Workload w : {Workload::NuclearDerivAtoms, Workload::CoulombDerivAtoms, Workload::Coulomb4cDerivJK,
+                     Workload::HessianGeneral, Workload::MultipoleHessian}) {
+    CAPTURE(static_cast<int>(w));
+    WorkspaceArgs a;
+    a.aux = &s.aux;
+    a.natoms = 1;
+    const std::size_t one = workspace_bytes(w, s.orb, o, a);
+    a.natoms = 100;
+    const std::size_t hundred = workspace_bytes(w, s.orb, o, a);
+    CHECK(hundred >= one);
+    a.natoms = huge;  // overflow: an error, never a small number
+    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    a.natoms = std::numeric_limits<std::size_t>::max();
+    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    a.natoms = 4;
+    a.ndens = huge;  // the probes never scale with ndens: this must return (or report overflow) at once
+    try {
+      (void)workspace_bytes(w, s.orb, o, a);
+    } catch (const std::length_error&) {
+    }
+    a.ndens = 1;
+    a.order = 5;
+    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::invalid_argument);
+    a.order = -3;
+    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::invalid_argument);
+  }
+  // the estimate is linear in ndens beyond the probes (two densities at most are probed)
+  WorkspaceArgs a;
+  a.aux = &s.aux;
+  a.natoms = 3;
+  a.ndens = 3;
+  const std::size_t d3 = workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o, a);
+  a.ndens = 6;
+  const std::size_t d6 = workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o, a);
+  a.ndens = 1;
+  const std::size_t d1 = workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o, a);
+  CHECK(d6 > d3);
+  CHECK(d3 > d1);
+}
+
 TEST_CASE("workspace_bytes_max: retained_bytes and the C ABI") {
   const Setup s("def2-svp");
   ExecOptions o;
@@ -693,6 +777,24 @@ TEST_CASE("workspace_bytes_max: retained_bytes and the C ABI") {
           BITE_ERR_INVALID_ARGUMENT);
     CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, 2, nullptr, nullptr) ==
           BITE_ERR_INVALID_ARGUMENT);
+    // overflow, huge ndens and an order outside 0..4 are errors (the bytes are left alone)
+    int64_t keep = -77;
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_MULTIPOLE_HESSIAN, orb, nullptr, &c, 1, INT64_MAX, 2, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, INT64_MAX, 2, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_COULOMB_4C_DERIV_JK, orb, aux, &c, INT64_MAX, 3, 0, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, 5, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, -1, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, 4, nullptr, &keep) == BITE_OK);
+    CHECK(keep > 0);
   }
 
   const std::size_t len = coulomb_3c(s.orb, s.aux, o).size();

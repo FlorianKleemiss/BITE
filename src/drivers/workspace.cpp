@@ -40,7 +40,9 @@
 #include "bite/hessians.hpp"
 #include "bite/point_potential.hpp"
 #include "bite/relativistic.hpp"
+#include "drivers/contracted_detail.hpp"
 #include "drivers/hessian_accum.hpp"
+#include "integrals/deriv_kernels.hpp"
 #include "drivers/mo_eri_plan.hpp"
 #include "drivers/parallel.hpp"
 
@@ -274,6 +276,18 @@ ThreadNeed tmax(const ThreadNeed& x, const ThreadNeed& y) {
 
 /// Per-thread need of a driver whose buffers grow with the number of listed atoms U: probed at U (U <= 4) or at 2 and
 /// 4 listed atoms and extended linearly (a probe with thousands of atoms would be as large as the call).
+constexpr std::size_t kSat = std::numeric_limits<std::size_t>::max();
+std::size_t sat_mul(std::size_t a, std::size_t b) { return b != 0 && a > kSat / b ? kSat : a * b; }
+std::size_t sat_add(std::size_t a, std::size_t b) { return a > kSat - b ? kSat : a + b; }
+template <class... R>
+std::size_t sat_mul(std::size_t a, std::size_t b, std::size_t c, R... r) {
+  return sat_mul(sat_mul(a, b), c, static_cast<std::size_t>(r)...);
+}
+template <class... R>
+std::size_t sat_add(std::size_t a, std::size_t b, std::size_t c, R... r) {
+  return sat_add(sat_add(a, b), c, static_cast<std::size_t>(r)...);
+}
+
 /// f(up) -> ThreadNeed runs the probe for `up` listed atoms.
 template <class F>
 ThreadNeed per_atoms(std::uint64_t key, std::size_t U, F&& f) {
@@ -283,23 +297,64 @@ ThreadNeed per_atoms(std::uint64_t key, std::size_t U, F&& f) {
   const ThreadNeed lo = at(2);
   ThreadNeed t = at(4);
   const std::size_t slope = t.total > lo.total ? (t.total - lo.total + 1) / 2 : 0;
-  t.total += (U - 4) * slope;
+  t.total = sat_add(t.total, sat_mul(U - 4, slope));
+  return t;
+}
+
+/// The same for the number of densities (or the rank): probes never use more than two; the need is taken linear in it
+/// beyond. f(nd) -> ThreadNeed runs the probe for nd densities.
+template <class F>
+ThreadNeed per_dens(std::uint64_t key, std::size_t nd, F&& f) {
+  nd = std::max<std::size_t>(nd, 1);
+  auto at = [&](std::size_t k) { return cached(key * 1000033ULL + k, [&] { return f(k); }); };
+  if (nd <= 2) return at(nd);
+  const ThreadNeed lo = at(1);
+  ThreadNeed t = at(2);
+  const std::size_t slope = t.total > lo.total ? t.total - lo.total : 0;
+  t.total = sat_add(t.total, sat_mul(nd - 2, slope));
   return t;
 }
 
 /// Doubles of the HessianAccumulator of natom atoms, nitem work items, nmat matrices (hessian_accum.hpp).
 std::size_t accumulator_doubles(std::size_t natom, std::size_t nitem, std::size_t nmat) {
+  if (natom > (std::size_t{1} << 24)) return kSat;  // 3 natom (3 natom + 1) / 2 x nchunk x nmat would overflow
   const std::size_t n3 = 3 * natom, tri = n3 * (n3 + 1) / 2;
   if (nitem == 0 || tri == 0) return 0;
   const std::size_t nchunk = std::min({nitem, HessianAccumulator::kMaxChunks,
                                        std::max<std::size_t>(1, HessianAccumulator::kBudgetDoubles / (nmat * tri))});
-  return nchunk * nmat * tri;
+  return sat_mul(nchunk, nmat, tri);
 }
 
 std::size_t max_nfunc(const Basis& b) {
   std::size_t d = 0;
   for (std::size_t s = 0; s < b.nshell(); ++s) d = std::max<std::size_t>(d, static_cast<std::size_t>(b.shell(s).nfunc));
   return d;
+}
+
+// Doubles of the derivative pair data (base, dA, dB, dAB) of every shell pair of orb, which coulomb_4c_deriv_jk
+// builds once per call and holds to the end. A pair's size depends only on the shells' classes (l, primitives,
+// contractions), so one pair per class combination is built and measured (arena depth) and multiplied by the
+// number of pairs of that combination; the primitive screening only shrinks a real pair below it.
+std::size_t deriv_pair_doubles(const Basis& orb) {
+  const ctr::Shells O(orb);
+  std::map<std::array<int, 3>, std::vector<std::size_t>> cls;
+  for (std::size_t i = 0; i < O.size(); ++i)
+    cls[{O.v[i].l, static_cast<int>(O.v[i].nprim), static_cast<int>(O.v[i].ncontr)}].push_back(i);
+  std::size_t total = 0;
+  for (auto a = cls.begin(); a != cls.end(); ++a)
+    for (auto b = a; b != cls.end(); ++b) {
+      const auto& ia = a->second;
+      const auto& ib = b->second;
+      const std::size_t cnt = a == b ? ia.size() * (ia.size() + 1) / 2 : ia.size() * ib.size();
+      const std::size_t i = ia.back(), j = (a == b && ib.size() > 1) ? ib.front() : ib.back();
+      kernel::Workspace ws;
+      ws.set_tracking(true);
+      (void)kernel::make_deriv_pair(O.v[i], O.v[j], O.ang, kernel::kPairNeedA | kernel::kPairNeedB, ws);
+      total += cnt * ws.peak();
+    }
+  // the driver builds the pairs into 64 growing arenas, whose capacity exceeds their content by 1.0 to 2.0 (1.44
+  // measured, decane / def2-SVP): counted at 1.5
+  return total + total / 2;
 }
 
 void require_aux(const WorkspaceArgs& a, const char* what) {
@@ -310,6 +365,8 @@ void require_aux(const WorkspaceArgs& a, const char* what) {
 
 ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, const WorkspaceArgs& a) {
   check_exec(opt, "bite::workspace_bytes");
+  if (a.order < 0 || a.order > 4)
+    throw std::invalid_argument("bite::workspace_bytes: args.order must be in 0..4, got " + std::to_string(a.order));
   const ExecOptions o = probe_options(opt);
   if (orb.nshell() == 0) return {};
   // key: workload, arguments, options, the envelope's content (and the full bases a probe uses)
@@ -428,7 +485,7 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
       return t;
     }
     case Workload::NuclearDerivAtoms: {
-      const int ord = std::clamp(a.order, 0, 4);
+      const int ord = a.order;
       return per_atoms(h.h, a.natoms, [&](std::size_t up) {
         std::vector<int> at(up);
         for (std::size_t k = 0; k < up; ++k) at[k] = static_cast<int>(k);
@@ -454,22 +511,22 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
       // without args.aux: coulomb_2c_deriv_atoms of orb as the auxiliary basis
       const bool only2c = a.aux == nullptr;
       const std::size_t nd = std::max<std::size_t>(a.ndens, 1);
-      ThreadNeed t = per_atoms(h.h, a.natoms, [&](std::size_t up) {
+      ThreadNeed t = per_atoms(h.h, a.natoms, [&](std::size_t up) { return per_dens(h.h * 31ULL + up, nd, [&](std::size_t pd) {
         std::vector<int> at(up);
         for (std::size_t k = 0; k < up; ++k) at[k] = static_cast<int>(k);
         const std::size_t naux = only2c ? ne : a.aux->nbf();
-        const std::vector<double> D(nd * ne * ne, 1.0), c(nd * naux, 1.0);
-        std::vector<double> out(nd * up * 3 * std::max(naux, ne * ne));
-        ThreadNeed r = probe([&] { coulomb_2c_deriv_atoms(only2c ? env : *a.aux, nd, c.data(), at, out.data(), o); }, true);
+        const std::vector<double> D(pd * ne * ne, 1.0), c(pd * naux, 1.0);
+        std::vector<double> out(pd * up * 3 * std::max(naux, ne * ne));
+        ThreadNeed r = probe([&] { coulomb_2c_deriv_atoms(only2c ? env : *a.aux, pd, c.data(), at, out.data(), o); }, true);
         if (only2c) return r;
-        r = tmax(r, probe([&] { coulomb_3c_deriv_atoms_density(env, *a.aux, nd, D.data(), at, out.data(), o); }, true));
-        r = tmax(r, probe([&] { coulomb_3c_deriv_atoms_coefficients(env, *a.aux, nd, c.data(), at, out.data(), o); }, true));
+        r = tmax(r, probe([&] { coulomb_3c_deriv_atoms_density(env, *a.aux, pd, D.data(), at, out.data(), o); }, true));
+        r = tmax(r, probe([&] { coulomb_3c_deriv_atoms_coefficients(env, *a.aux, pd, c.data(), at, out.data(), o); }, true));
         return r;
-      });
+      }); });
       if (only2c) return t;
       // the pair weights of the density form (ndens x the lower triangle of the n x n blocks), held for the call
       const std::size_t dm = max_nfunc(orb);
-      t.shared = nd * (n * n + n * dm) / 2 + 2 * nd * orb.nshell() * (orb.nshell() + 1) / 2;
+      t.shared = sat_add(sat_mul(nd, n * n + n * dm) / 2, sat_mul(2 * nd, orb.nshell(), orb.nshell() + 1) / 2);
       return t;
     }
     case Workload::CoulombDerivAtomsMo: {
@@ -490,32 +547,34 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
       for (std::size_t s = 0; s < orb.nshell(); ++s) rows[orb.shell(s).atom] += static_cast<std::size_t>(orb.shell(s).nfunc);
       std::size_t rmax = 0;
       for (const auto& kv : rows) rmax = std::max(rmax, kv.second);
-      const std::size_t nS = std::min(n, std::max<std::size_t>(a.natoms, 1) * rmax);
+      const std::size_t nS = std::min(n, sat_mul(std::max<std::size_t>(a.natoms, 1), rmax));
       const std::size_t n1 = a.nmo[0] == 0 ? n : a.nmo[0], n2 = a.nmo[1], e1 = a.nmo[0] == 0 ? 0 : n1;
       const std::size_t dk = max_nfunc(*a.aux);
       t.shared = (24 * dk * nS * (n + e1 + n2) + 24 * dk * n * (n + n2)) / 8 + n * (n2 + (a.nmo[0] == 0 ? 0 : n1)) + 1;
       return t;
     }
     case Workload::Coulomb4cDerivJK: {
-      ThreadNeed t = cached(h.h, [&] {
+      ThreadNeed t = per_dens(h.h, a.ndens, [&](std::size_t nd) {
         // four atoms, all listed: a quartet on four different atoms needs the three-centre kernel set
         const Basis env4 = envelope_basis(orb, 4);
-        const std::size_t nd = std::max<std::size_t>(a.ndens, 1), n4 = env4.nbf();
+        const std::size_t n4 = env4.nbf();
         const std::vector<double> D(nd * n4 * n4, 1.0);
         const std::vector<int> at{0, 1, 2, 3};
         std::vector<double> J(nd * 4 * 3 * n4 * n4), K(J.size());
         return probe([&] { coulomb_4c_deriv_jk(env4, nd, D.data(), at, J.data(), K.data(), o); }, true);
       });
       // the reduction buffer and the smallest accumulation window: one slot each of J and K for ndens x U atoms
-      const std::size_t len = 2 * std::max<std::size_t>(a.ndens, 1) * std::max<std::size_t>(a.natoms, 1) * 3 * n * n;
-      t.shared = 2 * len;
+      const std::size_t len = sat_mul(2 * std::max<std::size_t>(a.ndens, 1), std::max<std::size_t>(a.natoms, 1), 3 * n, n);
+      // plus the shell-pair data, built once and held (np pairs: the pair table, the Schwarz factors, the pair data)
+      const std::size_t npair = orb.nshell() * (orb.nshell() + 1) / 2;
+      t.shared = sat_add(sat_mul(2, len), deriv_pair_doubles(orb), npair * (sizeof(kernel::DerivPair) / sizeof(double) + 4));
       return t;
     }
     case Workload::HessianGeneral: {
       // without args.aux: coulomb_2c_hessian_general of orb taken as the auxiliary basis
       const bool only2c = a.aux == nullptr;
       const std::size_t rank = std::max<std::size_t>(a.ndens, 1);
-      ThreadNeed t = cached(h.h, [&] {
+      ThreadNeed t = cached(h.h * 7ULL + 1, [&] {
         // natom of the probe: the full auxiliary basis may sit on more atoms than the two of the envelope
         int natp = 2;
         if (!only2c)
@@ -533,8 +592,8 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
           std::fill(buf, buf + len, 1.0);
         };
         r = tmax(r, probe([&] { coulomb_3c_hessian_general(env, *a.aux, w, natp, out.data(), o); }, true));
-        // the routes of coulomb_3c_hessian_lowrank: rank 1 (factorised), 2..9 (fused), above (general), and the rank asked
-        for (const std::size_t rk : {std::size_t{1}, std::size_t{2}, std::size_t{10}, rank}) {
+        // the routes of coulomb_3c_hessian_lowrank: rank 1 (factorised), 2..9 (fused), above (general)
+        for (const std::size_t rk : {std::size_t{1}, std::size_t{2}, std::size_t{10}}) {
           const std::vector<double> A(ne * rk, 1.0), C(m * rk, 1.0);
           r = tmax(r, probe([&] {
                      coulomb_3c_hessian_lowrank(env, *a.aux, A.data(), A.data(), C.data(), rk, natp, out.data(), o);
@@ -542,31 +601,53 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
         }
         return r;
       });
+      if (!only2c && rank > 2 && rank != 10) {
+        // the rank asked (probed up to 11; linear in it beyond, from ranks 10 and 11)
+        auto lr = [&](std::size_t rk) {
+          return cached(h.h * 7ULL + 100 + rk, [&] {
+            int natp3 = 2;
+            for (std::size_t k = 0; k < a.aux->nshell(); ++k) natp3 = std::max(natp3, a.aux->shell(k).atom + 1);
+            const std::size_t m = a.aux->nbf();
+            std::vector<double> out(9 * static_cast<std::size_t>(natp3) * static_cast<std::size_t>(natp3));
+            const std::vector<double> A(ne * rk, 1.0), C(m * rk, 1.0);
+            return probe([&] {
+              coulomb_3c_hessian_lowrank(env, *a.aux, A.data(), A.data(), C.data(), rk, natp3, out.data(), o);
+            }, true);
+          });
+        };
+        ThreadNeed r = lr(std::min<std::size_t>(rank, 11));
+        if (rank > 11) {
+          const ThreadNeed r10 = lr(10);
+          const std::size_t slope = r.total > r10.total ? r.total - r10.total : 0;
+          r.total = sat_add(r.total, sat_mul(rank - 11, slope));
+        }
+        t = tmax(t, r);
+      }
       if (only2c) {
         t.shared = accumulator_doubles(a.natoms, orb.nshell(), 1);
       } else {
         // chunk accumulators, the transposed c (rank x naux) and, for rank 1, the density matrix and the second term
-        t.shared = accumulator_doubles(a.natoms, std::max(orb.nshell(), a.aux->nshell()), 1) + rank * a.aux->nbf() +
-                   (rank == 1 ? n * n + 9 * a.natoms * a.natoms : 0);
+        t.shared = sat_add(accumulator_doubles(a.natoms, std::max(orb.nshell(), a.aux->nshell()), 1), sat_mul(rank, a.aux->nbf()),
+                    rank == 1 ? sat_add(n * n, sat_mul(9, a.natoms, a.natoms)) : 0);
       }
       return t;
     }
     case Workload::MultipoleHessian: {
-      const int ord = std::clamp(a.order, 0, 4);
+      const int ord = a.order;
       ThreadNeed t = cached(h.h, [&] {
         const std::vector<double> D(ne * ne, 1.0);
         std::vector<double> out(static_cast<std::size_t>((ord + 1) * (ord + 2) / 2) * 36);
         return probe([&] { multipole_hessian(env, {0.2, 0.1, 0.4}, ord, D.data(), 2, out.data(), o); }, true);
       });
       const std::size_t nmp = static_cast<std::size_t>((ord + 1) * (ord + 2) / 2), ns = orb.nshell();
-      const std::size_t nkey = a.natoms * (a.natoms + 1) / 2;
+      const std::size_t nkey = sat_mul(a.natoms, a.natoms + 1) / 2;
       const std::size_t slots =
           a.natoms <= 400 ? std::min(kMultipoleSlotBudget, (kMultipoleTaskTarget + nkey) * nmp * 21) : 0;
       t.shared = std::max(slots, accumulator_doubles(a.natoms, ns * (ns + 1) / 2, nmp));
       return t;
     }
     case Workload::AOValues:
-      if (a.deriv < 0 || a.deriv > 3) throw std::invalid_argument("bite::workspace_bytes: AOValues needs deriv 0..3");
+      if (a.deriv < 0 || a.deriv > 4) throw std::invalid_argument("bite::workspace_bytes: AOValues needs deriv 0..4");
       return cached(h.h, [&] {
         const std::size_t np = 8;
         std::vector<double> pts(3 * np), v(static_cast<std::size_t>(ao_ncomp(a.deriv)) * np * n);
@@ -595,7 +676,12 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
 
 std::size_t workspace_bytes(Workload what, const Basis& orb, const ExecOptions& opt, const WorkspaceArgs& args) {
   const drv::ThreadNeed n = drv::thread_need(what, orb, opt, args);
-  return (n.shared + n.total * static_cast<std::size_t>(drv::resolve_threads(opt.nthreads))) * sizeof(double);
+  const std::size_t kMax = std::numeric_limits<std::size_t>::max();
+  const std::size_t nt = static_cast<std::size_t>(drv::resolve_threads(opt.nthreads));
+  if (n.shared > kMax / sizeof(double) || (nt != 0 && n.total > (kMax / sizeof(double)) / nt) ||
+      n.shared + n.total * nt > kMax / sizeof(double))
+    throw std::length_error("bite::workspace_bytes: the estimate does not fit in size_t (natoms / ndens too large)");
+  return (n.shared + n.total * nt) * sizeof(double);
 }
 
 }  // namespace bite

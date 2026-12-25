@@ -470,7 +470,13 @@ class WorkspaceBudget {
     b_.arena_limit = b_.per_thread > rest ? b_.per_thread - rest : 0;
     b_.arena = n.arena;
     b_.shared = n.shared;
-    b_.spare = rest_cap - static_cast<std::size_t>(b_.threads) * n.total;  // beyond the estimate: batch buffers
+    // beyond the estimate of the largest team the cap and the machine allow: batch buffers. Independent of the
+    // requested thread count (up to the machine's default team), so a cap gives the same batches (the same bytes)
+    // at any nthreads; a smaller team simply leaves the surplus unused.
+    {
+      const std::size_t worst = n.total == 0 ? 0 : std::min<std::size_t>(fit, static_cast<std::size_t>(std::max(nt, resolve_threads(0))));
+      b_.spare = rest_cap - worst * n.total;
+    }
     b_.where = where;
     b_.cap_bytes = opt.workspace_bytes_max;
     static std::atomic<std::uint64_t> next_id{0};

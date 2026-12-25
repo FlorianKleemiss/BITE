@@ -132,6 +132,7 @@ int bite_workspace_bytes_atoms(int workload, const bite_basis* orb, const bite_b
     if (aux) a.aux = &B(aux, "aux");
     a.ndens = ndens < 1 ? 1 : static_cast<std::size_t>(ndens);
     a.natoms = natoms < 1 ? 1 : static_cast<std::size_t>(natoms);
+    require(order >= 0 && order <= 4, "order must be in 0..4");
     a.order = order;
     if (w == bite::Workload::CoulombDerivAtomsMo) {
       require(nmo != nullptr, "nmo is NULL");

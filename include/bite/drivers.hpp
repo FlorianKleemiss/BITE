@@ -310,7 +310,7 @@ enum class Workload : int {
   Coulomb4cHessian = 5,     ///< coulomb_4c_hessian
   PointPotential = 6,       ///< point_potential, contract_point_potential, with or without a PointPotentialPlan;
                             ///< args.gradient: contract_point_potential_gradient too
-  AOValues = 7,             ///< ao_values from args.deriv (0..3), one call per thread
+  AOValues = 7,             ///< ao_values from args.deriv (0..4, #48), one call per thread
   MoEri = 8,                ///< mo_eri and mo_eri_half with args.nmo = {nmo1, nmo2, nmo3, nmo4}
   // 9 is the C-only B_TENSOR_Q_SLICE (BITE_WORKLOAD_B_TENSOR_Q_SLICE)
   NuclearDerivAtoms = 10,   ///< nuclear_deriv_atoms, multipole_deriv_atoms (args.order), pnucp_deriv_atoms, pnucp_gradient
@@ -329,7 +329,7 @@ enum class Workload : int {
 struct WorkspaceArgs {
   const Basis* aux = nullptr;           ///< auxiliary basis (ThreeCenter, ContractThreeCenter; optional for the engines)
   std::size_t ndens = 1;                ///< densities / coefficient vectors (BuildJK, ContractThreeCenter, PointPotential)
-  int deriv = 0;                        ///< AOValues: derivative order 0..3
+  int deriv = 0;                        ///< AOValues: derivative order 0..4
   bool gradient = false;                ///< PointPotential: also the gradient driver
   bool q_slice = false;                 ///< ThreeCenter: the Q-slice DensityFitter::b_tensor_pairs (its batch buffers)
   std::array<std::size_t, 4> nmo{};     ///< MoEri: columns of c1..c4 (mo_eri_half: nmo1 = 0)
@@ -353,7 +353,7 @@ struct WorkspaceArgs {
 /// MoEri, 2 s for BuildJK. workspace_bytes_max is honoured by BuildJK, ThreeCenter (args.q_slice for the Q-slice
 /// b_tensor_pairs, which adds 4 x (2^17 + one pair block of naux) doubles per thread for its batch buffers),
 /// ContractThreeCenter (Coulomb metric), Coulomb4cHessian, PointPotential (not the Hessians), MoEri and, with their own
-/// workloads, the per-atom derivative drivers (#45, #48, #49, #51, i51b), the general / low-rank Hessians (#50) and
+/// workloads, the per-atom derivative drivers (#45, #49, #51, i51b), the general / low-rank Hessians (#50) and
 /// multipole_hessian. For these the estimate also counts ThreadNeed::shared, the fixed per-call buffers of the
 /// driver's plan (Hessian chunk accumulators, multipole_hessian slots, one batch unit), once (not per thread). Throws
 /// std::invalid_argument for a missing args.aux where it is required, a bad deriv or workload.

@@ -162,7 +162,7 @@ BITE_API int bite_get_workspace_bytes_max(int64_t* bytes);
 /* Estimate (bytes) of the per-thread scratch of an entry point summed over the threads of opts (bite::workspace_bytes,
  * bite/drivers.hpp; nthreads = 1: one thread). aux: required for BITE_WORKLOAD_THREE_CENTER and _CONTRACT_THREE_CENTER,
  * optional for the engines, else ignored (may be NULL). ndens: densities / vectors (BUILD_JK, CONTRACT_THREE_CENTER;
- * values < 1 count as 1); deriv: AO_VALUES order 0..3; gradient: POINT_POTENTIAL with the gradient driver (non-zero);
+ * values < 1 count as 1); deriv: AO_VALUES order 0..4; gradient: POINT_POTENTIAL with the gradient driver (non-zero);
  * nmo: MO_ERI columns nmo1..nmo4 (4 values; NULL elsewhere). aux is also required for B_TENSOR_Q_SLICE. */
 typedef enum bite_workload {
   BITE_WORKLOAD_ENGINE = 0,
@@ -180,7 +180,7 @@ BITE_API int bite_workspace_bytes(int workload, const bite_basis* orb, const bit
                                   const bite_exec_options* opts, int64_t ndens, int deriv, int gradient,
                                   const int64_t* nmo, int64_t* bytes);
 
-/* The same estimate for the per-atom derivative drivers (BITE #45, #48, #49, #51), the general Hessians (#50) and
+/* The same estimate for the per-atom derivative drivers (BITE #45, #49, #51), the general Hessians (#50) and
  * multipole_hessian, which the cap of bite_set_workspace_bytes_max also covers (docs/guide.md section 11.2). The
  * estimate counts the per-thread scratch for every thread of opts plus the call's fixed buffers once.
  *   NUCLEAR_DERIV_ATOMS   bite_nuclear_deriv_atoms, bite_pnucp_deriv_atoms, bite_pnucp_gradient, bite_multipole_deriv_atoms
