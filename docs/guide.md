@@ -111,7 +111,7 @@ inherits is C++20, the include directories and the OpenMP compile flag.
   `o.buffer_bytes` (= `ExecOptions::buffer_bytes`: cap on the accumulation buffers of `bite_build_jk` and on the
   derivative pair views of `bite_coulomb_4c_hessian`, default 4 GiB, must be >= 0). The cap on the per-thread
   scratch of a call (section 11.2) is not a field: `bite_set_workspace_bytes_max(bytes)` sets it for the later
-  calls of the calling thread (0 = none, the default), so the layout of `bite_exec_options` stays fixed. Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
+  calls of the calling thread (0 = none, the default; `bite_get_workspace_bytes_max(&bytes)` reads it back), so the layout of `bite_exec_options` stays fixed. Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
   Shell-block engine functions have no options and take a plain `omega` where they have one.
 * **Lengths.** Outputs carry their capacity in doubles (`nout`, `nJ`, `nc`, ...): too small gives
   `BITE_ERR_BUFFER_TOO_SMALL`, nothing is written, and `out = NULL, nout = 0` is a size query. Inputs whose
@@ -159,13 +159,19 @@ p shells ordered (y, z, x), contraction index slowest.
     p.coefficients = {0.6, 0.5,   // contracted function 0: coefficients[0*nprim + p]
                       0.2, 0.9};  // contracted function 1: coefficients[1*nprim + p]
     p.ncontr = 2;
-    // ... a second shell s ...
+    bite::Shell s;  // s shell, 1 primitive, 1 function, at z = 1.5 bohr
+    s.l = 0;
+    s.center = {0.0, 0.0, 1.5};
+    s.exponents = {0.8};
+    s.coefficients = {1.0};
     const bite::Basis b({p, s}, bite::Angular::Spherical);  // Normalization::Unit
+    const std::vector<double> S = bite::overlap(b);          // 7 x 7
+    std::printf("nbf = %zu, S[x1,x0] = %.12f, S[x1,y0] = %.1f\n", b.nbf(), S[5 * 7 + 2], S[5 * 7 + 0]);
 ```
 
 With `s` an s shell at z = 1.5 bohr this gives `nshell = 2`, `nbf = 7` (p: 2 x 3, s: 1), `offset(1) = 6`.
 Function `k = 1`, component `x` of shell 0 has index `0 + 1*3 + 2 = 5`; its self-overlap is 1 (`Unit`),
-its overlap with `x`, `k = 0` is 0.933131384419, with `y`, `k = 0` it is 0 (printed by the snippet).
+its overlap with `x`, `k = 0` is 0.933131384419, with `y`, `k = 0` it is 0 (printed by the snippet; the snippet is compiled and run by ctest `docs.examples_compile`).
 C: `bite_basis_create(&h, nshell, l, centers, nprim, ncontr, exponents, nexponents, coefficients, ncoefficients,
 spherical, normalization)` with flat arrays (`centers[3*i..]`, exponents of shell 0, then shell 1, ...; per shell
 `ncontr*nprim` coefficients, contraction-major; the two lengths are checked against the sums) -
@@ -297,17 +303,16 @@ The workflow below is `examples/df_fit/main.cpp` (core-Hamiltonian density of wa
 5 doubly occupied orbitals; `N = Tr(DS) = 10`; def2-universal-jkfit, `naux = 113`):
 
 ```cpp
+    using Mat = std::vector<double>;  // row-major n x n
     const bite::JKResult jk = bite::build_jk(orb, D, /*want_j=*/true, /*want_k=*/false);
-    const double rho_rho = dot(D, jk.J);  // (rho|rho) = Tr(D J[D])
-    ...
-      bite::FitOptions opt;  // metric Coulomb, omega 0, rigorous screening 1e-14
-      opt.conserve_charge = conserve;
-      const bite::DensityFitter fitter(aux, opt);
-      std::vector<bite::FitResult> res;
-      const std::vector<double> c = fitter.fit(orb, D, &res);  // c[P], naux values for one density
-      const bite::FitResult& r = res[0];
-      const double err2 = r.error_norm(rho_rho);  // ||rho - rho_fit||^2 in the Coulomb metric
-    ...
+    const double rho_rho = dot(D, jk.J);  // (rho|rho) = Tr(D J[D]); dot = sum of elementwise products
+    bite::FitOptions opt;  // metric Coulomb, omega 0, rigorous screening 1e-14
+    opt.conserve_charge = conserve;
+    const bite::DensityFitter fitter(aux, opt);
+    std::vector<bite::FitResult> res;
+    const std::vector<double> c = fitter.fit(orb, D, &res);  // c[P], naux values for one density
+    const bite::FitResult& r = res[0];
+    const double err2 = r.error_norm(rho_rho);  // ||rho - rho_fit||^2 in the Coulomb metric
     const Mat J_ri2 = bite::coulomb_matrix_ri(orb, aux, D);  // one-shot: plain Coulomb fit
 ```
 
@@ -714,6 +719,7 @@ Hessian and CPHF matrices at fixed `D`:
 
 ```cpp
     const std::array<double, 3> O = {0.0, 0.0, 0.0};                  // the origin of the dipole operator
+    std::vector<double> H(9 * natom * natom, 0.0);                    // [3 natom][3 natom]
     const std::vector<double> Hmu = bite::multipole_hessian(basis, O, 1, D);  // [3][3 natom][3 natom]
     const std::size_t m = 9 * std::size_t(natom) * natom;
     for (std::size_t e = 0; e < m; ++e) H[e] += F[0] * Hmu[e] + F[1] * Hmu[m + e] + F[2] * Hmu[2 * m + e];
@@ -741,7 +747,8 @@ on negligible blocks. Index formulas: [conventions.md](conventions.md#5-tensor-l
 
 ```cpp
     const auto packed = bite::coulomb_3c_packed(orb, aux);
-    ... packed[bite::packed_pair_index(mu, nu) * naux + P] ...   // mu >= nu; pair = mu(mu+1)/2 + nu
+    const std::size_t mu = 5, nu = 3, P = 10;                     // mu >= nu; pair = mu(mu+1)/2 + nu
+    const double value = packed[bite::packed_pair_index(mu, nu) * naux + P];
     const auto pairs = bite::coulomb_3c_significant_pairs(orb, aux, loose);   // std::vector<bite::ShellPair>{i, j}, i >= j
     std::vector<double> blocks(bite::pair_blocks_size(orb, aux, pairs));
     bite::coulomb_3c_pairs(orb, aux, pairs, blocks.data(), loose);
@@ -837,7 +844,8 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 * `bite::workspace_bytes(Workload, orb, opt, args)` (C: `bite_workspace_bytes`, `bite_workload`): an estimate, before
   the call, of that scratch summed over the threads of `opt` (`opt.nthreads = 1`: one thread). `Workload` names the
   entry point (`Engine`, `DerivEngine`, `BuildJK`, `ThreeCenter`, `ContractThreeCenter`, `Coulomb4cHessian`,
-  `PointPotential`, `AOValues`, `MoEri`); `WorkspaceArgs` carries the auxiliary basis, `ndens`, the `ao_values`
+  `PointPotential`, `AOValues`, `MoEri`; C: `BITE_WORKLOAD_ENGINE`, `_DERIV_ENGINE`, `_BUILD_JK`, `_THREE_CENTER`,
+  `_CONTRACT_THREE_CENTER`, `_COULOMB_4C_HESSIAN`, `_POINT_POTENTIAL`, `_AO_VALUES`, `_MO_ERI`); `WorkspaceArgs` carries the auxiliary basis, `ndens`, the `ao_values`
   derivative order, the MO counts and `q_slice` (C: `BITE_WORKLOAD_B_TENSOR_Q_SLICE`) for the Q-slice
   `DensityFitter::b_tensor_pairs`, whose two batch buffers per thread add 4 x (2^17 + one pair block of `naux`)
   doubles (each buffer holds up to 2^17 doubles plus one pair block and may double once). It runs the entry point
@@ -1072,8 +1080,12 @@ a kept shell pair and point block are evaluated once and applied to every densit
 `F_s` is repeated (issue #46).
 
 ```cpp
-std::vector<double> F(2 * nb * n), G(2 * nb * n);  // [alpha, beta][point][mu]: F_s = w X D_s for this batch
-bite::contract_point_potential(plan, nb, pts, 2, F.data(), G.data(), opt);
+const bite::PointPotentialPlan plan(orb);                            // optional, see the next subsection
+const std::size_t nb = 2;                                           // points in this batch
+const std::vector<double> pts = {0.0, 0.0, 0.0,   0.0, 0.5, -0.5};  // x y z per point, bohr
+const bite::ExecOptions opt;
+std::vector<double> F(2 * nb * n, 1.0), G(2 * nb * n);  // [alpha, beta][point][mu]: F_s = w X D_s for this batch
+bite::contract_point_potential(plan, nb, pts.data(), 2, F.data(), G.data(), opt);
 ```
 
 The screening rule is that of the single-density call with the factor maxima taken over all densities: a
@@ -1097,9 +1109,11 @@ makes many small calls (COSX in small grid batches, an electrostatic potential p
 `bite::PointPotentialPlan` once per basis and passes it instead of the basis:
 
 ```cpp
+struct GridBatch { std::vector<double> points, F; };                // x y z per point; F[g][mu]
+const std::vector<GridBatch> batches = {{{0, 0, 0, 0, 0.5, -0.5}, std::vector<double>(2 * n, 1.0)}};
 const bite::PointPotentialPlan plan(orb, /*with_gradient=*/true);    // once per basis (geometry)
 for (const auto& batch : batches)                                   // any number of calls, any omega
-  bite::contract_point_potential(plan, batch.points, batch.F);
+  const std::vector<double> G = bite::contract_point_potential(plan, batch.points, batch.F);
 ```
 
 The results are bit-identical to the calls with the basis, for every `omega`, screening threshold and thread
