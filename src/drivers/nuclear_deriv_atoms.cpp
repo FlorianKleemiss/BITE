@@ -59,6 +59,11 @@ void nuclear_deriv_atoms(const Basis& basis, std::span<const PointCharge> charge
   std::sort(uat.begin(), uat.end());
   uat.erase(std::unique(uat.begin(), uat.end()), uat.end());
   const int U = static_cast<int>(uat.size());
+  const drv::WorkspaceBudget budget(opt, "bite::nuclear_deriv_atoms", [&] {
+    WorkspaceArgs wa;
+    wa.natoms = uat.size();
+    return drv::thread_need(Workload::NuclearDerivAtoms, basis, opt, wa);
+  });
   auto slot_of = [&](int atom) -> int {
     const auto it = std::lower_bound(uat.begin(), uat.end(), atom);
     return it != uat.end() && *it == atom ? static_cast<int>(it - uat.begin()) : -1;
@@ -105,12 +110,12 @@ void nuclear_deriv_atoms(const Basis& basis, std::span<const PointCharge> charge
     const int ua = slot_of(a.atom), ub = slot_of(b.atom);
     const bool same = a.atom == b.atom;
     // X[u][x][f][f']: block of listed atom u
-    st.buf.assign(static_cast<size_t>(U) * 3 * blk, 0.0);
+    st.fit_zero(st.buf, static_cast<size_t>(U) * 3 * blk);
     double* X = st.buf.data();
     const bool with_all = ua >= 0 || ub >= 0;
     if (have_charge && (ng > 0 || with_all)) {
       const int ncol = ng + (with_all ? 1 : 0);
-      st.blk.resize(3 * blk * static_cast<size_t>(1 + ncol));
+      st.fit(st.blk, 3 * blk * static_cast<size_t>(1 + ncol));
       double* dA = st.blk.data();
       double* dC = dA + 3 * blk;
       const double* dCall = dC + static_cast<size_t>(ng) * 3 * blk;  // valid if with_all

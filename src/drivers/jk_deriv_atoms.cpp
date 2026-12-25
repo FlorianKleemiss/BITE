@@ -225,6 +225,12 @@ void deriv_jk_impl(const Basis& orb, size_t ndens, const double* D, std::span<co
   if (ndens == 0 || n == 0 || KL == 0 || (!wantJ && !wantK)) return;
   require_ptr(D, ndens * n2, "density");
   const size_t outlen = detail::result_size({ndens, KL, 3, n2});
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_4c_deriv_jk", [&] {
+    WorkspaceArgs wa;
+    wa.ndens = ndens;
+    wa.natoms = drv::distinct_atoms(atoms);
+    return drv::thread_need(Workload::Coulomb4cDerivJK, orb, opt, wa);
+  });
   if (wantJ) std::fill(J, J + outlen, 0.0);
   if (wantK) std::fill(K, K + outlen, 0.0);
 
@@ -368,7 +374,11 @@ void deriv_jk_impl(const Basis& orb, size_t ndens, const double* D, std::span<co
   const size_t nch = bounds.size() - 1;
 
   std::vector<double> acc = detail::result_buffer({len});
-  const size_t window = std::max<size_t>(1, opt.buffer_bytes / std::max<size_t>(1, len * sizeof(double)));
+  // the accumulation window: opt.buffer_bytes; under a workspace cap what it leaves beyond the estimate (at least one
+  // slot; the fold order, hence every bit of the result, does not depend on it)
+  const size_t slot_bytes = std::max<size_t>(1, len * sizeof(double));
+  const size_t window = std::max<size_t>(1, drv::budget_batch_bytes(opt.buffer_bytes, slot_bytes) / slot_bytes);
+  budget.reserve((window - 1) * slot_bytes);  // the slot beyond the first (counted in shared) comes off the team
   StripedFold fold(nch, len, acc.data(), window);
 
   auto chunk_body = [&](size_t ch, ThreadState& st) {
@@ -417,13 +427,13 @@ void deriv_jk_impl(const Basis& orb, size_t ndens, const double* D, std::span<co
           if ((E >> c) & 1u) idx[c] = s++;
       }
       Workspace::Scope sc(st.ws);
-      st.blk.resize(static_cast<size_t>(kernel::deriv_count(E)) * 3 * nel);
+      st.fit(st.blk, static_cast<size_t>(kernel::deriv_count(E)) * 3 * nel);
       kernel::coulomb_4c_deriv(ab, cd, opt.omega, E, st.ws, st.blk.data());  // [explicit centre][x][a][b][c][d]
       // the degeneracy (a power of two: exact) once on the explicit blocks; a group of one explicit centre is used
       // in place, other groups are summed into tmp (minus the sum of the others: -(a + b) = (-a) - b exactly)
       if (deg != 1.0)
         for (double& e : st.blk) e *= deg;
-      st.tmp.resize(nel);
+      st.fit(st.tmp, nel);
       const UpdateFn update = update_for(dk, dl);
       UpdateArgs u{n, di, dj, dk, dl, O.v[sh[0]].offset, O.v[sh[1]].offset, O.v[sh[2]].offset, O.v[sh[3]].offset,
                    nullptr, nullptr, nullptr, nullptr};

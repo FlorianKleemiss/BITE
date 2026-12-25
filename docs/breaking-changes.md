@@ -194,6 +194,13 @@ Additions:
   (`PointPotentialPlan`: `_create`, `_destroy`, `_nbf`, `_memory_bytes`, `_evaluate`, `_contract`; bit-identical
   to the C++ plan and to `bite_point_potential` / `bite_contract_point_potential`). The plan has no memory cap and
   no gradient data in C.
+- Workspace cap extended to the per-atom derivative drivers, the general Hessians and `multipole_hessian` (W52 Q22,
+  addition; docs/guide.md section 11.2). `Workload` gained `NuclearDerivAtoms`, `CoulombDerivAtoms`,
+  `CoulombDerivAtomsMo`, `Coulomb4cDerivJK`, `HessianGeneral`, `MultipoleHessian` (10..15; 9 stays the C-only Q-slice
+  value), `WorkspaceArgs` the members `natoms` and `order` (last: source-compatible, recompile), and the C ABI
+  `bite_workspace_bytes_atoms` / `bite_workload_atoms` (new). `workspace_bytes` counts a fixed per-call part once
+  (the Hessian chunk accumulators, the multipole slots, one batch unit). With `workspace_bytes_max` = 0 nothing
+  changes (bytes and speed); with a cap the listed drivers run on fewer threads or throw `workspace_limit_error`.
 - Per-thread scratch: an estimate and a cap (issue #44; docs/guide.md, section 11.2). `ExecOptions::workspace_bytes_max`
   (C: `bite_set_workspace_bytes_max` / `bite_get_workspace_bytes_max`) caps the scratch every thread of a call holds,
   summed over the team; 0, the default, is no cap and changes nothing. With a cap the covered drivers (`build_jk`,

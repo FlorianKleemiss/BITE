@@ -3278,3 +3278,13 @@ Pointer overload on `make_buffer` memory, dense `coulomb_4c` alanine / def2-TZVP
 def2-SVP 16 t 0.297 [0.293, 0.300] (1 t: 1.001, no change); `coulomb_3c` SVP 16 t 0.382 [0.371, 0.393]. The vector overloads are
 unchanged (library code identical): `coulomb_4c` TZVP 0.999 [0.990, 1.007], SVP 0.998 [0.996, 1.001], `coulomb_3c` 1.000 [0.977, 1.022].
 Vector overloads equal pointer overloads (also on `make_buffer` memory) by memcmp at 1 and 16 threads (tests/ref/test_drivers.cpp).
+
+### Workspace cap for the per-atom derivative drivers, general Hessians and multipole_hessian (W52 Q22)
+Uncapped, with `workspace_bytes_max` = 0 the drivers do the same work: `ab.sh` against ab8d7bd (exclusive node, n = 10,
+Xeon 8160): `scf` suite `derivjk` (`coulomb_4c_deriv_jk`) 4 cases, 0.986 [0.958, 1.015] to 1.000, all inside the
+interval; `mphess` (`multipole_hessian`, `multipole_deriv_atoms`) 24 cases, geometric mean 0.962, all inside the interval.
+Uncapped results of 13 drivers (decane-sized hexane, def2-SVP, 4 threads) are memcmp-identical to ab8d7bd. Capped, decane
+def2-SVP + jkfit at 16 threads (peak RSS of the call, outputs included): `coulomb_4c_deriv_jk` 8 atoms 835 -> 207 MB at the
+estimate (4.2 -> 30.6 s, results identical), `coulomb_3c_deriv_atoms_mo` 8 atoms x 20 x 20 MOs 1917 -> 103 MB at the
+estimate (0.70 -> 11.4 s, rounding-level deviation), `_half` 2824 -> 1073 MB, `coulomb_3c_deriv_atoms_density` retained
+scratch 90 -> 16 MB; the others are dominated by their output.

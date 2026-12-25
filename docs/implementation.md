@@ -1406,7 +1406,7 @@ and the triple is skipped if $B_{abP} < \tau$ ($w$: symmetrised density of the p
 Source: `src/drivers/hessians_3c.cpp` lines 187–203
 ```cpp
           // symmetrised density weights of the pair block; an all-zero block contributes nothing
-          const double wsum = pair_weights(i, j, st.w);
+          const double wsum = pair_weights(i, j, st, st.w);
           if (wsum == 0.0) continue;
           PairQ q{0.0, 0.0, 0.0};
           if (tau > 0.0) {
@@ -1501,7 +1501,7 @@ $$ w(s) = (K_s + 0.5\, n^{\mathrm{contr}}_s)\cdot 1.7^{\,l_s}, $$
 
 with $K_s$ primitives and $n^{\mathrm{contr}}_s$ contractions. The estimated cost of a pair, triple or quartet is the product of its shells' weights. A screened block (only zero-filled) costs $10^{-3}$ of its full cost in the tensor drivers and $10^{-2}$ in `build_jk`.
 
-Source: `src/drivers/parallel.hpp` lines 377–384
+Source: `src/drivers/parallel.hpp` lines 396–403
 ```cpp
 /// Relative cost weight of a shell for task planning: the cost of a shell tuple (pair, triple, quartet) is
 /// estimated as the product of its shells' weights. Fitted to measured times of the Hermite kernels (one
@@ -1517,11 +1517,11 @@ The comment says the model was fitted to measured kernel times (one shell pair a
 
 #### 6.2 Task granularity, ordering and dispatch
 
-`plan_tasks` (`parallel.hpp` lines 537–588) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
+`plan_tasks` (`parallel.hpp` lines 567–618) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
 
 Tasks are handed out by one atomic counter inside an OpenMP `parallel` region; there is no `omp for` and no OpenMP `schedule` clause:
 
-Source: `src/drivers/parallel.hpp` lines 482–499
+Source: `src/drivers/parallel.hpp` lines 559–576
 ```cpp
   auto work = [&]() {
     try {
@@ -1621,6 +1621,28 @@ Source: `src/drivers/parallel.hpp` lines 158–188
 The slot is `thread_local`; the `busy` flag lends the state to one `parallel_tasks` call at a time (a nested call on the same thread gets a fresh state). After a call, a state holding more than `kKeepDoubles` $= 2^{23}$ doubles (64 MiB) is freed. All slots are registered in a process-wide list so that `release_memory()` can free the states of all threads; it takes the same `busy` flag atomically and skips states in use.
 
 Scratch estimate and cap (issue #44, `src/drivers/workspace.cpp`). `bite::workspace_bytes` installs a thread-local `ProbeRecord` and runs the entry point on one thread for an envelope basis (per l the shell with the most primitives and the one with the most contractions, on two centres); every `StateLease` of the probe uses the probe's own state and records its high-water marks (`ThreadState::peak()`: arena peaks plus the largest vector sizes) in its destructor. The parts that grow with `nbf`, `naux` or `nmo` (point-potential row buffers, `mo_eri` slabs, the B-tensor transform block, `ao_values` of the real basis) are added by formula; results are cached by a hash of basis and options. A covered entry point with `ExecOptions::workspace_bytes_max` installs a thread-local `WorkspaceBudget` (an enclosing one stays in force): `resolve_threads` then returns at most `cap / need` threads, and `BudgetedState` in `parallel_tasks` replaces a kept state larger than the share, reserves the estimated arena in one block, limits the arena to what the thread's other buffers leave of the share, sizes vectors exactly (`ThreadState::fit`), and checks the share after every task.
+
+Estimate and cap of the per-atom derivative drivers, the general Hessians and `multipole_hessian` (W52 Q22). The same
+probe (`ThreadNeed`), plus `ThreadNeed::shared`: doubles the call holds once whatever the thread count (the fixed
+chunk plan of `HessianAccumulator`, the multipole slots, the pair weights of the density form, one unit of each batch).
+`WorkspaceBudget` takes `shared` off the cap, divides the rest over the threads (`Budget::per_thread`) and records what
+is left beyond the estimate of ONE thread (`Budget::spare`: a function of the cap and the problem only, never of `nthreads`,
+`OMP_NUM_THREADS` or the core count, so that a cap gives the same batches and the same bytes everywhere) for the batched
+buffers; the driver then calls `WorkspaceBudget::reserve(bytes)` and the team is cut to `(cap - shared - reserved) / total`: `budget_batch_bytes(wanted, min_unit, frac)` is
+the buffer an uncapped call would take, reduced to `min_unit + frac * spare`. Batched: the accumulation window of
+`coulomb_4c_deriv_jk` (chunks fold in order: bit-identical), the 256 MiB pair-data phases of the density form (each
+output element is summed over the pairs in a fixed order: bit-identical) and the blocks and phases of the MO forms
+(rounding level). The probes of the newer workloads add the capacity of `pair_ws` (it is neither reserved nor limited
+under a cap: one minimum block of 128 KiB on top of the arena) and list one charge per listed atom (the charge-group
+buffers grow with them); `coulomb_4c_deriv_jk` is probed on a four-centre envelope (`envelope_basis(b, 4)`) because a
+quartet on four atoms uses the three-centre kernel set. Every `ThreadState` vector of these drivers is sized with
+`ThreadState::fit` / `fit_zero` (exact capacity under a limit, plain `resize` / `assign` without).
+The shell-pair data that `coulomb_4c_deriv_jk` holds for the whole call are in `shared`: `deriv_pair_doubles` builds one
+`DerivPair` per shell class combination (l, primitives, contractions), reads its arena peak and multiplies by the
+number of pairs of the combination. The probes use at most two densities (and ranks up to 11 for the low-rank Hessian);
+the need is taken linear beyond (`per_dens`). All arithmetic on `natoms` / `ndens` saturates, and
+`workspace_bytes` throws `std::length_error` (C: `BITE_ERR_INVALID_ARGUMENT`) if the estimate does not fit; an `order`
+outside 0..4 is `std::invalid_argument`.
 
 #### 7.2 Pair-data arena pool
 

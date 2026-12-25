@@ -310,7 +310,9 @@ std::vector<double> multipole_deriv_atoms(const Basis& basis, const std::array<d
 /// U = distinct listed atoms) for the whole call, plus per-chunk accumulation buffers of the same size, at most
 /// max(1, opt.buffer_bytes / that) alive at a time (measured peak about window + 1.26 buffers with the pair data;
 /// buffer_bytes = 0: twice the output beside it), folded in chunk order (per stripe, in parallel): bit-identical for
-/// every thread count and every buffer_bytes; fewer buffers than threads idle some threads.
+/// every thread count and every buffer_bytes; fewer buffers than threads idle some threads. Under
+/// ExecOptions::workspace_bytes_max (Workload::Coulomb4cDerivJK) the window is what the cap leaves beyond the estimate,
+/// at least one buffer (again no bit changes) and the threads are cut as for the other covered drivers.
 void coulomb_4c_deriv_jk(const Basis& orb, std::size_t ndens, const double* D, std::span<const int> atoms, double* J,
                          double* K, const ExecOptions& opt = {});
 /// ndens = D.size() / nbf^2 (must divide exactly); J / K empty if not requested.

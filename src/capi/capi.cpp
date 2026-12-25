@@ -121,6 +121,28 @@ int bite_workspace_bytes(int workload, const bite_basis* orb, const bite_basis* 
   });
 }
 
+int bite_workspace_bytes_atoms(int workload, const bite_basis* orb, const bite_basis* aux, const bite_exec_options* opts,
+                               int64_t ndens, int64_t natoms, int order, const int64_t* nmo, int64_t* bytes) {
+  return guard([&] {
+    require(bytes != nullptr, "bytes is NULL");
+    require(workload >= BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS && workload <= BITE_WORKLOAD_MULTIPOLE_HESSIAN,
+            "invalid workload");
+    const auto w = static_cast<bite::Workload>(workload);
+    bite::WorkspaceArgs a;
+    if (aux) a.aux = &B(aux, "aux");
+    a.ndens = ndens < 1 ? 1 : static_cast<std::size_t>(ndens);
+    a.natoms = natoms < 1 ? 1 : static_cast<std::size_t>(natoms);
+    require(order >= 0 && order <= 4, "order must be in 0..4");
+    a.order = order;
+    if (w == bite::Workload::CoulombDerivAtomsMo) {
+      require(nmo != nullptr, "nmo is NULL");
+      a.nmo[0] = count(nmo[0], "nmo");
+      a.nmo[1] = count(nmo[1], "nmo");
+    }
+    *bytes = static_cast<int64_t>(bite::workspace_bytes(w, B(orb), exec_of(opts), a));
+  });
+}
+
 int bite_exec_options_init(bite_exec_options* opts) {
   return guard([&] {
     require(opts != nullptr, "opts is NULL");

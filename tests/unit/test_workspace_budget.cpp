@@ -10,12 +10,17 @@
 // - a refused call leaves its output untouched;
 // - Engine / DerivEngine report their held bytes and peak (C++ and C).
 #include <doctest.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <stdexcept>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -27,6 +32,7 @@
 #include "bite/grid.hpp"
 #include "bite/hessians.hpp"
 #include "bite/point_potential.hpp"
+#include "bite/relativistic.hpp"
 #include "common/contracted.hpp"
 #include "common/molecules.hpp"
 #include "drivers/parallel.hpp"
@@ -79,7 +85,25 @@ struct Case {
   Workload w;
   WorkspaceArgs args;
   std::function<Vec(const ExecOptions&)> run;
+  /// Basis the estimate is taken on (null: the orbital basis; the two-index drivers: the auxiliary basis).
+  const Basis* basis = nullptr;
+  /// false: the capped result differs from the uncapped one at the rounding level (blocked products of the MO-transformed
+  /// derivative drivers); compared with a tolerance
+  bool exact = true;
+  const Basis& on(const Basis& orb) const { return basis ? *basis : orb; }
 };
+
+// same bytes, or (exact = false) the same to 1e-11 of the largest element
+bool agree(const Case& c, const Vec& a, const Vec& b) {
+  if (c.exact) return same(a, b);
+  if (a.size() != b.size()) return false;
+  double mx = 0.0, dev = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    mx = std::max(mx, std::fabs(a[i]));
+    dev = std::max(dev, std::fabs(a[i] - b[i]));
+  }
+  return dev <= 1e-11 * mx;
+}
 
 struct Setup {
   std::vector<Atom> at;
@@ -87,6 +111,9 @@ struct Setup {
   std::size_t n;
   Vec D, pts, F, C;
   std::size_t nmo;
+  std::vector<int> atom_list{0, 1, 2};
+  std::vector<PointCharge> charges;
+  Vec cvec, Gamma, lr_a, lr_b, lr_c, G2;
   Setup(const char* basis)
       : at(testing::water()), orb(testing::load_basis(at, basis)),
         aux(testing::load_basis(at, "def2-universal-jkfit")), n(orb.nbf()) {
@@ -101,9 +128,30 @@ struct Setup {
     nmo = std::min<std::size_t>(n, 6);
     C.resize(n * nmo);
     for (std::size_t i = 0; i < C.size(); ++i) C[i] = 0.01 * double((i * 7) % 13) - 0.05;
+    for (const Atom& a : at) charges.push_back({double(a.Z), a.position});
+    const std::size_t m = aux.nbf();
+    cvec.resize(m);
+    for (std::size_t i = 0; i < m; ++i) cvec[i] = 0.01 * double((i * 7) % 11) - 0.04;
+    Gamma.resize(n * n * m);
+    for (std::size_t i = 0; i < Gamma.size(); ++i) Gamma[i] = 1e-3 * double((i * 31) % 17) - 8e-3;
+    lr_a.resize(n * 5);
+    lr_b.resize(n * 5);
+    for (std::size_t i = 0; i < lr_a.size(); ++i) {
+      lr_a[i] = 0.01 * double(i % 7);
+      lr_b[i] = 0.01 * double(i % 5);
+    }
+    lr_c.resize(m * 5);
+    for (std::size_t i = 0; i < lr_c.size(); ++i) lr_c[i] = 0.01 * double(i % 3);
+    G2.assign(m * m, 0.01);
   }
   std::vector<Case> cases() const {
-    WorkspaceArgs none, wa, wg, wm, wd4, wg4;
+    WorkspaceArgs none, wa, wg, wm, wd4, wg4, wat, wca, wmo, whalf, wh, wh5, wh2, wmp;
+    wat.natoms = wca.natoms = wmo.natoms = whalf.natoms = wh.natoms = wh5.natoms = wh2.natoms = wmp.natoms = at.size();
+    wat.order = wmp.order = 2;
+    wca.aux = wmo.aux = whalf.aux = wh.aux = wh5.aux = &aux;
+    wmo.nmo = {nmo, nmo, 0, 0};
+    whalf.nmo = {0, nmo, 0, 0};
+    wh5.ndens = 5;
     wd4.ndens = 4;
     wg4.gradient = true;
     wg4.ndens = 4;
@@ -162,6 +210,38 @@ struct Setup {
            mo_eri(orb, m, m, m, m, out, o);
            return out;
          }},
+        // per-atom derivative drivers (#45, #49, #51, i51b), the general Hessians (#50), multipole_hessian
+        {"nuclear_deriv_atoms", Workload::NuclearDerivAtoms, wat,
+         [this](const ExecOptions& o) { return nuclear_deriv_atoms(orb, charges, {}, atom_list, o); }},
+        {"multipole_deriv_atoms", Workload::NuclearDerivAtoms, wat,
+         [this](const ExecOptions& o) { return multipole_deriv_atoms(orb, {0.1, 0.2, 0.3}, 2, atom_list, o); }},
+        {"pnucp_deriv_atoms", Workload::NuclearDerivAtoms, wat,
+         [this](const ExecOptions& o) { return pnucp_deriv_atoms(orb, charges, {}, atom_list, o); }},
+        {"coulomb_3c_deriv_atoms_density", Workload::CoulombDerivAtoms, wca,
+         [this](const ExecOptions& o) { return coulomb_3c_deriv_atoms_density(orb, aux, D, atom_list, o); }},
+        {"coulomb_3c_deriv_atoms_coefficients", Workload::CoulombDerivAtoms, wca,
+         [this](const ExecOptions& o) { return coulomb_3c_deriv_atoms_coefficients(orb, aux, cvec, atom_list, o); }},
+        {"coulomb_2c_deriv_atoms", Workload::CoulombDerivAtoms, wat, [this](const ExecOptions& o) {
+           return coulomb_2c_deriv_atoms(aux, cvec, atom_list, o);
+         }, &aux},
+        {"coulomb_3c_deriv_atoms_mo", Workload::CoulombDerivAtomsMo, wmo,
+         [this, m](const ExecOptions& o) { return coulomb_3c_deriv_atoms_mo(orb, aux, m, m, atom_list, o); }, nullptr, false},
+        {"coulomb_3c_deriv_atoms_half", Workload::CoulombDerivAtomsMo, whalf,
+         [this, m](const ExecOptions& o) { return coulomb_3c_deriv_atoms_half(orb, aux, m, atom_list, o); }, nullptr, false},
+        {"coulomb_4c_deriv_jk", Workload::Coulomb4cDerivJK, wca,
+         [this](const ExecOptions& o) {
+           JKResult r = coulomb_4c_deriv_jk(orb, D, atom_list, true, true, o);
+           r.J.insert(r.J.end(), r.K.begin(), r.K.end());
+           return r.J;
+         }},
+        {"coulomb_3c_hessian_general", Workload::HessianGeneral, wh,
+         [this](const ExecOptions& o) { return coulomb_3c_hessian_general(orb, aux, Gamma, o); }},
+        {"coulomb_3c_hessian_lowrank", Workload::HessianGeneral, wh5,
+         [this](const ExecOptions& o) { return coulomb_3c_hessian_lowrank(orb, aux, lr_a, lr_b, lr_c, 5, o); }},
+        {"coulomb_2c_hessian_general", Workload::HessianGeneral, wh2,
+         [this](const ExecOptions& o) { return coulomb_2c_hessian_general(aux, G2, o); }, &aux},
+        {"multipole_hessian", Workload::MultipoleHessian, wmp,
+         [this](const ExecOptions& o) { return multipole_hessian(orb, {0.1, 0.2, 0.3}, 2, D, o); }},
     };
   }
 };
@@ -185,8 +265,18 @@ TEST_CASE("workspace_bytes: options default, argument checks, scaling with threa
   CHECK(workspace_bytes(Workload::BuildJK, s.orb, o4) == static_cast<std::size_t>(drv::resolve_threads(4)) * e1);
   CHECK_THROWS_AS(workspace_bytes(Workload::ThreeCenter, s.orb, o1), std::invalid_argument);  // aux required
   WorkspaceArgs a;
-  a.deriv = 4;
+  a.deriv = 5;
   CHECK_THROWS_AS(workspace_bytes(Workload::AOValues, s.orb, o1, a), std::invalid_argument);
+  a.deriv = -1;
+  CHECK_THROWS_AS(workspace_bytes(Workload::AOValues, s.orb, o1, a), std::invalid_argument);
+  // ao_values at deriv 4 (#48) is covered: an estimate, not an error, never below deriv 3
+  a.deriv = 3;
+  const std::size_t ao3 = workspace_bytes(Workload::AOValues, s.orb, o1, a);
+  a.deriv = 4;
+  std::size_t ao4 = 0;
+  CHECK_NOTHROW(ao4 = workspace_bytes(Workload::AOValues, s.orb, o1, a));
+  CHECK(ao4 >= ao3);
+  CHECK(ao4 > 0);
   CHECK_THROWS_AS(workspace_bytes(static_cast<Workload>(99), s.orb, o1), std::invalid_argument);
 }
 
@@ -200,7 +290,7 @@ TEST_CASE("workspace_bytes is at least the measured per-thread scratch") {
       for (const Case& c : s.cases()) {
         const std::string what = std::string(basis) + " " + c.name + " nt=" + std::to_string(nt);
         CAPTURE(what);
-        const std::size_t est = workspace_bytes(c.w, s.orb, o1, c.args);
+        const std::size_t est = workspace_bytes(c.w, c.on(s.orb), o1, c.args);
         release_memory();
         (void)c.run(o);  // makes the thread states, then measured with peak tracking
         drv::detail::track_kept_states(true);
@@ -268,20 +358,20 @@ TEST_CASE("workspace_bytes_max: capped runs are memcmp-identical and stay within
     const Vec ref = c.run(o);
     ExecOptions o1 = o;
     o1.nthreads = 1;
-    const std::size_t one = workspace_bytes(c.w, s.orb, o1, c.args);
+    const std::size_t one = workspace_bytes(c.w, c.on(s.orb), o1, c.args);
     ExecOptions oc = o;
-    oc.workspace_bytes_max = std::max(workspace_bytes(c.w, s.orb, o, c.args) / 4, one);  // two threads (1 without OpenMP)
+    oc.workspace_bytes_max = std::max(workspace_bytes(c.w, c.on(s.orb), o, c.args) / 4, one);  // two threads (1 without OpenMP)
     release_memory();
     const Vec capped = c.run(oc);
     const Kept k = kept();
-    CHECK(same(ref, capped));
+    CHECK(agree(c, ref, capped));
     CHECK(k.states >= 1);
     CHECK(k.states <= 2);
     CHECK(k.sum <= oc.workspace_bytes_max);
     // one thread's need is the smallest cap that runs
     oc.workspace_bytes_max = one;
     release_memory();
-    CHECK(same(ref, c.run(oc)));
+    CHECK(agree(c, ref, c.run(oc)));
     CHECK(kept().sum <= oc.workspace_bytes_max);
     oc.workspace_bytes_max -= 8;
     try {
@@ -365,17 +455,17 @@ TEST_CASE("workspace_bytes_max: after uncapped calls, a cap of exactly the estim
         CAPTURE(what);
         release_memory();
         const Vec ref = c.run(o);
-        for (const std::size_t cap : {workspace_bytes(c.w, s.orb, o, c.args), workspace_bytes(c.w, s.orb, o1, c.args)}) {
+        for (const std::size_t cap : {workspace_bytes(c.w, c.on(s.orb), o, c.args), workspace_bytes(c.w, c.on(s.orb), o1, c.args)}) {
           (void)c.run(o);  // warm, uncapped
           ExecOptions oc = o;
           oc.workspace_bytes_max = cap;
           Vec capped;
           CHECK_NOTHROW(capped = c.run(oc));
-          CHECK(same(ref, capped));
+          CHECK(agree(c, ref, capped));
           CHECK(kept_latest().states >= 1);
           CHECK(kept_latest().sum <= cap);
           CHECK_NOTHROW(capped = c.run(oc));  // and again, with the states of the capped call
-          CHECK(same(ref, capped));
+          CHECK(agree(c, ref, capped));
         }
       }
       // DensityFitter::b_tensor_packed and the Q-slice b_tensor_pairs
@@ -452,6 +542,222 @@ TEST_CASE("workspace_bytes_max: a refused call leaves its output untouched") {
   CHECK(untouched(K));
 }
 
+TEST_CASE("workspace_bytes_max: per-atom derivative, general Hessian and multipole_hessian drivers (#45, #49-#51, i51b)") {
+  const Setup s("def2-svp");
+  ExecOptions o, o1;
+  o.nthreads = 4;
+  o1.nthreads = 1;
+  const std::size_t natom = s.at.size();
+  // the estimate: fixed per-call part once, the per-thread part per thread
+  for (const Case& c : s.cases()) {
+    const std::string name = c.name;
+    if (name.find("deriv_atoms") == std::string::npos && name.find("hessian") == std::string::npos &&
+        name != "coulomb_4c_deriv_jk")
+      continue;
+    CAPTURE(name);
+    const std::size_t e1 = workspace_bytes(c.w, c.on(s.orb), o1, c.args), e4 = workspace_bytes(c.w, c.on(s.orb), o, c.args);
+    const std::size_t nt = static_cast<std::size_t>(drv::resolve_threads(4));
+    CHECK(e1 > 0);
+    CHECK(e4 >= e1);
+    CHECK((e4 - e1) % (nt - 1 == 0 ? 1 : nt - 1) == 0);
+    CHECK(e4 - e1 <= (nt - 1) * e1);  // at most nt copies of everything: the shared part is not multiplied
+  }
+  // a refused call leaves its output untouched (the budget is made before the output is filled or written)
+  const double mark = 12345.678;
+  auto refuse = [&](Workload w, const WorkspaceArgs& a, const Basis& b) {
+    ExecOptions oc = o;
+    oc.workspace_bytes_max = workspace_bytes(w, b, o1, a) - 8;
+    return oc;
+  };
+  auto untouched = [&](const Vec& v) {
+    return !v.empty() && std::all_of(v.begin(), v.end(), [&](double x) { return x == mark; });
+  };
+  const std::vector<int>& at = s.atom_list;
+  const std::size_t n = s.n, m = s.aux.nbf();
+  WorkspaceArgs wat, wca, wmo, wh, wmp;
+  wat.natoms = wca.natoms = wmo.natoms = wh.natoms = wmp.natoms = natom;
+  wca.aux = wmo.aux = wh.aux = &s.aux;
+  wmo.nmo = {s.nmo, s.nmo, 0, 0};
+  wat.order = wmp.order = 2;
+  {
+    Vec out(at.size() * 3 * n * n, mark);
+    CHECK_THROWS_AS(nuclear_deriv_atoms(s.orb, s.charges, {}, at, out.data(), refuse(Workload::NuclearDerivAtoms, wat, s.orb)),
+                    workspace_limit_error);
+    CHECK(untouched(out));
+    CHECK_THROWS_AS(pnucp_deriv_atoms(s.orb, s.charges, {}, at, out.data(), refuse(Workload::NuclearDerivAtoms, wat, s.orb)),
+                    workspace_limit_error);
+    CHECK(untouched(out));
+  }
+  {
+    Vec out(at.size() * 3 * m, mark);
+    CHECK_THROWS_AS(coulomb_3c_deriv_atoms_density(s.orb, s.aux, 1, s.D.data(), at, out.data(),
+                                                    refuse(Workload::CoulombDerivAtoms, wca, s.orb)),
+                    workspace_limit_error);
+    CHECK(untouched(out));
+  }
+  {
+    Vec J(at.size() * 3 * n * n, mark), K(J.size(), mark);
+    WorkspaceArgs a;
+    a.natoms = natom;
+    CHECK_THROWS_AS(coulomb_4c_deriv_jk(s.orb, 1, s.D.data(), at, J.data(), K.data(), refuse(Workload::Coulomb4cDerivJK, a, s.orb)),
+                    workspace_limit_error);
+    CHECK(untouched(J));
+    CHECK(untouched(K));
+  }
+  {
+    const std::size_t n3 = 3 * natom;
+    Vec h(n3 * n3, mark);
+    CHECK_THROWS_AS(coulomb_3c_hessian_general(s.orb, s.aux, s.Gamma.data(), static_cast<int>(natom), h.data(),
+                                                refuse(Workload::HessianGeneral, wh, s.orb)),
+                    workspace_limit_error);
+    CHECK(untouched(h));
+    Vec mp(6 * n3 * n3, mark);
+    CHECK_THROWS_AS(multipole_hessian(s.orb, {0.1, 0.2, 0.3}, 2, s.D.data(), static_cast<int>(natom), mp.data(),
+                                      refuse(Workload::MultipoleHessian, wmp, s.orb)),
+                    workspace_limit_error);
+    CHECK(untouched(mp));
+  }
+  // the batching drivers: a cap of the estimate (smallest batch) and a cap with room give the same bytes as no cap, and a
+  // 4c derivative J/K accumulation window of one slot changes no bit
+  {
+    ExecOptions u = o;
+    const Vec ref = coulomb_3c_deriv_atoms_density(s.orb, s.aux, s.D, at, u);
+    for (std::size_t cap : {workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o1, wca),
+                            workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o, wca) * 3}) {
+      ExecOptions oc = o;
+      oc.workspace_bytes_max = cap;
+      CHECK(same(ref, coulomb_3c_deriv_atoms_density(s.orb, s.aux, s.D, at, oc)));
+    }
+    JKResult r0 = coulomb_4c_deriv_jk(s.orb, s.D, at, true, true, u);
+    ExecOptions oc = o;
+    WorkspaceArgs a4;
+    a4.natoms = natom;
+    oc.workspace_bytes_max = workspace_bytes(Workload::Coulomb4cDerivJK, s.orb, o1, a4);
+    JKResult r1 = coulomb_4c_deriv_jk(s.orb, s.D, at, true, true, oc);
+    CHECK(same(r0.J, r1.J));
+    CHECK(same(r0.K, r1.K));
+  }
+}
+
+TEST_CASE("workspace_bytes_max: i51b mo/half batches depend on the cap, not on the thread count") {
+  const Setup s("def2-svp");
+  ExecOptions o1, o4;
+  o1.nthreads = 1;
+  o4.nthreads = 4;
+  for (const Case& c : s.cases()) {
+    const std::string name = c.name;
+    if (name != "coulomb_3c_deriv_atoms_mo" && name != "coulomb_3c_deriv_atoms_half") continue;
+    CAPTURE(name);
+    const std::size_t e1 = workspace_bytes(c.w, c.on(s.orb), o1, c.args), e4 = workspace_bytes(c.w, c.on(s.orb), o4, c.args);
+    for (double f : {0.0, 0.1, 0.5, 1.0, 3.0}) {
+      const std::size_t cap = e1 + static_cast<std::size_t>(f * static_cast<double>(std::max(e4 - e1, e1)));
+      CAPTURE(cap);
+      Vec first;
+      for (int nt : {1, 2, 4}) {
+        ExecOptions oc;
+        oc.nthreads = nt;
+        oc.workspace_bytes_max = cap;
+        release_memory();
+        const Vec v = c.run(oc);
+        if (first.empty()) first = v;
+        else CHECK(same(first, v));  // the same bytes at any thread count
+      }
+    }
+  }
+}
+
+TEST_CASE("workspace_bytes_max: batched drivers give the same bytes for any environment and thread count") {
+  const Setup s("def2-svp");
+  ExecOptions o1;
+  o1.nthreads = 1;
+#ifdef _OPENMP
+  const int saved = omp_get_max_threads();
+  const std::vector<int> envs{4, 16, 48};
+#else
+  const std::vector<int> envs{1};
+#endif
+  const int nmax = 64;
+  for (const Case& c : s.cases()) {
+    const std::string name = c.name;
+    if (name != "coulomb_3c_deriv_atoms_mo" && name != "coulomb_3c_deriv_atoms_half" &&
+        name != "coulomb_3c_deriv_atoms_density" && name != "coulomb_4c_deriv_jk")
+      continue;
+    CAPTURE(name);
+    const std::size_t e1 = workspace_bytes(c.w, c.on(s.orb), o1, c.args);
+    for (double f : {0.5, 2.0, 6.0}) {
+      const std::size_t cap = e1 + static_cast<std::size_t>(f * static_cast<double>(e1));
+      CAPTURE(cap);
+      Vec first;
+      for (int env : envs)
+        for (int nt : {0, 1, nmax}) {
+#ifdef _OPENMP
+          omp_set_num_threads(env);
+#endif
+          ExecOptions oc;
+          oc.nthreads = nt;
+          oc.workspace_bytes_max = cap;
+          const Vec v = c.run(oc);
+          if (first.empty()) first = v;
+          else CHECK(same(first, v));
+        }
+    }
+  }
+#ifdef _OPENMP
+  omp_set_num_threads(saved);
+#endif
+}
+
+TEST_CASE("workspace_bytes: argument checks of the per-atom workloads (overflow, ndens, order)") {
+  const Setup s("def2-svp");
+  ExecOptions o;
+  o.nthreads = 2;
+  const std::size_t huge = std::numeric_limits<std::size_t>::max() / 2;
+  for (Workload w : {Workload::NuclearDerivAtoms, Workload::CoulombDerivAtoms, Workload::CoulombDerivAtomsMo, Workload::Coulomb4cDerivJK,
+                     Workload::HessianGeneral, Workload::MultipoleHessian}) {
+    CAPTURE(static_cast<int>(w));
+    WorkspaceArgs a;
+    a.aux = &s.aux;
+    a.natoms = 1;
+    const std::size_t one = workspace_bytes(w, s.orb, o, a);
+    a.natoms = 100;
+    const std::size_t hundred = workspace_bytes(w, s.orb, o, a);
+    CHECK(hundred >= one);
+    // overflow: an error, never a small number (the MO form's need is bounded by nbf, whatever natoms is)
+    a.natoms = huge;
+    if (w == Workload::CoulombDerivAtomsMo) a.nmo = {0, 1, 0, 0};
+    if (w != Workload::CoulombDerivAtomsMo) CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    a.natoms = std::numeric_limits<std::size_t>::max();
+    if (w != Workload::CoulombDerivAtomsMo) CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    a.natoms = 4;
+    a.ndens = huge;  // the probes never scale with ndens: this must return (or report overflow) at once
+    try {
+      (void)workspace_bytes(w, s.orb, o, a);
+    } catch (const std::length_error&) {
+    }
+    a.ndens = 1;
+    a.natoms = 4;
+    a.nmo = {huge, huge, 0, 0};  // nmo too: never a small number
+    if (w == Workload::CoulombDerivAtomsMo) CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    a.nmo = {0, 0, 0, 0};
+    a.order = 5;
+    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::invalid_argument);
+    a.order = -3;
+    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::invalid_argument);
+  }
+  // the estimate is linear in ndens beyond the probes (two densities at most are probed)
+  WorkspaceArgs a;
+  a.aux = &s.aux;
+  a.natoms = 3;
+  a.ndens = 3;
+  const std::size_t d3 = workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o, a);
+  a.ndens = 6;
+  const std::size_t d6 = workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o, a);
+  a.ndens = 1;
+  const std::size_t d1 = workspace_bytes(Workload::CoulombDerivAtoms, s.orb, o, a);
+  CHECK(d6 > d3);
+  CHECK(d3 > d1);
+}
+
 TEST_CASE("workspace_bytes_max: retained_bytes and the C ABI") {
   const Setup s("def2-svp");
   ExecOptions o;
@@ -503,6 +809,43 @@ TEST_CASE("workspace_bytes_max: retained_bytes and the C ABI") {
   CHECK(bite_workspace_bytes(BITE_WORKLOAD_MO_ERI, orb, nullptr, &c, 1, 0, 0, nmo, &other) == BITE_OK);
   CHECK(other > 0);
   CHECK(bite_workspace_bytes(42, orb, nullptr, &c, 1, 0, 0, nullptr, &other) == BITE_ERR_INVALID_ARGUMENT);
+  {  // the per-atom derivative drivers, the general Hessians and multipole_hessian (Q22)
+    WorkspaceArgs wa;
+    wa.natoms = 3;
+    wa.order = 2;
+    int64_t ea = 0;
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_MULTIPOLE_HESSIAN, orb, nullptr, &c, 1, 3, 2, nullptr, &ea) == BITE_OK);
+    CHECK(static_cast<std::size_t>(ea) == workspace_bytes(Workload::MultipoleHessian, s.orb, o, wa));
+    wa.aux = &s.aux;
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_COULOMB_4C_DERIV_JK, orb, aux, &c, 1, 3, 0, nullptr, &ea) == BITE_OK);
+    CHECK(static_cast<std::size_t>(ea) == workspace_bytes(Workload::Coulomb4cDerivJK, s.orb, o, wa));
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_COULOMB_DERIV_ATOMS_MO, orb, aux, &c, 1, 3, 0, nullptr, &ea) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_MO_ERI, orb, nullptr, &c, 1, 3, 0, nullptr, &ea) == BITE_ERR_INVALID_ARGUMENT);
+    // the bases made here carry no atoms: the Hessian / MO probes need them (invalid argument, not a crash)
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_HESSIAN_GENERAL, orb, aux, &c, 1, 3, 0, nullptr, &ea) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, 2, nullptr, nullptr) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    // overflow, huge ndens and an order outside 0..4 are errors (the bytes are left alone)
+    int64_t keep = -77;
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_MULTIPOLE_HESSIAN, orb, nullptr, &c, 1, INT64_MAX, 2, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, INT64_MAX, 2, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_COULOMB_4C_DERIV_JK, orb, aux, &c, INT64_MAX, 3, 0, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, 5, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, -1, nullptr, &keep) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(keep == -77);
+    CHECK(bite_workspace_bytes_atoms(BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS, orb, nullptr, &c, 1, 3, 4, nullptr, &keep) == BITE_OK);
+    CHECK(keep > 0);
+  }
 
   const std::size_t len = coulomb_3c(s.orb, s.aux, o).size();
   Vec ref(len), out(len);

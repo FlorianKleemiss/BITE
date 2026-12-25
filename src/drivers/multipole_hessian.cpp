@@ -51,6 +51,12 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
   drv::require_hessian_ptr(out, static_cast<size_t>(natom), what, "out");
   const size_t nmp = static_cast<size_t>(kernel::multipole_ncomp(order));
   const size_t n = basis.nbf(), ns = basis.nshell();
+  const drv::WorkspaceBudget budget(opt, "bite::multipole_hessian", [&] {
+    WorkspaceArgs wa;
+    wa.natoms = static_cast<size_t>(natom);
+    wa.order = order;
+    return drv::thread_need(Workload::MultipoleHessian, basis, opt, wa);
+  });
   const Angular ang = basis.angular();
   // work items: shell pairs i >= j in basis order (pairs on one atom only for order >= 2, see header)
   std::vector<std::pair<unsigned, unsigned>> items;
@@ -72,7 +78,7 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
     const size_t di = static_cast<size_t>(a.nfunc), dj = static_cast<size_t>(b.nfunc), blk = di * dj;
     const bool diag = i == j;
     std::vector<double>& w = st.w;
-    w.resize(blk);
+    st.fit(w, blk);
     bool nz = false;  // any weight != 0 (a NaN counts: it must not be skipped)
     for (size_t x = 0; x < di; ++x)
       for (size_t y = 0; y < dj; ++y) {
@@ -82,7 +88,7 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
         nz |= v != 0.0;
       }
     if (!nz) return false;
-    st.blk.resize(21 * nmp * blk);
+    st.fit(st.blk, 21 * nmp * blk);
     double* d2 = st.blk.data();
     kernel::multipole_hess(a, b, origin.data(), order, ang, st.ws, d2);
     for (size_t c = 0; c < nmp; ++c)
@@ -100,7 +106,7 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
   // (normalised: hi-atom block, lo-atom block, AB with rows on hi); the slots are added to the output in task order,
   // per component in parallel. Plan and sums depend on the problem only, so results are bit-identical for every
   // thread count; many small tasks keep every thread busy, memory is ntask 21 nmp doubles (a few MB).
-  constexpr size_t kTaskTarget = 2048, kSlotBudget = size_t{1} << 22;  // slot doubles at most (32 MiB)
+  constexpr size_t kTaskTarget = drv::kMultipoleTaskTarget, kSlotBudget = drv::kMultipoleSlotBudget;  // slot doubles at most (32 MiB)
   // natom <= 400: more atom pairs than kSlotBudget allows slots for are refused below anyway (and the key table stays small)
   // Small problems (total estimated cost below kMinCost, e.g. water, C15H32 at order 1: a few ms) are faster with the
   // fixed chunks (no planning, one parallel region); the choice depends on the problem only, never on the thread count.
@@ -146,7 +152,7 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
     drv::parallel_tasks(ntask, opt.nthreads, [&](size_t q, drv::ThreadState& st) {
       const size_t t = ord[q];
       double* s = slots.data() + t * nmp * 21;
-      st.buf.resize(21 * nmp);
+      st.fit(st.buf, 21 * nmp);
       double* h = st.buf.data();
       for (size_t u = tb[t]; u < tb[t + 1]; ++u) {
         const size_t it = perm[u];
@@ -272,6 +278,12 @@ void multipole_deriv_atoms(const Basis& basis, const std::array<double, 3>& orig
   std::sort(uat.begin(), uat.end());
   uat.erase(std::unique(uat.begin(), uat.end()), uat.end());
   const size_t U = uat.size();
+  const drv::WorkspaceBudget budget(opt, "bite::multipole_deriv_atoms", [&] {
+    WorkspaceArgs wa;
+    wa.natoms = U;
+    wa.order = order;
+    return drv::thread_need(Workload::NuclearDerivAtoms, basis, opt, wa);
+  });
   auto slot_of = [&](int atom) -> int {
     const auto it = std::lower_bound(uat.begin(), uat.end(), atom);
     return it != uat.end() && *it == atom ? static_cast<int>(it - uat.begin()) : -1;
@@ -305,10 +317,10 @@ void multipole_deriv_atoms(const Basis& basis, const std::array<double, 3>& orig
     const size_t di = static_cast<size_t>(a.nfunc), dj = static_cast<size_t>(b.nfunc), blk = di * dj;
     const size_t sb = 3 * nmp * blk;  // one listed atom: [x][c][f][f']
     const int ua = slot_of(a.atom), ub = slot_of(b.atom);
-    st.buf.assign(U * sb, 0.0);
+    st.fit_zero(st.buf, U * sb);
     double* X = st.buf.data();
     if (ua >= 0 || ub >= 0) {
-      st.blk.resize(2 * sb);
+      st.fit(st.blk, 2 * sb);
       double* d = st.blk.data();  // [A, B][3][ncomp][a][b]
       kernel::multipole_deriv(a, b, origin.data(), order, ang, st.ws, d);
       if (ua >= 0) {

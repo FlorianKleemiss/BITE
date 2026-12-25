@@ -162,7 +162,7 @@ struct ExecOptions {
   /// workspace_bytes() run on at most floor(cap / one thread's estimate) threads -- results are bit-identical for
   /// every thread count, so only the time changes -- and every thread starts from fresh scratch and holds at most
   /// cap / threads bytes; a cap below one thread's need throws workspace_limit_error before any work and before the
-  /// output is touched. Other drivers ignore it. C ABI: bite_set_workspace_bytes_max (not a bite_exec_options field).
+  /// output is touched. The drivers listed in docs/guide.md section 11.2 honour it, the others ignore it. C ABI: bite_set_workspace_bytes_max (not a bite_exec_options field).
   std::size_t workspace_bytes_max = 0;
 };
 
@@ -327,17 +327,32 @@ enum class Workload : int {
   Coulomb4cHessian = 5,     ///< coulomb_4c_hessian
   PointPotential = 6,       ///< point_potential, contract_point_potential, with or without a PointPotentialPlan;
                             ///< args.gradient: contract_point_potential_gradient too
-  AOValues = 7,             ///< ao_values from args.deriv (0..3), one call per thread
+  AOValues = 7,             ///< ao_values from args.deriv (0..4, #48), one call per thread
   MoEri = 8,                ///< mo_eri and mo_eri_half with args.nmo = {nmo1, nmo2, nmo3, nmo4}
+  // 9 is the C-only B_TENSOR_Q_SLICE (BITE_WORKLOAD_B_TENSOR_Q_SLICE)
+  NuclearDerivAtoms = 10,   ///< nuclear_deriv_atoms, multipole_deriv_atoms (args.order), pnucp_deriv_atoms, pnucp_gradient
+                            ///< (args.natoms listed atoms)
+  CoulombDerivAtoms = 11,   ///< coulomb_3c_deriv_atoms_density / _coefficients (args.aux, args.ndens densities or vectors,
+                            ///< args.natoms); without args.aux: coulomb_2c_deriv_atoms of orb as auxiliary basis
+  CoulombDerivAtomsMo = 12, ///< coulomb_3c_deriv_atoms_mo / _half (args.aux, args.natoms, args.nmo = {nmo1, nmo2}; _half:
+                            ///< nmo1 = 0 means nbf); the per-call blocks batch to fit the cap
+  Coulomb4cDerivJK = 13,    ///< coulomb_4c_deriv_jk (args.ndens, args.natoms; both J and K); the accumulator window
+                            ///< batches to fit the cap
+  HessianGeneral = 14,      ///< coulomb_3c_hessian_general / _lowrank (args.aux; args.ndens = rank of _lowrank), args.natoms
+                            ///< = natom of the Hessian; without args.aux: coulomb_2c_hessian_general of orb as auxiliary basis
+  MultipoleHessian = 15,    ///< multipole_hessian (args.order, args.natoms = natom)
 };
 
 struct WorkspaceArgs {
   const Basis* aux = nullptr;           ///< auxiliary basis (ThreeCenter, ContractThreeCenter; optional for the engines)
   std::size_t ndens = 1;                ///< densities / coefficient vectors (BuildJK, ContractThreeCenter, PointPotential)
-  int deriv = 0;                        ///< AOValues: derivative order 0..3
+  int deriv = 0;                        ///< AOValues: derivative order 0..4
   bool gradient = false;                ///< PointPotential: also the gradient driver
   bool q_slice = false;                 ///< ThreeCenter: the Q-slice DensityFitter::b_tensor_pairs (its batch buffers)
   std::array<std::size_t, 4> nmo{};     ///< MoEri: columns of c1..c4 (mo_eri_half: nmo1 = 0)
+  std::size_t natoms = 1;               ///< listed atoms (the per-atom derivative drivers, Coulomb4cDerivJK) or natom
+                                        ///< (HessianGeneral, MultipoleHessian)
+  int order = 2;                        ///< NuclearDerivAtoms, MultipoleHessian: multipole order 0..4
 };
 
 /// Estimate (bytes) of the per-thread scratch of `what` for orb (and args), summed over resolve(opt.nthreads)
@@ -354,8 +369,10 @@ struct WorkspaceArgs {
 /// functions, about a second for g, and with i functions (cc-pV6Z) up to about 30 s for Coulomb4cHessian, 5 s for
 /// MoEri, 2 s for BuildJK. workspace_bytes_max is honoured by BuildJK, ThreeCenter (args.q_slice for the Q-slice
 /// b_tensor_pairs, which adds 4 x (2^17 + one pair block of naux) doubles per thread for its batch buffers),
-/// ContractThreeCenter (Coulomb metric), Coulomb4cHessian, PointPotential (not the Hessians) and MoEri; not the general-weight
-/// Hessians (coulomb_3c_hessian_general), coulomb_4c_deriv_jk and the per-atom derivative drivers. Throws
+/// ContractThreeCenter (Coulomb metric), Coulomb4cHessian, PointPotential (not the Hessians), MoEri and, with their own
+/// workloads, the per-atom derivative drivers (#45, #49, #51, i51b), the general / low-rank Hessians (#50) and
+/// multipole_hessian. For these the estimate also counts ThreadNeed::shared, the fixed per-call buffers of the
+/// driver's plan (Hessian chunk accumulators, multipole_hessian slots, one batch unit), once (not per thread). Throws
 /// std::invalid_argument for a missing args.aux where it is required, a bad deriv or workload.
 std::size_t workspace_bytes(Workload what, const Basis& orb, const ExecOptions& opt = {}, const WorkspaceArgs& args = {});
 

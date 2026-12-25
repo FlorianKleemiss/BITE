@@ -225,6 +225,13 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
   check_out_null(D, ndens * n * n, where, "D");
   if (total == 0) return;
   check_out_null(out, total, where, "out");
+  const drv::WorkspaceBudget budget(opt, where, [&] {
+    WorkspaceArgs wa;
+    wa.aux = &aux;
+    wa.ndens = ndens;
+    wa.natoms = S.size();
+    return drv::thread_need(Workload::CoulombDerivAtoms, orb, opt, wa);
+  });
   std::fill(out, out + total, 0.0);
   if (n == 0) return;
 
@@ -272,7 +279,10 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
     return drv::shell_cost(aux.shell(x)) > drv::shell_cost(aux.shell(y));
   });
 
-  constexpr double phase_doubles = 32.0 * 1024 * 1024;  // 256 MiB of pair data per phase (at least one pair)
+  // 256 MiB of pair data per phase (at least one pair); under a workspace cap what the cap leaves beyond the estimate
+  const size_t phase_bytes = drv::budget_batch_bytes(size_t{256} << 20, 0);
+  budget.reserve(phase_bytes);  // the team is cut to what the cap holds beside the phase
+  const double phase_doubles = static_cast<double>(phase_bytes) / 8.0;
   std::vector<kernel::DerivPair> pd;
   for (size_t p0 = 0; p0 < np;) {
     // phase [p0, p1): pairs with nonzero weights
@@ -309,7 +319,7 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
         const ShellView sc = aux.shell(k);
         const int uc = su.auxslot[k];
         const size_t dk = static_cast<size_t>(sc.nfunc), off = sc.offset;
-        st.ibuf.resize(ndens);
+        st.fit(st.ibuf, ndens);
         std::uint32_t* keep = st.ibuf.data();
         for (size_t q = 0; q < nph; ++q) {
           const size_t p = p0 + q;
@@ -329,7 +339,7 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
           if (!any) continue;
           const size_t b3 = 3 * ndens * dk;
           const bool wA = mask & kernel::kDerivA, wC = mask & kernel::kDerivC;
-          st.blk.resize((wA && wC ? 2 : 1) * b3);
+          st.fit(st.blk, (wA && wC ? 2 : 1) * b3);
           kernel::coulomb_3c_deriv(pd[q], aux1.d[k], opt.omega, mask, st.ws, st.blk.data());
           const double* bA = wA ? st.blk.data() : nullptr;  // [x][d][f]
           const double* bC = wC ? st.blk.data() + (wA ? b3 : 0) : nullptr;
@@ -371,6 +381,13 @@ void coulomb_3c_deriv_atoms_coefficients(const Basis& orb, const Basis& aux, siz
   check_out_null(c, nvec * m, where, "c");
   if (total == 0) return;
   check_out_null(out, total, where, "out");
+  const drv::WorkspaceBudget budget(opt, where, [&] {
+    WorkspaceArgs wa;
+    wa.aux = &aux;
+    wa.ndens = nvec;
+    wa.natoms = U;
+    return drv::thread_need(Workload::CoulombDerivAtoms, orb, opt, wa);
+  });
   const Angular ang = orb.angular();
   const Setup3c su(orb, aux, S, opt, drv::all_finite(c, nvec * m));
   // index of every pair i >= j in su.pairs (-1: not relevant, zero blocks)
@@ -410,7 +427,7 @@ void coulomb_3c_deriv_atoms_coefficients(const Basis& orb, const Basis& aux, siz
     const size_t di = static_cast<size_t>(a.nfunc), dj = static_cast<size_t>(b.nfunc), drow = di * dj;
     const size_t xlen = 3 * drow;
     // X[v][u][x][r]
-    st.buf.assign(nvec * U * xlen, 0.0);
+    st.fit_zero(st.buf, nvec * U * xlen);
     double* X = st.buf.data();
     const long pl = pidx[i * (i + 1) / 2 + j];
     if (pl >= 0) {
@@ -419,10 +436,10 @@ void coulomb_3c_deriv_atoms_coefficients(const Basis& orb, const Basis& aux, siz
       Workspace::Scope scope(st.pair_ws);
       kernel::DerivPair pd{};
       bool have = false;
-      st.tmp.resize(2 * nvec * xlen);
+      st.fit(st.tmp, 2 * nvec * xlen);
       double* gA = st.tmp.data();
       double* gC = gA + nvec * xlen;
-      st.ibuf.resize(nvec);
+      st.fit(st.ibuf, nvec);
       std::uint32_t* keep = st.ibuf.data();
       for (size_t k = 0; k < aux.nshell(); ++k) {
         const ShellView sc = aux.shell(k);
@@ -490,6 +507,12 @@ void coulomb_2c_deriv_atoms(const Basis& aux, size_t nvec, const double* c, std:
   check_out_null(c, nvec * m, where, "c");
   if (total == 0) return;
   check_out_null(out, total, where, "out");
+  const drv::WorkspaceBudget budget(opt, where, [&] {
+    WorkspaceArgs wa;  // no auxiliary basis: aux itself is the basis of the estimate
+    wa.ndens = nvec;
+    wa.natoms = U;
+    return drv::thread_need(Workload::CoulombDerivAtoms, aux, opt, wa);
+  });
   std::vector<int> slot(ns);
   for (size_t k = 0; k < ns; ++k) slot[k] = S.slot(aux.shell(k).atom);
   const AuxData one(aux, opt.nthreads);
@@ -502,9 +525,9 @@ void coulomb_2c_deriv_atoms(const Basis& aux, size_t nvec, const double* c, std:
     const size_t i = order[t];
     const ShellView si = aux.shell(i);
     const size_t di = static_cast<size_t>(si.nfunc), xlen = 3 * di;
-    st.buf.assign(nvec * U * xlen, 0.0);
+    st.fit_zero(st.buf, nvec * U * xlen);
     double* X = st.buf.data();  // [v][u][x][p]
-    st.tmp.resize(nvec * xlen);
+    st.fit(st.tmp, nvec * xlen);
     double* s = st.tmp.data();
     const int ui = slot[i];
     for (size_t j = 0; j < ns; ++j) {
@@ -512,7 +535,7 @@ void coulomb_2c_deriv_atoms(const Basis& aux, size_t nvec, const double* c, std:
       const int uj = slot[j];
       if (sj.atom == si.atom || (ui < 0 && uj < 0)) continue;  // one atom: zero total derivative (Q = -P)
       const size_t dj = static_cast<size_t>(sj.nfunc), blk = di * dj;
-      st.blk.resize(6 * blk);
+      st.fit(st.blk, 6 * blk);
       kernel::coulomb_2c_deriv(one.d[i], one.d[j], opt.omega, st.ws, st.blk.data());
       const double* dA = st.blk.data();  // [3][di][dj], d/dP
       for (size_t v = 0; v < nvec; ++v) {
@@ -694,6 +717,13 @@ void deriv_atoms_mo(const Basis& orb, const Basis& aux, MOSide c1, MOSide c2, st
     la::blas_int(n, m, (std::string(where) + ": nbf * naux").c_str());
     la::blas_int(n1, n, (std::string(where) + ": nmo1 * nbf").c_str());
   }
+  const drv::WorkspaceBudget budget(opt, where, [&] {
+    WorkspaceArgs wa;
+    wa.aux = &aux;
+    wa.natoms = S.size();
+    wa.nmo = {ident ? 0 : c1.nmo, c2.nmo, 0, 0};
+    return drv::thread_need(Workload::CoulombDerivAtomsMo, orb, opt, wa);
+  });
   if (blk == 0 || n == 0) {  // nothing to compute: zero blocks
     if (!sink) {
       std::fill(out, out + K * blk, 0.0);
@@ -721,7 +751,11 @@ void deriv_atoms_mo(const Basis& orb, const Basis& aux, MOSide c1, MOSide c2, st
     bounds = coulomb_3c_deriv_bounds(orb, all, aux, opt);
   }
   const AuxData aux1(aux, nt);
-  const double cap = static_cast<double>(std::max<size_t>(opt.buffer_bytes, 1));
+  // work buffers: opt.buffer_bytes; under a workspace cap what it leaves beyond the estimate (half for the blocks, half
+  // for the pair-data phases), at least the smallest block
+  const size_t cap_bytes = std::max<size_t>(drv::budget_batch_bytes(opt.buffer_bytes, 0, 0.5), 1);
+  budget.reserve(cap_bytes + drv::budget_batch_bytes(size_t{256} << 20, 0, 0.5));  // blocks + phases
+  const double cap = static_cast<double>(cap_bytes);
   std::vector<size_t> korder_all(nk);
   for (size_t k = 0; k < nk; ++k) korder_all[k] = k;
 
@@ -801,7 +835,7 @@ void deriv_atoms_mo(const Basis& orb, const Basis& aux, MOSide c1, MOSide c2, st
       return (!p.same && (p.ua >= 0 || p.ub >= 0)) ? unsigned{kernel::kPairNeedA} : unsigned{kernel::kPairNeedBase};
     };
     // pair-data phases (at most about 256 MiB each); a single phase is built once for all column blocks
-    constexpr double phase_doubles = 32.0 * 1024 * 1024;
+    const double phase_doubles = static_cast<double>(drv::budget_batch_bytes(size_t{256} << 20, 0, 0.5)) / 8.0;
     std::vector<size_t> phase{0};
     {
       double est = 0.0;
@@ -923,7 +957,7 @@ void deriv_atoms_mo(const Basis& orb, const Basis& aux, MOSide c1, MOSide c2, st
             if (tau > 0.0 && bounds(pr.g, k) * pr.w < tau) continue;
             const size_t di = static_cast<size_t>(a.nfunc), dj = static_cast<size_t>(b.nfunc), b3 = 3 * di * dj * dk;
             const bool wA = mask & kernel::kDerivA, wC = mask & kernel::kDerivC;
-            st.blk.resize((wA && wC ? 2 : 1) * b3);
+            st.fit(st.blk, (wA && wC ? 2 : 1) * b3);
             kernel::coulomb_3c_deriv(pd[q], aux1.d[k], opt.omega, mask, st.ws, st.blk.data());
             const double* bA = wA ? st.blk.data() : nullptr;  // [x][a][b][f]
             const double* bC = wC ? st.blk.data() + (wA ? b3 : 0) : nullptr;
