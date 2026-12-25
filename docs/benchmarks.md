@@ -3329,3 +3329,13 @@ def2-SVP + jkfit at 16 threads (peak RSS of the call, outputs included): `coulom
 estimate (4.2 -> 30.6 s, results identical), `coulomb_3c_deriv_atoms_mo` 8 atoms x 20 x 20 MOs 1917 -> 103 MB at the
 estimate (0.70 -> 11.4 s, rounding-level deviation), `_half` 2824 -> 1073 MB, `coulomb_3c_deriv_atoms_density` retained
 scratch 90 -> 16 MB; the others are dominated by their output.
+
+## AKL005, 2026-12-25: `coulomb_4c_hessian` rigid-shift view for quartets with both pairs on one atom (W52 Q36, accuracy fix)
+Accuracy fix (G2: (aa|bb) quartets lost up to eps x the largest exponent, see `implementation.md` part 2, section 5.6); a
+pair on one atom now builds only its plain data and the 6-component view r2, and such quartets contract 6 instead of
+21 components. `ab.sh w52-int-w9 w52-q36-hess4c-acc scf --filter "hess4c dusk" --threads 16 --n 10 --quick` against
+81e582c (shared node AKL005, Xeon Platinum 8160, `bench/20261225-202514-q36-hess4c`), new / old with 95 % interval:
+heptane def2-SVP 1 t 0.993 [0.935, 1.055], 16 t 0.996 [0.935, 1.061]; decane def2-SVP 1 t 0.996 [0.942, 1.053], 16 t
+0.987 [0.940, 1.036]; propane 1 t 0.986 [0.933, 1.043]: no difference. Result hashes identical over the 10 rounds and for
+1 and 16 threads; they differ from the old code by the removed rounding only (largest deviation on synthetic molecules
+with exponents up to 2e5: 6.1e-13 of max|H|; with the (aa|bb) quartets left out both codes are memcmp-identical).
