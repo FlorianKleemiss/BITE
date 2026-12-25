@@ -372,7 +372,10 @@ coefficient maximum is below the threshold; each skipped block changes an elemen
 A NaN or infinity in the density, coefficients or point factors of such a driver is not screened away: a call whose
 input has a non-finite entry runs unscreened (as `Screening::off()`), so the value reaches the output as in an unscreened
 call (`build_jk`, `StoredJK::contract`, `coulomb_4c_gradient/_hessian/_deriv_jk`, `contract_3c_*`,
-`coulomb_3c_deriv_atoms_*` including `_mo` / `_half`, `contract_point_potential*`; finite input is unchanged bit for bit). Exceptions that no
+`coulomb_3c_deriv_atoms_*` including `_mo` / `_half`, `contract_point_potential*`, `coulomb_3c_gradient`, `coulomb_3c_hessian`; finite input is unchanged bit for bit). The
+one-electron drivers (`nuclear_gradient/_hessian`, `multipole_hessian`, `ecp_hessian`) skip a shell-pair block only when
+every weight is exactly zero; a NaN weight is not zero and is never skipped (`std::max` ignores a NaN, so a block
+maximum could not be used for that test). Exceptions that no
 screening change can reach: a `StoredJK` holds only the quartets that survived Schwarz screening at `create()`, and
 `contract_point_potential` with non-finite *coordinates* uses the per-point rule (issue #47).
 

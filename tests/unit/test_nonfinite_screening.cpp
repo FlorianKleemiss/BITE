@@ -215,3 +215,47 @@ TEST_CASE("non-finite MO coefficients are not screened away (Q14): coulomb_3c_de
     }
   }
 }
+
+TEST_CASE("non-finite D / c are not lost by the remaining drivers (Q16): nuclear / multipole / 3c gradient and hessian") {
+  const Fixture fx;
+  const std::size_t n = fx.n, m = fx.m;
+  const std::vector<PointCharge> ch{{1.0, {0.5, 0.2, 3.0}}, {-0.7, {9.0, 0.0, 1.0}}};
+  const std::vector<int> ca{-1, -1};
+  Vec c(m);
+  for (std::size_t i = 0; i < m; ++i) c[i] = 0.1 * std::sin(1.0 + double(i));
+  for (double bad : kBad) {
+    // (0, 0) is a 1 x 1 shell block (O 1s): a NaN filling a whole block used to be dropped by the "block max == 0" test
+    for (std::size_t pos : {std::size_t(0), n - 1, std::size_t(2) * n + 9}) {
+      Vec D = random_density(fx.orb, 11);
+      D[pos < n ? pos * n + pos : pos] = bad;
+      for (double tau : {1e-8, 1e-12}) {
+        INFO("bad = " << bad << " pos = " << pos << " tau = " << tau);
+        const ExecOptions s = screened(tau), u = unscreened();
+        auto same = [&](const Vec& a, const Vec& r) {
+          CHECK(bit_equal(a, r));
+          CHECK(has_nonfinite(r));
+        };
+        same(nuclear_gradient(fx.orb, ch, D, ca, s), nuclear_gradient(fx.orb, ch, D, ca, u));
+        same(nuclear_hessian(fx.orb, ch, D, ca, s), nuclear_hessian(fx.orb, ch, D, ca, u));
+        same(multipole_hessian(fx.orb, {0.1, 0.2, 0.3}, 2, D, s), multipole_hessian(fx.orb, {0.1, 0.2, 0.3}, 2, D, u));
+        same(coulomb_3c_gradient(fx.orb, fx.aux, D, c, s), coulomb_3c_gradient(fx.orb, fx.aux, D, c, u));
+        same(coulomb_3c_hessian(fx.orb, fx.aux, D, c, s), coulomb_3c_hessian(fx.orb, fx.aux, D, c, u));
+      }
+    }
+    const Vec D = random_density(fx.orb, 11);
+    for (std::size_t ci : {std::size_t(0), m / 2, m - 1}) {
+      Vec cb = c;
+      cb[ci] = bad;
+      for (double tau : {1e-8, 1e-12}) {
+        INFO("bad c = " << bad << " at " << ci << " tau = " << tau);
+        const ExecOptions s = screened(tau), u = unscreened();
+        const Vec a = coulomb_3c_hessian(fx.orb, fx.aux, D, cb, s), r = coulomb_3c_hessian(fx.orb, fx.aux, D, cb, u);
+        CHECK(bit_equal(a, r));
+        CHECK(has_nonfinite(r));
+        const Vec ag = coulomb_3c_gradient(fx.orb, fx.aux, D, cb, s), rg = coulomb_3c_gradient(fx.orb, fx.aux, D, cb, u);
+        CHECK(bit_equal(ag, rg));
+        CHECK(has_nonfinite(rg));
+      }
+    }
+  }
+}

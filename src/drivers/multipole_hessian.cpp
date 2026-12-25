@@ -73,15 +73,15 @@ void multipole_hessian(const Basis& basis, const std::array<double, 3>& origin, 
     const bool diag = i == j;
     std::vector<double>& w = st.w;
     w.resize(blk);
-    double wmax = 0.0;
+    bool nz = false;  // any weight != 0 (a NaN counts: it must not be skipped)
     for (size_t x = 0; x < di; ++x)
       for (size_t y = 0; y < dj; ++y) {
         const size_t mu = a.offset + x, nu = b.offset + y;
         const double v = diag ? D[mu * n + nu] : D[mu * n + nu] + D[nu * n + mu];
         w[x * dj + y] = v;
-        wmax = std::max(wmax, std::abs(v));
+        nz |= v != 0.0;
       }
-    if (wmax == 0.0) return false;
+    if (!nz) return false;
     st.blk.resize(21 * nmp * blk);
     double* d2 = st.blk.data();
     kernel::multipole_hess(a, b, origin.data(), order, ang, st.ws, d2);
