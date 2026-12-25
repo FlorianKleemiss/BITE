@@ -313,6 +313,44 @@ ShellPairData build_view(const ShellPairData& B, const ShellView& a, const Shell
   return v;
 }
 
+// Rigid-shift view (kHessNeedR2): r2[k][h + e_x + e_y][comp xy] = E[k][h] for h in box(L), zero elsewhere. A rigid
+// shift d of both centres moves P by d with E unchanged, and d/dP_x Lambda_h = Lambda_{h + e_x} in the convention of
+// E (the sum of the A and B rules of hess_3c.hpp telescopes to this shift), so no product of exponents appears.
+ShellPairData build_rigid2(const ShellPairData& B, Workspace& ws, bool cm) {
+  const int L = B.L, Lo = L + 2, nh = md::nherm(Lo), nr = B.nrows, nrp = round4(6 * nr), npp = B.nprim;
+  double* E = ws.alloc(sz(npp) * sz(nh) * sz(nrp) + 1);
+  ShellPairData v = B;
+  v.L = Lo;
+  v.nherm = nh;
+  v.nrows = 6 * nr;
+  v.nrows_pad = nrp;
+  v.E = E;
+  v.E1 = nullptr;
+  v.e1_size = 0;
+  v.nfp = 0;
+  v.Eu = nullptr;
+  v.wc = nullptr;
+  if (npp == 0) return v;
+  std::memset(E, 0, sz(npp) * sz(nh) * sz(nrp) * sizeof(double));
+  for (int k = 0; k < npp; ++k)
+    for (int t = 0; t <= L; ++t)
+      for (int u = 0; u <= L - t; ++u)
+        for (int w = 0; w <= L - t - u; ++w) {
+          const double* src = B.E + (sz(k) * sz(B.nherm) + sz(md::box_index(L, t, u, w))) * sz(B.nrows_pad);
+          for (int e = 0; e < 6; ++e) {
+            int s[3] = {t, u, w};
+            ++s[kHessComp[e][0]];
+            ++s[kHessComp[e][1]];
+            double* dst = E + (sz(k) * sz(nh) + sz(md::box_index(Lo, s[0], s[1], s[2]))) * sz(nrp);
+            if (cm)
+              for (int r = 0; r < nr; ++r) dst[sz(r) * 6 + sz(e)] = src[r];
+            else
+              std::memcpy(dst + sz(e) * sz(nr), src, sz(nr) * sizeof(double));
+          }
+        }
+  return v;
+}
+
 }  // namespace
 
 HessPair make_hess_pair(const ShellView& a, const ShellView& b, Angular ang, unsigned need, Workspace& ws) {
@@ -323,7 +361,7 @@ HessPair make_hess_pair(const ShellView& a, const ShellView& b, Angular ang, uns
   p.a = a;
   p.b = b;
   p.base = make_shell_pair_data(a, b, ang, ws);
-  p.built = need & (kHessNeedAll | kHessNeedD1 | kHessNeedD2);
+  p.built = need & (kHessNeedAll | kHessNeedD1 | kHessNeedD2 | kHessNeedR2);
   const bool cm = (need & kHessCompMinor) != 0;
   p.comp_minor = cm;
   if (need & kHessNeedA) p.da = build_view(p.base, a, b, ang, kSetA, ws, cm);
@@ -333,6 +371,7 @@ HessPair make_hess_pair(const ShellView& a, const ShellView& b, Angular ang, uns
   if (need & kHessNeedBB) p.dbb = build_view(p.base, a, b, ang, kSetBB, ws, cm);
   if (need & kHessNeedD1) p.d1 = build_view(p.base, a, b, ang, kSetD1, ws, cm);
   if (need & kHessNeedD2) p.d2 = build_view(p.base, a, b, ang, kSetD2, ws, cm);
+  if (need & kHessNeedR2) p.r2 = build_rigid2(p.base, ws, cm);
   return p;
 }
 

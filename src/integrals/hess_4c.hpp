@@ -11,7 +11,8 @@
 // always true for l <= 8).
 //
 // The density-contracted driver (coulomb_4c_hessian, src/drivers/jk_hessian.cpp) uses the same blocks with ket views
-// da / daa where one ket centre is enough, and translational invariance for the fourth centre, through
+// da / daa where one ket centre is enough, the rigid-shift view r2 when both pairs sit on one atom each (kHessNeedR2,
+// hess_3c.hpp), and translational invariance for the fourth centre, through
 // contract_coulomb_4c_hess (hess_4c_contract.cpp): all blocks of a quartet in one call, one R evaluation per
 // primitive quartet, the weights taken into one pair's Hermite expansion before the other (no integral block formed).
 #pragma once

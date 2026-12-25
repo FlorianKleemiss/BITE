@@ -3473,3 +3473,13 @@ All `build_jk` J / K hashes are identical old vs new and 1 vs 16 threads. At 16 
 `eri4c highl`, best of 3, `bench/q31-t4`): geometric mean 1.014 over 215 classes, per-class scatter 0.89-1.39 with
 single quartets of up to 50 ms; no `ab.sh` evidence either way.
 
+
+## AKL005, 2026-12-25: `coulomb_4c_hessian` rigid-shift view for quartets with both pairs on one atom (W52 Q36, accuracy fix)
+Accuracy fix (G2: (aa|bb) quartets lost up to eps x the largest exponent, see `implementation.md` part 2, section 5.6); a
+pair on one atom now builds only its plain data and the 6-component view r2, and such quartets contract 6 instead of
+21 components. `ab.sh w52-int-w9 w52-q36-hess4c-acc scf --filter "hess4c dusk" --threads 16 --n 10 --quick` against
+81e582c (shared node AKL005, Xeon Platinum 8160, `bench/20261225-202514-q36-hess4c`), new / old with 95 % interval:
+heptane def2-SVP 1 t 0.993 [0.935, 1.055], 16 t 0.996 [0.935, 1.061]; decane def2-SVP 1 t 0.996 [0.942, 1.053], 16 t
+0.987 [0.940, 1.036]; propane 1 t 0.986 [0.933, 1.043]: no difference. Result hashes identical over the 10 rounds and for
+1 and 16 threads; they differ from the old code by the removed rounding only (largest deviation on synthetic molecules
+with exponents up to 2e5: 6.1e-13 of max|H|; with the (aa|bb) quartets left out both codes are memcmp-identical).
