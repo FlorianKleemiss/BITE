@@ -3350,3 +3350,24 @@ heavily contracted basis (J, 75 s -> over 100 s), against 0.81, 0.97, 0.6 and 0.
 (8 sum nprim nherm bytes) are bounded by 512 MiB (`kJEngineMaxHermite`, else no J-engine) and counted once in
 workspace_bytes(BuildJK) (ThreadNeed::shared, the field of Q22; on this branch the budget does not yet take it off
 the cap, Q22 does); with ndens > 1 the estimate no longer probes the J-engine path, as in w8.
+
+Reviewer harness again (head node, 8 threads, best of 3, w8 / 611627f): J nd 1 1.158 -> 0.953 s; nd 4 1.350 / 1.309,
+nd 12 1.974 / 1.932, nd 69 3.758 / 3.403 s; J + K nd 1 2.544 / 2.426, nd 4 3.397 / 3.262, nd 12 5.868 / 5.613, nd 69
+11.90 / 12.41 s; for nd > 1 the J hashes equal w8's (the AO path), RSS J + K nd 12 336 / 335 MiB, nd 69 2547 / 2548
+MiB (was 826 and 4577 MiB with the J-engine).
+
+`ab.sh` (b6e5d9e / 4176e83 + the same bench commit, decane def2-SVP, the first k of the 69 trial densities of the
+`build_jk multi` cases, threshold 1e-12; new / old [95 %]; last column the process peak RSS after the case, old ->
+new MiB):
+
+| case | nd 1 | nd 4 | nd 12 | nd 69 | RSS nd 12 / nd 69 |
+|---|---|---|---|---|---|
+| J 16 t (`bench/20261225-201432-r30-dec-j-16t`, n 10) | 0.645 [0.623, 0.667] | 0.958 [0.906, 1.013] | 0.966 [0.907, 1.029] | 1.000 [0.953, 1.050] | 453 -> 456 / 2294 -> 2199 |
+| J + K 16 t (`-213738-r30-dec-jk-16t`, n 10) | 0.943 [0.904, 0.984] | 0.933 [0.893, 0.974] | 0.945 [0.916, 0.975] | 0.981 [0.961, 1.001] | 635 -> 598 / 3405 -> 2996 |
+| J 1 t (`-214141-r30-dec-j-1t`, n 10) | 0.712 [0.704, 0.720] | 0.990 [0.958, 1.022] | 0.987 [0.960, 1.015] | 0.986 [0.956, 1.018] | 193 -> 193 / 287 -> 289 |
+| J + K 1 t (`-214946-r30-dec-jk-1t`, n 9, 2 h limit) | 0.981 [0.953, 1.009] | 0.983 [0.946, 1.023] | 0.999 [0.970, 1.028] | 0.978 [0.954, 1.002] | 193 -> 196 / 405 -> 407 |
+
+No case is slower. J + K of decane takes the old path at every nd (share below 0.3), and its J and K hashes equal
+the old build's, so the 16 t J + K "faster" verdicts (0.93-0.95) come from the shared node, not the code. Nodes AKL005
+/ 006, loads 16-70. gly15 was not rerun with the nd scan: its single-density J + K (0.844) is above.
+
