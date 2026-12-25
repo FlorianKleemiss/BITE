@@ -55,7 +55,7 @@ namespace {
 void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D, const double* c, int natom,
                              double* out, const ExecOptions& opt, detail::Hess3cCount* count) {
   const char* what = "coulomb_3c_hessian";
-  drv::check_omega(opt.omega, "bite::coulomb_3c_hessian");
+  drv::check_exec(opt, "bite::coulomb_3c_hessian");
   if (orb.angular() != aux.angular()) drv::hessian_arg_error(what, "orb and aux must have the same Angular type");
   drv::check_hessian_shells(orb, natom, what, "orbital ");
   drv::check_hessian_shells(aux, natom, what, "auxiliary ");

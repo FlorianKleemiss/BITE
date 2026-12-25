@@ -3,16 +3,21 @@
 // For every driver with a density-dependent screening: a screened call with a NaN (or infinity) in the density
 // (or coefficients / factors) is bit-identical to Screening::off, and that result does contain a NaN / infinity
 // (so the test is not vacuous). Finite inputs are covered by the existing screening tests.
+// XREV_W8: the low-rank 3c Hessian on its general route (rank >= 10, F3), ri_jk_gradient with a non-finite density (NaN
+// result instead of a backend-dependent exception, F4) and the NaN threshold of the C++ 3c Hessians (F5).
 #include <doctest.h>
 
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "common/contracted.hpp"
 #include "common/molecules.hpp"
 #include "bite/bite.hpp"
+#include "bite/density_fitting.hpp"
+#include "bite/hessians.hpp"
 
 using namespace bite;
 using namespace bite::testing;
@@ -258,4 +263,59 @@ TEST_CASE("non-finite D / c are not lost by the remaining drivers (Q16): nuclear
       }
     }
   }
+}
+
+TEST_CASE("non-finite factors are not lost by coulomb_3c_hessian_lowrank (XREV_W8 F3): fused and general routes") {
+  const Fixture fx;
+  const std::size_t n = fx.n, m = fx.m;
+  for (double bad : kBad)
+    for (std::size_t rank : {std::size_t(3), std::size_t(12)})  // 12: the general route with the factor-maxima bound
+      for (double a0 : {0.0, 0.05}) {
+        // a column that is zero except the bad entry: its shell maxima used to be 0, the bound 0, every pair skipped
+        Vec a(n * rank, a0), b(n * rank, 0.05), c(m * rank, 0.01);
+        a[(n / 2) * rank + 1] = bad;
+        for (double tau : {1e-8, 1e-12}) {
+          INFO("bad = " << bad << " rank = " << rank << " a0 = " << a0 << " tau = " << tau);
+          const Vec h = coulomb_3c_hessian_lowrank(fx.orb, fx.aux, a, b, c, rank, screened(tau));
+          const Vec r = coulomb_3c_hessian_lowrank(fx.orb, fx.aux, a, b, c, rank, unscreened());
+          CHECK(bit_equal(h, r));
+          CHECK(has_nonfinite(r));
+        }
+      }
+}
+
+TEST_CASE("ri_jk_gradient with a non-finite density: NaN result, no error, in every build (XREV_W8 F4)") {
+  const Fixture fx;
+  const DensityFitter fit(fx.aux);
+  const std::size_t n = fx.n;
+  const std::vector<double> cj{0.5}, ck{-0.25}, cj0{}, ck_only{-0.25};
+  for (double bad : kBad)
+    for (std::size_t pos : {std::size_t(0), n * n - 1, std::size_t(3) * n + 5}) {
+      Vec D = random_density(fx.orb, 11);
+      D[pos] = bad;
+      INFO("bad = " << bad << " pos = " << pos);
+      for (const ExecOptions& o : {screened(1e-10), unscreened()}) {
+        Vec g;
+        CHECK_NOTHROW(g = ri_jk_gradient(fx.orb, fit, D, cj, ck, o));
+        CHECK(g.size() == 3 * 6);
+        CHECK(has_nonfinite(g));
+        CHECK_NOTHROW(g = ri_jk_gradient(fx.orb, fit, D, cj0, ck_only, o));
+        CHECK(has_nonfinite(g));
+      }
+    }
+}
+
+TEST_CASE("NaN screening threshold: the C++ 3c Hessians reject it as every screening driver (XREV_W8 F5, Q19)") {
+  const Fixture fx;
+  const std::size_t n = fx.n, m = fx.m, rank = 2;
+  const Vec D = random_density(fx.orb, 11);
+  Vec c(m, 0.1), G(n * n * m, 0.01), a(n * rank, 0.1), b(n * rank, 0.2), cr(m * rank, 0.01);
+  ExecOptions o = screened(std::numeric_limits<double>::quiet_NaN());
+  CHECK_THROWS_AS(coulomb_3c_hessian(fx.orb, fx.aux, D, c, o), std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_hessian_general(fx.orb, fx.aux, G, o), std::invalid_argument);
+  CHECK_THROWS_AS(coulomb_3c_hessian_lowrank(fx.orb, fx.aux, a, b, cr, rank, o), std::invalid_argument);
+  // screening disabled: the threshold is not read (as in the other drivers)
+  o.screening.enabled = false;
+  CHECK_NOTHROW((void)coulomb_3c_hessian(fx.orb, fx.aux, D, c, o));
+  CHECK_NOTHROW((void)coulomb_3c_hessian_lowrank(fx.orb, fx.aux, a, b, cr, rank, o));
 }

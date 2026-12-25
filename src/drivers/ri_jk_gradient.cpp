@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -119,6 +120,13 @@ void ri_jk_gradient(const Basis& orb, const DensityFitter& fit, std::size_t nter
     for (size_t k = 0; k < nterm; ++k) {
       if (ck[k] == 0.0) continue;
       const double* Dk = D + k * nn;
+      // A NaN or inf in an exchange density has no eigen-decomposition (LAPACK rejects it, the built-in eigh fails):
+      // the result is NaN, without an error, in every build (docs/robustness.md section 3; XREV_W8 F4: it threw
+      // std::invalid_argument with MKL and std::runtime_error without a BLAS). Finite densities: unchanged.
+      if (!drv::all_finite(Dk, nn)) {
+        std::fill(out, out + ng, std::numeric_limits<double>::quiet_NaN());
+        return;
+      }
       for (size_t a = 0; a < n; ++a)
         for (size_t b = 0; b < n; ++b) A[a * n + b] = 0.5 * (Dk[a * n + b] + Dk[b * n + a]);
       // shortcut: single-threaded eigen-decomposition (n^3, small next to the derivative passes; keeps the

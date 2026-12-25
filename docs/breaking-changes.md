@@ -20,6 +20,25 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ---
 
+## W52 q29 (cross-review fixes, branch claude/w52-q29-xrevfix)
+
+Valid finite inputs give the same bits, except the portable clang build of the two per-atom 3c derivative drivers
+below.
+
+- `coulomb_3c_hessian`, `coulomb_3c_hessian_general` and `coulomb_3c_hessian_lowrank` (C++) throw
+  `std::invalid_argument` for a NaN screening threshold with screening enabled, as every other screening driver and
+  their C functions do (`docs/robustness.md` section 2); they ran unscreened.
+- `ri_jk_gradient` with a NaN or inf in an exchange density returns an all-NaN gradient; it threw
+  `std::invalid_argument` (MKL) or `std::runtime_error` (no BLAS); C status `BITE_OK` instead of
+  `BITE_ERR_INVALID_ARGUMENT` / `BITE_ERR_INTERNAL`.
+- `coulomb_3c_hessian_lowrank` with a non-finite factor and rank >= 10 returns the NaN as with `Screening::off()`
+  (it dropped it).
+- Portable clang builds on AVX2 + FMA CPUs: `coulomb_3c_deriv_atoms_density` / `_coefficients` (and their C functions)
+  now run the AVX2 copies of their kernels and give the bits of an `x86-64-v3` build (rounding-level change).
+- **On your side:** nothing; DUSK passes its finite `integral_threshold`, and neither consumer relies on the exceptions.
+
+---
+
 ## W52 q19 (robustness, branch claude/w52-q19-robust)
 
 Stricter validation only; valid inputs give the same bits.

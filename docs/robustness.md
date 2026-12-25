@@ -55,6 +55,9 @@ the libFuzzer harness `tests/fuzz/fuzz_capi.cpp` (`-DBITE_BUILD_FUZZ=ON`, sectio
 * **NaN or inf in value arrays** (densities, coefficients, charges and their positions, grid points, multipole origin):
   accepted, they propagate into the result (NaN or inf), no error, no crash. This is deliberate: the library does not
   scan the arrays (that would cost a pass over them in every call). A grid point on a nucleus is finite.
+  `ri_jk_gradient` with a NaN or inf in a density of a term with `ck != 0`: the exchange factorisation of that density
+  does not exist, so the whole gradient is NaN (no error, the same in every build; it threw a backend-dependent
+  exception before W52 q29).
 * **NaN or inf in a basis** (centres, coefficients, exponents) is an error at construction, so that no integral class
   sees it (section 2). A hand-built `ShellView` given to an `Engine` is checked as described in `engine.hpp`.
 * **Duplicate shells** in an orbital basis: accepted, the overlap is singular, the integrals are correct. In an
