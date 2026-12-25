@@ -46,6 +46,7 @@
 #include "bite/fock.hpp"
 #include "bite/point_potential.hpp"
 #include "bite/stored_jk.hpp"
+#include "common/time_scale.hpp"
 
 using namespace bite;
 
@@ -57,6 +58,7 @@ constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
 constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
 
 // A hang shows up as a stuck watchdog (the row name is printed), not as a silent ctest timeout.
+// The 240 s no-progress limit is multiplied by BITE_TEST_TIME_SCALE (env, default 1; docs/verification.md).
 struct Watchdog {
   std::atomic<std::uint64_t> ticks{0};
   std::atomic<const char*> what{"-"};
@@ -66,12 +68,13 @@ struct Watchdog {
     th = std::thread([this] {
       std::uint64_t last = ~std::uint64_t{0};
       int idle = 0;
+      const int limit = static_cast<int>(240.0 * bite::testing::time_scale());
       while (!stop) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         const auto t = ticks.load();
         if (t == last) {
-          if (++idle >= 240) {
-            std::fprintf(stderr, "WATCHDOG: no progress for 240 s in %s\n", what.load());
+          if (++idle >= limit) {
+            std::fprintf(stderr, "WATCHDOG: no progress for %d s in %s\n", limit, what.load());
             std::abort();
           }
         } else {
