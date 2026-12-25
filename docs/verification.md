@@ -50,6 +50,17 @@ against `erfc_boys_ref.py` (>= 40 digits, 1618 points, m <= 40, T in [0, 1e9], u
 Each case depends only on (seed, class, case, maxl); failures print a one-line reproduction; the summary lists
 per route the failures and the worst error per total-L band.
 
+## Test time scaling (slow builds)
+Sanitizer, valgrind and emulator runs are 3-10 times slower than the normal build. Two knobs, no source edits:
+- `BITE_TEST_TIME_SCALE` (environment, float > 0, default 1; invalid values count as 1) multiplies the limit of the
+  in-test watchdogs: `unit.test_jk_window_stress` (200 s) and `unit.test_robustness` (240 s without progress). Helper:
+  `tests/common/time_scale.hpp`. Example: `BITE_TEST_TIME_SCALE=15 ctest -R test_jk_window_stress`.
+- The ctest `TIMEOUT` properties (CMake, unchanged) are not scaled by `ctest --timeout` (that only sets the default for
+  tests without a property; `CTEST_TEST_TIMEOUT` likewise). To scale them, set the property again from a file listed in
+  the directory property `TEST_INCLUDE_FILES` (read by ctest after the tests are defined), as `scripts/san.sh` does:
+  `set_tests_properties(stress.smoke PROPERTIES TIMEOUT 600)`.
+A hang is still caught: the limits are only longer, never off. `scripts/verify.sh` leaves both at their defaults.
+
 ## Error metric
 Errors are max|difference| / scale with scale = max(natural scale, max|reference block|): Cauchy-Schwarz
 (sqrt of the diagonal maxima of the positive operator: S, T, sum |q|/r, (ab|ab)(c|c) ...; overlap times

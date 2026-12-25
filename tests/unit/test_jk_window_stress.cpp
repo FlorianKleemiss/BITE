@@ -1,7 +1,7 @@
 // build_jk's buffer window under stress: many small calls with buffer_bytes of 2 and 3 chunk buffers, so that
 // threads wait for the window and fold for each other all the time, at 4, 7 and 16 threads; planar (7 densities,
 // 3 of them non-symmetric) and density-interleaved (16 densities) updates, K only and J + K. Every call must finish
-// (a watchdog aborts the process after 200 s; ctest TIMEOUT 300) and give the bits of the 1-thread call. (A window
+// (a watchdog aborts the process after 200 s x BITE_TEST_TIME_SCALE; ctest TIMEOUT 300) and give the bits of the 1-thread call. (A window
 // of one buffer serialises the chunks and is covered by test_numerics_fixes.)
 // Regression test of R21 (2026-12-24): a thread that folded the last slice of a chunk just before its own window
 // wait did not wake the other waiters, and build_jk hung (methane cc-pVTZ, 7 densities, K only, 2 buffers, 4
@@ -17,17 +17,20 @@
 
 #include "common/contracted.hpp"
 #include "common/molecules.hpp"
+#include "common/time_scale.hpp"
 #include "bite/bite.hpp"
 
 using namespace bite;
 
 TEST_CASE("build_jk: tiny buffer windows at 4 / 7 / 16 threads never hang and keep the bits") {
   std::atomic<bool> done{false};
+  // Watchdog limit: 200 s x BITE_TEST_TIME_SCALE (env, default 1; docs/verification.md). ASan needs ~600 s: scale 4.
+  const double limit_s = 200.0 * testing::time_scale();
   std::thread watchdog([&] {
     const auto t0 = std::chrono::steady_clock::now();
     while (!done.load()) {
-      if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(200)) {
-        std::fprintf(stderr, "test_jk_window_stress: build_jk did not finish within 200 s (hang)\n");
+      if (std::chrono::steady_clock::now() - t0 > std::chrono::duration<double>(limit_s)) {
+        std::fprintf(stderr, "test_jk_window_stress: build_jk did not finish within %.0f s (hang)\n", limit_s);
         std::fflush(stderr);
         std::abort();
       }
