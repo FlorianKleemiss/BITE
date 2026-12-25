@@ -65,8 +65,9 @@ constexpr int kMaxPairL = 20;            // la + lb of a shell pair (l <= 10 per
 // J + K: the J-engine is used if the J-only quartets carry at least this share of the cost model's work (pcost products
 // of the computed quartets). Measured shares (def2-SVP, converged densities, threshold 1e-12; J + K / dJ + dK):
 // decane 0.023 / 0.062, sucrose 0.036 / 0.099 (no gain or slower with the J-engine), C33H68 0.129 / 0.426,
-// polyglycine-15 0.407 / 0.640 (faster); docs/benchmarks.md (W52 Q27 follow-up).
-constexpr double kJengMinShare = 0.11;
+// polyglycine-15 0.407 / 0.640 (faster; C33H68 J + K at 0.129 gained 0-7 % at 16 threads and was not reliably faster at
+// 1 thread, hence 0.2); docs/benchmarks.md (W52 Q27 follow-up).
+constexpr double kJengMinShare = 0.2;
 // density planes (symmetric + antisymmetric) from which the density-interleaved update is used. Its density loop
 // has a run-time trip count; below about a dozen planes the planar update with compile-time ket dims is faster
 // (AKL005 2026-12-24, J + K, 16 / 48 threads: heptane def2-SVP 12 planes 1.10 / 1.04 times the planar time, 16

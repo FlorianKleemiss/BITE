@@ -381,7 +381,7 @@ contraction <= 3e-15, three-centre overlap <= 2.2e-14, `J`/`K` <= 1e-15; at `1e-
 error stays below 5e-12 / 6e-9 (`gamma`) and 8e-13 / 8e-10 (`J`, `K`). In `build_jk` the weight of `J` and that of `K` are tested
 separately: a quartet only `J` needs (`J` alone, or a `K` weight below the threshold) goes through the J-engine
 (Hermite densities, no AO integral block; `J` equal to rounding, 1.4-1.7 times faster `J`-only builds). With both
-requested this happens only when such quartets are at least 11 % of the estimated work (extended molecules, e.g.
+requested this happens only when such quartets are at least 20 % of the estimated work (extended molecules, e.g.
 polyglycine-15: J + K 1.16 times faster; decided from the problem alone, the same on every thread count); then `K`
 receives only the quartets whose `K` weight passes, so it equals a `K`-only call up to rounding (a difference inside
 the bound above). Otherwise J + K runs exactly as before 2026-12-25.
