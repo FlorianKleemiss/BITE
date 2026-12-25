@@ -339,6 +339,12 @@ BITE_SIMD_INLINE void f_row(const double* __restrict e, size_t estep, int nry, c
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copy of the function below (core/isa.hpp)
+void contract_coulomb_4c_hess(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
+                              const double* w, const Hess4cBlock* blk, int nblk);
+}  // namespace avx2
+#endif
 BITE_ISA_BEGIN
 void contract_coulomb_4c_hess(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
                               const double* w, const Hess4cBlock* blk, int nblk) {
