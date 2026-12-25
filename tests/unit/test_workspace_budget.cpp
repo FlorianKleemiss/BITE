@@ -57,6 +57,27 @@ Kept kept() {
   return k;
 }
 
+// High-water marks of the kept states whose arenas track them (track_kept_states before the measured call). A
+// thread that had no kept state before the measured call (libgomp may run a team of 4 out of a larger pool on other
+// threads than the call before) gets a fresh state whose arenas do not track: its peak() is the arenas' capacity, an
+// upper bound, not the high-water mark (XREV_W8 F6: GCC + libgomp + BLAS NONE failed on such a state).
+Kept kept_tracked(std::size_t* untracked) {
+  auto& r = drv::detail::slot_registry();
+  std::lock_guard<std::mutex> lk(r.m);
+  Kept k;
+  *untracked = 0;
+  for (auto* s : r.slots)
+    if (s->st) {
+      if (!s->st->ws.tracking() || !s->st->pair_ws.tracking()) {
+        ++*untracked;
+        continue;
+      }
+      ++k.states;
+      k.max_peak = std::max(k.max_peak, sizeof(double) * s->st->peak());
+    }
+  return k;
+}
+
 // the kept states of the latest capped call (the largest ThreadState::budget_id); states of threads it did not use
 // stay as earlier calls left them
 Kept kept_latest() {
@@ -205,8 +226,11 @@ TEST_CASE("workspace_bytes is at least the measured per-thread scratch") {
         (void)c.run(o);  // makes the thread states, then measured with peak tracking
         drv::detail::track_kept_states(true);
         (void)c.run(o);
-        const Kept k = kept();
+        std::size_t untracked = 0;
+        const Kept k = kept_tracked(&untracked);
         drv::detail::track_kept_states(false);
+        CAPTURE(untracked);
+        CHECK(k.states >= 1);  // at least the calling thread's state, kept from the first call
         CHECK(k.max_peak <= est);
       }
     }
