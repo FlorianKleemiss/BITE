@@ -1515,11 +1515,11 @@ The comment says the model was fitted to measured kernel times (one shell pair a
 
 #### 6.2 Task granularity, ordering and dispatch
 
-`plan_tasks` (`parallel.hpp` lines 537–588) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
+`plan_tasks` (`parallel.hpp` lines 567–618) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
 
 Tasks are handed out by one atomic counter inside an OpenMP `parallel` region; there is no `omp for` and no OpenMP `schedule` clause:
 
-Source: `src/drivers/parallel.hpp` lines 529–546
+Source: `src/drivers/parallel.hpp` lines 559–576
 ```cpp
   auto work = [&]() {
     try {
@@ -1624,8 +1624,9 @@ Estimate and cap of the per-atom derivative drivers, the general Hessians and `m
 probe (`ThreadNeed`), plus `ThreadNeed::shared`: doubles the call holds once whatever the thread count (the fixed
 chunk plan of `HessianAccumulator`, the multipole slots, the pair weights of the density form, one unit of each batch).
 `WorkspaceBudget` takes `shared` off the cap, divides the rest over the threads (`Budget::per_thread`) and records what
-is left beyond the estimate of the largest team the cap and the machine allow (`Budget::spare`, independent of the requested
-`nthreads`, so that a cap gives the same batches and the same bytes at any thread count) for the batched buffers: `budget_batch_bytes(wanted, min_unit, frac)` is
+is left beyond the estimate of ONE thread (`Budget::spare`: a function of the cap and the problem only, never of `nthreads`,
+`OMP_NUM_THREADS` or the core count, so that a cap gives the same batches and the same bytes everywhere) for the batched
+buffers; the driver then calls `WorkspaceBudget::reserve(bytes)` and the team is cut to `(cap - shared - reserved) / total`: `budget_batch_bytes(wanted, min_unit, frac)` is
 the buffer an uncapped call would take, reduced to `min_unit + frac * spare`. Batched: the accumulation window of
 `coulomb_4c_deriv_jk` (chunks fold in order: bit-identical), the 256 MiB pair-data phases of the density form (each
 output element is summed over the pairs in a fixed order: bit-identical) and the blocks and phases of the MO forms

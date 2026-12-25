@@ -10,6 +10,9 @@
 // - a refused call leaves its output untouched;
 // - Engine / DerivEngine report their held bytes and peak (C++ and C).
 #include <doctest.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -663,12 +666,53 @@ TEST_CASE("workspace_bytes_max: i51b mo/half batches depend on the cap, not on t
   }
 }
 
+TEST_CASE("workspace_bytes_max: batched drivers give the same bytes for any environment and thread count") {
+  const Setup s("def2-svp");
+  ExecOptions o1;
+  o1.nthreads = 1;
+#ifdef _OPENMP
+  const int saved = omp_get_max_threads();
+  const std::vector<int> envs{4, 16, 48};
+#else
+  const std::vector<int> envs{1};
+#endif
+  const int nmax = 64;
+  for (const Case& c : s.cases()) {
+    const std::string name = c.name;
+    if (name != "coulomb_3c_deriv_atoms_mo" && name != "coulomb_3c_deriv_atoms_half" &&
+        name != "coulomb_3c_deriv_atoms_density" && name != "coulomb_4c_deriv_jk")
+      continue;
+    CAPTURE(name);
+    const std::size_t e1 = workspace_bytes(c.w, c.on(s.orb), o1, c.args);
+    for (double f : {0.5, 2.0, 6.0}) {
+      const std::size_t cap = e1 + static_cast<std::size_t>(f * static_cast<double>(e1));
+      CAPTURE(cap);
+      Vec first;
+      for (int env : envs)
+        for (int nt : {0, 1, nmax}) {
+#ifdef _OPENMP
+          omp_set_num_threads(env);
+#endif
+          ExecOptions oc;
+          oc.nthreads = nt;
+          oc.workspace_bytes_max = cap;
+          const Vec v = c.run(oc);
+          if (first.empty()) first = v;
+          else CHECK(same(first, v));
+        }
+    }
+  }
+#ifdef _OPENMP
+  omp_set_num_threads(saved);
+#endif
+}
+
 TEST_CASE("workspace_bytes: argument checks of the per-atom workloads (overflow, ndens, order)") {
   const Setup s("def2-svp");
   ExecOptions o;
   o.nthreads = 2;
   const std::size_t huge = std::numeric_limits<std::size_t>::max() / 2;
-  for (Workload w : {Workload::NuclearDerivAtoms, Workload::CoulombDerivAtoms, Workload::Coulomb4cDerivJK,
+  for (Workload w : {Workload::NuclearDerivAtoms, Workload::CoulombDerivAtoms, Workload::CoulombDerivAtomsMo, Workload::Coulomb4cDerivJK,
                      Workload::HessianGeneral, Workload::MultipoleHessian}) {
     CAPTURE(static_cast<int>(w));
     WorkspaceArgs a;
@@ -678,10 +722,12 @@ TEST_CASE("workspace_bytes: argument checks of the per-atom workloads (overflow,
     a.natoms = 100;
     const std::size_t hundred = workspace_bytes(w, s.orb, o, a);
     CHECK(hundred >= one);
-    a.natoms = huge;  // overflow: an error, never a small number
-    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    // overflow: an error, never a small number (the MO form's need is bounded by nbf, whatever natoms is)
+    a.natoms = huge;
+    if (w == Workload::CoulombDerivAtomsMo) a.nmo = {0, 1, 0, 0};
+    if (w != Workload::CoulombDerivAtomsMo) CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
     a.natoms = std::numeric_limits<std::size_t>::max();
-    CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    if (w != Workload::CoulombDerivAtomsMo) CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
     a.natoms = 4;
     a.ndens = huge;  // the probes never scale with ndens: this must return (or report overflow) at once
     try {
@@ -689,6 +735,10 @@ TEST_CASE("workspace_bytes: argument checks of the per-atom workloads (overflow,
     } catch (const std::length_error&) {
     }
     a.ndens = 1;
+    a.natoms = 4;
+    a.nmo = {huge, huge, 0, 0};  // nmo too: never a small number
+    if (w == Workload::CoulombDerivAtomsMo) CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::length_error);
+    a.nmo = {0, 0, 0, 0};
     a.order = 5;
     CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::invalid_argument);
     a.order = -3;

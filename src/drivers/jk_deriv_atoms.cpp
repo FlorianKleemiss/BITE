@@ -378,6 +378,7 @@ void deriv_jk_impl(const Basis& orb, size_t ndens, const double* D, std::span<co
   // slot; the fold order, hence every bit of the result, does not depend on it)
   const size_t slot_bytes = std::max<size_t>(1, len * sizeof(double));
   const size_t window = std::max<size_t>(1, drv::budget_batch_bytes(opt.buffer_bytes, slot_bytes) / slot_bytes);
+  budget.reserve((window - 1) * slot_bytes);  // the slot beyond the first (counted in shared) comes off the team
   StripedFold fold(nch, len, acc.data(), window);
 
   auto chunk_body = [&](size_t ch, ThreadState& st) {

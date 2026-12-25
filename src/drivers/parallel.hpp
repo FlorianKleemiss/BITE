@@ -98,7 +98,11 @@ struct Budget {
   std::size_t arena = 0;        ///< doubles reserved up front in the thread's workspace (the estimated arena need)
   std::size_t arena_limit = 0;  ///< cap on the workspace capacity (per_thread minus the estimated rest)
   std::size_t shared = 0;       ///< doubles of the call's fixed buffers (ThreadNeed::shared)
-  std::size_t spare = 0;        ///< doubles of the cap beyond the estimate (shared + threads x total): batch buffers
+  std::size_t spare = 0;        ///< doubles of the cap beyond the estimate of ONE thread (shared + total): batch buffers
+  int nt_req = 1;               ///< the team asked for (before the cap cut it)
+  std::size_t rest_cap = 0;     ///< doubles of the cap after `shared`
+  std::size_t total = 0;        ///< ThreadNeed::total
+  std::size_t rest = 0;         ///< total minus arena
   const char* where = "";
   std::size_t cap_bytes = 0;
   std::uint64_t id = 0;  ///< unique per WorkspaceBudget (ThreadState::budget_id)
@@ -464,19 +468,17 @@ class WorkspaceBudget {
     const std::size_t rest_cap = cap > n.shared ? cap - n.shared : 0;
     const std::size_t fit = n.total == 0 ? (cap >= n.shared ? static_cast<std::size_t>(nt) : 0) : rest_cap / n.total;
     if (fit == 0) throw_budget_too_small(where, opt.workspace_bytes_max, (n.shared + n.total) * sizeof(double));
-    b_.threads = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(nt), fit));
-    b_.per_thread = rest_cap / static_cast<std::size_t>(b_.threads);
-    const std::size_t rest = n.total > n.arena ? n.total - n.arena : 0;
-    b_.arena_limit = b_.per_thread > rest ? b_.per_thread - rest : 0;
+    b_.nt_req = nt;
+    b_.rest_cap = rest_cap;
+    b_.total = n.total;
+    b_.rest = n.total > n.arena ? n.total - n.arena : 0;
     b_.arena = n.arena;
     b_.shared = n.shared;
-    // beyond the estimate of the largest team the cap and the machine allow: batch buffers. Independent of the
-    // requested thread count (up to the machine's default team), so a cap gives the same batches (the same bytes)
-    // at any nthreads; a smaller team simply leaves the surplus unused.
-    {
-      const std::size_t worst = n.total == 0 ? 0 : std::min<std::size_t>(fit, static_cast<std::size_t>(std::max(nt, resolve_threads(0))));
-      b_.spare = rest_cap - worst * n.total;
-    }
+    // batch buffers: what the cap leaves beyond the estimate of ONE thread, a function of the cap and the problem
+    // only (never of the thread count, the environment or the core count); the team is then cut to what remains
+    // (reserve), which does not change the results of these drivers
+    b_.spare = rest_cap - std::min(rest_cap, n.total);
+    set_team(0);
     b_.where = where;
     b_.cap_bytes = opt.workspace_bytes_max;
     static std::atomic<std::uint64_t> next_id{0};
@@ -491,10 +493,23 @@ class WorkspaceBudget {
   WorkspaceBudget(const WorkspaceBudget&) = delete;
   WorkspaceBudget& operator=(const WorkspaceBudget&) = delete;
   bool active() const noexcept { return active_; }
+  /// A batched driver took `bytes` of batch buffers (budget_batch_bytes; at most the spare room, so one thread still
+  /// fits): the team is cut to what the rest of the cap holds. Call before the first parallel region.
+  void reserve(std::size_t bytes) const noexcept {
+    if (active_) set_team((bytes + sizeof(double) - 1) / sizeof(double));
+  }
   int threads() const noexcept { return b_.threads; }
 
  private:
-  detail::Budget b_;
+  void set_team(std::size_t reserved) const noexcept {
+    detail::Budget& b = b_;
+    const std::size_t room = b.rest_cap > reserved ? b.rest_cap - reserved : 0;
+    const std::size_t fit = b.total == 0 ? static_cast<std::size_t>(b.nt_req) : room / b.total;
+    b.threads = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(static_cast<std::size_t>(b.nt_req), fit)));
+    b.per_thread = room / static_cast<std::size_t>(b.threads);
+    b.arena_limit = b.per_thread > b.rest ? b.per_thread - b.rest : 0;
+  }
+  mutable detail::Budget b_;
   const detail::Budget* prev_ = nullptr;
   bool active_ = false;
 };

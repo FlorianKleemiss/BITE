@@ -278,7 +278,9 @@ void coulomb_3c_deriv_atoms_density(const Basis& orb, const Basis& aux, size_t n
   });
 
   // 256 MiB of pair data per phase (at least one pair); under a workspace cap what the cap leaves beyond the estimate
-  const double phase_doubles = static_cast<double>(drv::budget_batch_bytes(size_t{256} << 20, 0)) / 8.0;
+  const size_t phase_bytes = drv::budget_batch_bytes(size_t{256} << 20, 0);
+  budget.reserve(phase_bytes);  // the team is cut to what the cap holds beside the phase
+  const double phase_doubles = static_cast<double>(phase_bytes) / 8.0;
   std::vector<kernel::DerivPair> pd;
   for (size_t p0 = 0; p0 < np;) {
     // phase [p0, p1): pairs with nonzero weights
@@ -739,7 +741,9 @@ void deriv_atoms_mo(const Basis& orb, const Basis& aux, MOSide c1, MOSide c2, st
   const AuxData aux1(aux, nt);
   // work buffers: opt.buffer_bytes; under a workspace cap what it leaves beyond the estimate (half for the blocks, half
   // for the pair-data phases), at least the smallest block
-  const double cap = static_cast<double>(std::max<size_t>(drv::budget_batch_bytes(opt.buffer_bytes, 0, 0.5), 1));
+  const size_t cap_bytes = std::max<size_t>(drv::budget_batch_bytes(opt.buffer_bytes, 0, 0.5), 1);
+  budget.reserve(cap_bytes + drv::budget_batch_bytes(size_t{256} << 20, 0, 0.5));  // blocks + phases
+  const double cap = static_cast<double>(cap_bytes);
   std::vector<size_t> korder_all(nk);
   for (size_t k = 0; k < nk; ++k) korder_all[k] = k;
 

@@ -550,7 +550,9 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
       const std::size_t nS = std::min(n, sat_mul(std::max<std::size_t>(a.natoms, 1), rmax));
       const std::size_t n1 = a.nmo[0] == 0 ? n : a.nmo[0], n2 = a.nmo[1], e1 = a.nmo[0] == 0 ? 0 : n1;
       const std::size_t dk = max_nfunc(*a.aux);
-      t.shared = (24 * dk * nS * (n + e1 + n2) + 24 * dk * n * (n + n2)) / 8 + n * (n2 + (a.nmo[0] == 0 ? 0 : n1)) + 1;
+      // 24 / 8 = 3 (saturating: nmo comes from the caller)
+      t.shared = sat_add(sat_mul(3, dk, nS, sat_add(n, e1, n2)), sat_mul(3, dk, n, sat_add(n, n2)),
+                         sat_mul(n, sat_add(n2, a.nmo[0] == 0 ? 0 : n1)), 1);
       return t;
     }
     case Workload::Coulomb4cDerivJK: {
