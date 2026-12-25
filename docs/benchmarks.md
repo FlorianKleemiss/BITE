@@ -3269,3 +3269,12 @@ n = 252, eigenvalue pairs split by 1e-14 relative) gave 5.7e-10, which exceeds t
 <= 9e-11). Near-degenerate pairs determine the eigenvectors only to that level, MKL is not better defined there.
 Workspace: the peak RSS at n = 3000 (input matrix 72 MB) is 253 MB (1 thread; 316 MB with 16 threads) against 141 MB for the
 old code (tred2 / tql2), about 1.8 times.
+
+## AKL007, 2026-12-24: serial fill of vector results; make_buffer (Q21, backlog Done row Q21)
+
+`ab.sh` scf --filter vecfill (`bench/scf_cases_vecfill.hpp`), n = 10, 16 threads, ratio new/old of the minimum time, 95 % interval,
+base ab8d7bd. The old tree bench file uses a shim `make_buffer` that zeroes serially (what a caller without the helper does).
+Pointer overload on `make_buffer` memory, dense `coulomb_4c` alanine / def2-TZVP 16 t: 5.75 s -> 1.54 s, 0.268 [0.266, 0.270];
+def2-SVP 16 t 0.297 [0.293, 0.300] (1 t: 1.001, no change); `coulomb_3c` SVP 16 t 0.382 [0.371, 0.393]. The vector overloads are
+unchanged (library code identical): `coulomb_4c` TZVP 0.999 [0.990, 1.007], SVP 0.998 [0.996, 1.001], `coulomb_3c` 1.000 [0.977, 1.022].
+Vector overloads equal pointer overloads (also on `make_buffer` memory) by memcmp at 1 and 16 threads (tests/ref/test_drivers.cpp).

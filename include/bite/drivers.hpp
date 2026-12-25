@@ -56,6 +56,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <new>
 #include <span>
 #include <stdexcept>
@@ -264,6 +265,10 @@ void coulomb_3c_pairs(const Basis& orb, const Basis& aux, std::span<const ShellP
 void overlap_3c_pairs(const Basis& orb, const Basis& aux, std::span<const ShellPair> pairs, double* out,
                       const ExecOptions& opt = {});
 
+// PERFORMANCE NOTE (large outputs): every std::vector-returning overload below value-initialises its result serially
+// (one thread zero-fills and page-faults the whole block before the kernel runs; for the dense coulomb_4c at alanine /
+// def2-TZVP size that is about three quarters of the call at 16 threads). For large outputs use the pointer overload
+// with caller-allocated memory, e.g. make_buffer() below, which is first-touched by the team.
 // ---- convenience overloads returning the tensor ---------------------------------------------------
 std::vector<double> coulomb_3c_packed(const Basis& orb, const Basis& aux, const ExecOptions& opt = {});
 std::vector<double> overlap_3c_packed(const Basis& orb, const Basis& aux, const ExecOptions& opt = {});
@@ -282,6 +287,18 @@ std::vector<double> coulomb_2c(const Basis& bra, const Basis& ket, const ExecOpt
 std::vector<double> coulomb_3c(const Basis& orb, const Basis& aux, const ExecOptions& opt = {});
 std::vector<double> overlap_3c(const Basis& orb, const Basis& aux, const ExecOptions& opt = {});
 std::vector<double> coulomb_4c(const Basis& orb, const ExecOptions& opt = {});
+
+// ---- uninitialised / first-touched output buffers -------------------------------------------------------
+/// Sets p[0..n) to zero with nthreads threads (<= 0: omp_get_max_threads(); one thread without OpenMP; > max_nthreads
+/// throws std::invalid_argument), in static chunks, so that the pages are first touched in parallel. Never call it from
+/// inside a parallel region of your own that should not nest.
+void parallel_zero(double* p, std::size_t n, int nthreads = 0);
+
+/// Allocates n doubles WITHOUT value-initialisation (new double[n]) and zeroes them with parallel_zero. Use it as the
+/// output of a pointer overload when the std::vector overload's serial fill matters (large dense outputs); the drivers
+/// that write every element do not need the zeros, but elements a driver does not write (e.g. the unused half of a
+/// packed result) stay zero as with the vector overloads. n == 0 returns nullptr.
+std::unique_ptr<double[]> make_buffer(std::size_t n, int nthreads = 0);
 
 // ---- memory kept between calls ------------------------------------------------------------------------
 /// Frees every buffer the library keeps alive between driver calls (see "Memory kept between calls" above

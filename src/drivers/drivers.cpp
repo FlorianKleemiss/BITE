@@ -1083,6 +1083,33 @@ std::vector<double> coulomb_4c(const Basis& orb, const ExecOptions& opt) {
   return r;
 }
 
+void parallel_zero(double* p, std::size_t n, int nthreads) {
+  const int nt = drv::resolve_threads(nthreads);
+  if (n == 0) return;
+  if (!p) throw std::invalid_argument("bite::parallel_zero: null pointer");
+#if BITE_HAVE_OPENMP
+  if (nt > 1 && n >= 65536 && !omp_in_parallel()) {
+    const std::ptrdiff_t chunks = static_cast<std::ptrdiff_t>((n + 4095) / 4096);
+#pragma omp parallel for schedule(static) num_threads(nt)
+    for (std::ptrdiff_t c = 0; c < chunks; ++c) {
+      const std::size_t b = static_cast<std::size_t>(c) * 4096;
+      std::memset(p + b, 0, (std::min(n, b + 4096) - b) * sizeof(double));
+    }
+    return;
+  }
+#endif
+  (void)nt;
+  std::memset(p, 0, n * sizeof(double));
+}
+
+std::unique_ptr<double[]> make_buffer(std::size_t n, int nthreads) {
+  if (n == 0) return nullptr;
+  detail::guard_double_allocation(n);
+  std::unique_ptr<double[]> b(new double[n]);
+  parallel_zero(b.get(), n, nthreads);
+  return b;
+}
+
 // ---- memory kept between calls --------------------------------------------------------------------
 void release_memory() {
   drv::detail::release_thread_states();

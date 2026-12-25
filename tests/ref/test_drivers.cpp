@@ -227,6 +227,33 @@ TEST_CASE("drivers vs libcint: coulomb_4c, water / def2-SVP, omega") {
   }
 }
 
+TEST_CASE("drivers: vector overloads == pointer overloads (also on make_buffer memory) bit for bit, 1 and 16 threads") {
+  // water / def2-TZVP: nbf^4 > 2^20 doubles, so make_buffer takes its parallel path
+  const BasisSet tz = load("def2-tzvp"), jk = load("def2-universal-jkfit");
+  const Basis o = make_basis(water(), tz, Angular::Spherical);
+  const Basis x = make_basis(water(), jk, Angular::Spherical);
+  const std::size_t n = o.nbf();
+  REQUIRE(n * n * n * n >= (std::size_t(1) << 20));
+  for (int nt : {1, 16}) {
+    std::vector<double> p4(n * n * n * n, -1.0), p3(n * n * x.nbf(), -1.0);
+    coulomb_4c(o, p4.data(), opt(nt));
+    coulomb_3c(o, x, p3.data(), opt(nt));
+    const auto v4 = coulomb_4c(o, opt(nt));
+    const auto v3 = coulomb_3c(o, x, opt(nt));
+    REQUIRE(v4.size() == p4.size());
+    REQUIRE(v3.size() == p3.size());
+    CHECK(std::memcmp(v4.data(), p4.data(), p4.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(v3.data(), p3.data(), p3.size() * sizeof(double)) == 0);
+    // make_buffer (uninitialised + parallel zero) as the pointer-overload output: same bits again
+    auto b4 = make_buffer(p4.size(), nt);
+    auto b3 = make_buffer(p3.size(), nt);
+    coulomb_4c(o, b4.get(), opt(nt));
+    coulomb_3c(o, x, b3.get(), opt(nt));
+    CHECK(std::memcmp(v4.data(), b4.get(), p4.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(v3.data(), b3.get(), p3.size() * sizeof(double)) == 0);
+  }
+}
+
 // =================================================================================================
 // thread independence, exact symmetry
 // =================================================================================================
