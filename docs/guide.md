@@ -766,6 +766,9 @@ block above the screening threshold (all pairs with screening off); `pair_blocks
 | `std::length_error` | a size that cannot be represented: a tensor beyond the addressable size (`coulomb_4c` with nbf > 65535), a dimension or product of dimensions beyond the 32-bit BLAS integer range (`ri_jk_gradient`: nbf x naux, nbf^2, K terms x nbf; `mo_eri`; one shell pair's primitive pairs x Hermite functions), a count beyond `std::vector::max_size()`; thrown before the work starts |
 | `std::bad_alloc` | tensors or workspaces too large |
 
+The full table of bad inputs with their error type, what is accepted and propagates (NaN in value arrays), and what is
+undefined (destroyed handles, arrays shorter than declared) is in `docs/robustness.md`.
+
 A failed driver leaves its output buffer in an unspecified state. Printed examples:
 `bite::Basis: shell 0: exponents must be finite and > 0`; `bite: bases combined in one call must
 have the same Angular (cartesian/spherical)`; `BasisSet 'def2-svp': no basis for element Z=60`.

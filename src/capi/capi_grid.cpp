@@ -35,7 +35,7 @@ int bite_ao_values(const bite_basis* basis, int64_t npts, const double* xyz, int
   return guard([&] {
     const bite::Basis& b = B(basis);
     const std::size_t n = grid_size(npts, xyz), nc = grid_components(deriv);
-    (void)exec_of(opts);
+    require(exec_of(opts).nthreads <= bite::max_nthreads, "nthreads exceeds bite::max_nthreads");
     check_out(out, nout, mul(nc, n, b.nbf()));
     bite::ao_values(b, n, xyz, deriv, out);
   });
@@ -48,7 +48,7 @@ int bite_ao_values_subset(const bite_basis* basis, int64_t nshell, const int64_t
     const bite::Basis& b = B(basis);
     const std::size_t ns = count(nshell, "nshell"), n = grid_size(npts, xyz), nc = grid_components(deriv);
     if (ns != 0) require(shells != nullptr, "shells is NULL");
-    (void)exec_of(opts);
+    require(exec_of(opts).nthreads <= bite::max_nthreads, "nthreads exceeds bite::max_nthreads");
     std::vector<std::size_t> indices;
     indices.reserve(ns);
     for (std::size_t s = 0; s < ns; ++s) {
@@ -65,7 +65,7 @@ int bite_ao_shell_radii(const bite_basis* basis, double threshold, int deriv,
   return guard([&] {
     const bite::Basis& b = B(basis);
     (void)grid_components(deriv);
-    (void)exec_of(opts);
+    require(exec_of(opts).nthreads <= bite::max_nthreads, "nthreads exceeds bite::max_nthreads");
     check_out(out, nout, b.nshell());
     const auto radii = bite::ao_shell_radii(b, threshold, deriv);
     if (!radii.empty()) std::copy(radii.begin(), radii.end(), out);

@@ -20,6 +20,22 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ---
 
+## W52 q19 (robustness, branch claude/w52-q19-robust)
+
+Stricter validation only; valid inputs give the same bits.
+
+- `Basis` throws `std::invalid_argument` for an `Angular` or `Normalization` value that is not an enumerator (the C API
+  rejected them already).
+- `pair_blocks_size` throws `std::invalid_argument` when the two bases have different `Angular` (it returned a size
+  that no 3c driver accepts).
+- `bite_ao_values`, `bite_ao_values_subset`, `bite_ao_shell_radii` reject `nthreads` > 4096 as every other function
+  with options does (they ignored it, being serial).
+- Additions: `docs/robustness.md`, `tests/unit/test_robustness.cpp`, `tests/fuzz/fuzz_capi.cpp` (CMake option
+  `BITE_BUILD_FUZZ`).
+- **On your side:** nothing; DUSK and NoSpherA2 call none of these with the rejected values.
+
+---
+
 ## Not yet released (after 808ff6a)
 
 - **`contract_point_potential_gradient` (with and without a `PointPotentialPlan`) now honours

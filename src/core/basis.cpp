@@ -36,6 +36,10 @@ namespace {
 
 Basis::Basis(std::vector<Shell> shells, Angular angular, Normalization norm)
     : input_(std::move(shells)), angular_(angular), norm_(norm) {
+  if (angular != Angular::Cartesian && angular != Angular::Spherical)
+    throw std::invalid_argument("bite::Basis: invalid Angular value");
+  if (norm != Normalization::Unit && norm != Normalization::Primitive && norm != Normalization::Raw)
+    throw std::invalid_argument("bite::Basis: invalid Normalization value");
   meta_.reserve(input_.size());
   for (std::size_t s = 0; s < input_.size(); ++s) {
     const Shell& sh = input_[s];
