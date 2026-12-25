@@ -1,6 +1,6 @@
 // build_jk on converged densities (the direct-SCF Fock builds of DUSK): alanine def2-SVP / def2-TZVP, decane def2-SVP /
-// def2-TZVP, C33H68, sucrose and polyglycine-15 (gly15) def2-SVP. Modes: J only and J + K with the converged RHF
-// density, and J + K with a small difference density (an incremental Fock build: D_i - D_(i-1) of the first SCF
+// def2-TZVP, C33H68, sucrose and polyglycine-15 (gly15) def2-SVP. Modes: J only, K only and J + K with the converged
+// RHF density, and J + K with a small difference density (an incremental Fock build: D_i - D_(i-1) of the first SCF
 // iteration whose change is <= 1e-5 in max norm). Threshold 1e-12 and 4 chunk buffers per thread as in DUSK
 // (src/integrals/jk.cpp). One case per (thread count, system, mode); the thread count comes first in the name, so
 // "build_jk conv @16t" selects every case at 16 threads. Warm-up call, then best / median of up to 5 (at least 2; no
@@ -9,7 +9,7 @@
 // are cached as buildjk_conv_<system>.bin in $BITE_BENCH_CACHE (default: the working directory), so the SCF runs
 // once and both sides of an A/B run contract the same densities. Per case the FNV-1a hash of the bytes of J and K is
 // printed: equal hashes over thread counts and between builds mean identical bits.
-// "build_jk conv accuracy" prints, per system and density, max |X - X_off| for X = J, K at tau = 1e-10 and 1e-12
+// "build_jk conv accuracy" prints, per system and density (and for J alone), max |X - X_off| for X = J, K at tau = 1e-10 and 1e-12
 // against Screening::off() (not selected by the timing filters). Linux: the process peak RSS after each case.
 // Included by suite_scf.hpp (inside bench/main.cpp's anonymous namespace).
 
@@ -319,9 +319,10 @@ void scf_cases_buildjk_conv(Ctx& c) {
                                  {"gly15/def2-SVP", bench_gly15(), "def2-svp"}};
   struct Mode {
     const char* name;
-    bool k, diff;
+    bool j, k, diff;
   };
-  const Mode modes[] = {{"J", false, false}, {"J+K", true, false}, {"dJ+dK", true, true}};
+  const Mode modes[] = {
+      {"J", true, false, false}, {"J+K", true, true, false}, {"dJ+dK", true, true, true}, {"K", false, true, false}};
   const int nts[] = {1, 4, 8, 16, 32, 48};
   auto selected = [&](const std::string& name) { return ("scf/" + name).find(c.opt.filter) != std::string::npos; };
   auto case_name = [](int nt, const Sys& s, const Mode& m) {
@@ -344,12 +345,12 @@ void scf_cases_buildjk_conv(Ctx& c) {
     std::vector<double> out(2 * nb2);
     if (want_acc) {
       for (const Mode& m : modes) {
-        if (!m.k) continue;
+        if (!m.j) continue;  // J, J+K, dJ+dK (J only: the J-engine path for every quartet)
         const double* Dp = m.diff ? dens.dD.data() : dens.D.data();
         ExecOptions eo;
         eo.screening = Screening::off();
         std::vector<double> ref(2 * nb2);
-        build_jk(o, 1, Dp, ref.data(), ref.data() + nb2, eo);
+        build_jk(o, 1, Dp, ref.data(), m.k ? ref.data() + nb2 : nullptr, eo);
         double jm = 0.0, km = 0.0;
         for (std::size_t i = 0; i < nb2; ++i) {
           jm = std::max(jm, std::fabs(ref[i]));
@@ -358,11 +359,11 @@ void scf_cases_buildjk_conv(Ctx& c) {
         for (double tau : {1e-10, 1e-12}) {
           ExecOptions e2;
           e2.screening.threshold = tau;
-          build_jk(o, 1, Dp, out.data(), out.data() + nb2, e2);
+          build_jk(o, 1, Dp, out.data(), m.k ? out.data() + nb2 : nullptr, e2);
           double ej = 0.0, ek = 0.0;
           for (std::size_t i = 0; i < nb2; ++i) {
             ej = std::max(ej, std::fabs(out[i] - ref[i]));
-            ek = std::max(ek, std::fabs(out[nb2 + i] - ref[nb2 + i]));
+            if (m.k) ek = std::max(ek, std::fabs(out[nb2 + i] - ref[nb2 + i]));
           }
           std::printf("[scf  ] %s %-5s tau %.0e: max|J-J_off| %.2e (max|J| %.2e)  max|K-K_off| %.2e (max|K| %.2e)  err/tau J %.3f K %.3f\n",
                       acc.c_str(), m.name, tau, ej, jm, ek, km, ej / tau, ek / tau);
@@ -377,8 +378,8 @@ void scf_cases_buildjk_conv(Ctx& c) {
         ExecOptions eo;
         eo.nthreads = nt;
         eo.screening.threshold = 1e-12;
-        eo.buffer_bytes = std::size_t{4} * static_cast<std::size_t>(nt) * (m.k ? 2 : 1) * nb2 * sizeof(double);
-        double* J = out.data();
+        eo.buffer_bytes = std::size_t{4} * static_cast<std::size_t>(nt) * ((m.j ? 1 : 0) + (m.k ? 1 : 0)) * nb2 * sizeof(double);
+        double* J = m.j ? out.data() : nullptr;
         double* K = m.k ? out.data() + nb2 : nullptr;
         std::vector<double> tn;
         double tsum = 0.0;
@@ -393,7 +394,7 @@ void scf_cases_buildjk_conv(Ctx& c) {
         }
         const double tmin = *std::min_element(tn.begin(), tn.end());
         std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin, detail::median(tn),
-                    static_cast<unsigned long long>(buildjk_conv::fnv(J, nb2)),
+                    static_cast<unsigned long long>(J ? buildjk_conv::fnv(J, nb2) : 0),
                     static_cast<unsigned long long>(K ? buildjk_conv::fnv(K, nb2) : 0), tn.size());
 #ifdef __linux__
         rusage ru{};
