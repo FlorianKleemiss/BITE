@@ -3291,24 +3291,25 @@ DUSK end to end (`scripts/e2e_run.py` workload D6, sucrose B3LYP/def2-SVP exact-
 AKL006, 2 rounds alternating, DUSK 8ea8a18 against f8ef1a8 and 7f39c6c, `scratch/w52-q27/e2e`): 60.3 -> 61.1 s (no gain,
 as the sucrose J + K bench case); energy deviation 2.1e-11 Eh, gradient 2.6e-11 relative to its largest element.
 
-### Follow-up (W52 Q27 review): J-engine in J + K only above a work share of 0.2
+### Follow-up (W52 Q27 review): J-engine in J + K only above a work share of 0.3
 
 The J + K slowdowns above (decane 1 t +3 %, sucrose 1 t +2.6 %, nd 69 +2.4 %, DUSK sucrose +1.3 %, no gain for
-sucrose at 16 t) came from calls with few J-only quartets. J + K now measures, in the cost model's pass, the share of
-the work (sum of pcost_p pcost_q, rows summed in row order) that falls on J-only quartets, and uses the J-engine only
-if it is at least `kJengMinShare` = 0.2; otherwise the single screening test of before Q27 decides and every quartet
-takes the full path (the decision depends on basis, densities and threshold only, never on the thread count). J alone
-always uses the J-engine. Shares (def2-SVP, converged densities, threshold 1e-12; J + K / dJ + dK): decane 0.023 /
-0.062, sucrose 0.036 / 0.099, C33H68 0.129 / 0.426, gly15 0.407 / 0.640; nd 69 decane like decane. With the J-engine
-(7f39c6c) the cases below 0.1 were 1-3 % slower, those above faster (gly15 J + K 0.85, dJ + dK 0.76; C33H68 dJ + dK
-0.86, J + K 0.93-1.00 at 16 t; C33H68 J + K at 1 t no difference in the quiet rounds of
-`bench/20261225-092316-q27d-c33-1t-jk`, 105.6 vs 105.9 s, but 1.042 [0.956, 1.136] over its 8 rounds on a loaded node,
-medians 130 -> 146 s). A first version with 0.11 (ab79aad) kept C33H68 J + K on the J-engine: no gain at 16 t on AKL005
-(0.998 [0.992, 1.003]); the threshold is therefore 0.2, between sucrose dJ + dK (0.099) / C33H68 J + K (0.129) and
-C33H68 dJ + dK (0.426) / gly15 (0.407). Below it J and K are bit-identical to the old build (same hashes).
+sucrose at 16 t) came from calls with few J-only quartets. J + K now measures the share of the work (sum of
+pcost_p pcost_q over the quartets with (p + q) % 32 == 0 from 1024 kept pairs on, per row in q order, rows in row
+order) that falls on J-only quartets, and uses the J-engine only if it is at least `kJengMinShare` = 0.3; otherwise
+the single screening test of before Q27 decides and every quartet takes the full path (the decision depends on basis,
+densities and threshold only, never on the thread count). J alone always uses the J-engine. Shares (def2-SVP,
+converged densities, threshold 1e-12; J + K / dJ + dK; full sum, the lattice agrees to 0.001): decane 0.023 / 0.062,
+sucrose 0.036 / 0.099, C33H68 0.193 / 0.428, gly15 0.407 / 0.640, nd 69 decane 0.005. The sampled pass takes 7-8 ms
+for decane at 1 t (the full cost-model pass 43-64 ms; a full share pass added about 0.4 %, `ab.sh` decane dJ + dK 1 t
+1.003 [1.000, 1.006] with identical hashes). With the J-engine the cases at 0.1 and below were 1-3 % slower;
+C33H68 J + K (0.193) gained nothing at 16 t (ab79aad, 0.998 [0.992, 1.003] on AKL005) and was not reliably faster at
+1 t (`bench/20261225-092316-q27d-c33-1t-jk`, 8 rounds on a loaded node: 1.042 [0.956, 1.136]; quiet rounds 105.6 vs
+105.9 s); gly15 (0.407) and C33H68 dJ + dK (0.428) were faster. Hence 0.3. Below it J and K are bit-identical to the
+old build (same hashes).
 
-`ab.sh` n = 10 on ab79aad, new / old (old = 4176e83 as above), 16 threads; for these inputs 0.11 and 0.2 decide alike
-except C33H68 J + K (now the old path):
+`ab.sh` n = 10 on ab79aad (threshold 0.11, full share pass), new / old (old = 4176e83 as above), 16 threads; 0.3
+decides alike except C33H68 J + K (now the old path):
 
 | case | J | J+K | dJ+dK | K |
 |---|---|---|---|---|

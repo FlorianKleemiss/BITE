@@ -24,9 +24,9 @@
 // Hermite potentials V_p, and hermite_apply turns them into J rows: Jacc[ab] += E_ab^T V_ab, the same f-weighted
 // sums as the full update (J only depends on D^s). Quartets that K needs keep the full path, which also gives their J;
 // every computed quartet takes exactly one of the two paths, decided per quartet by the screening test alone.
-// J + K uses the J-engine only if the J-only quartets carry at least kJengMinShare of the cost model's work (summed
-// in row order: a property of the problem, the same for every thread count); otherwise every quartet takes the full
-// path, as before Q27.
+// J + K uses the J-engine only if the J-only quartets carry at least kJengMinShare of the cost model's work (sampled,
+// summed in row order: a property of the problem, the same for every thread count); otherwise every quartet takes
+// the full path, as before Q27.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -64,10 +64,10 @@ constexpr std::uint64_t kJBlock = 256;  // ket pairs per block of the J-engine p
 constexpr int kMaxPairL = 20;            // la + lb of a shell pair (l <= 10 per shell)
 // J + K: the J-engine is used if the J-only quartets carry at least this share of the cost model's work (pcost products
 // of the computed quartets). Measured shares (def2-SVP, converged densities, threshold 1e-12; J + K / dJ + dK):
-// decane 0.023 / 0.062, sucrose 0.036 / 0.099 (no gain or slower with the J-engine), C33H68 0.129 / 0.426,
-// polyglycine-15 0.407 / 0.640 (faster; C33H68 J + K at 0.129 gained 0-7 % at 16 threads and was not reliably faster at
-// 1 thread, hence 0.2); docs/benchmarks.md (W52 Q27 follow-up).
-constexpr double kJengMinShare = 0.2;
+// decane 0.023 / 0.062, sucrose 0.036 / 0.099 (J-engine slower by 1-3 %), C33H68 0.193 / 0.428 (J + K: no gain at
+// 16 threads, not reliably faster at 1 thread; dJ + dK faster), polyglycine-15 0.407 / 0.640 (faster); hence 0.3.
+// docs/benchmarks.md (W52 Q27 follow-up).
+constexpr double kJengMinShare = 0.3;
 // density planes (symmetric + antisymmetric) from which the density-interleaved update is used. Its density loop
 // has a run-time trip count; below about a dozen planes the planar update with compile-time ket dims is faster
 // (AKL005 2026-12-24, J + K, 16 / 48 threads: heptane def2-SVP 12 planes 1.10 / 1.04 times the planar time, 16
@@ -369,21 +369,24 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   std::vector<double> rowcost(K_, 0.0);
   if (use_je && wantK) {
     // J + K: the J-engine pays off only where J-only quartets are a large part of the work (W52 Q27: small or compact
-    // molecules have few, cheap ones, and the J-engine's fixed costs then made J + K about 3 % slower). Per row, in q
-    // order: the cost model without the J-engine, the cost of the J-only and of all computed quartets; summed in
-    // row order, so the decision depends only on the problem (basis, densities, threshold), never on the thread count.
+    // molecules have few, cheap ones, and the J-engine's fixed costs then made J + K about 3 % slower). The share of
+    // the J-only quartets in the work of all computed ones is taken over the quartets with (p + q) % m == 0 (m = 32
+    // from 1024 kept pairs on, else 1: a lattice across all rows and columns; the pass costs about 0.1 % of a J + K
+    // call), per row in q order and summed in row order, so the decision depends only on the problem (basis,
+    // densities, threshold), never on the thread count.
+    // shortcut: a sampled share (only the J-engine yes / no decision depends on it, never the values; the lattice
+    // matched the full sum to 0.001 on the calibration systems, e.g. C33H68 0.1935 against 0.1933)
+    const size_t m = K_ >= 1024 ? 32 : 1;
     std::vector<double> rowjo(K_, 0.0), rowall(K_, 0.0);
     parallel_for(K_, nt, [&](size_t p, ThreadState&) {
       const Bra b = bra(p);
-      double c = 0.0, jo = 0.0, all = 0.0;
-      for (size_t q = 0; q <= p; ++q) {
+      double jo = 0.0, all = 0.0;
+      for (size_t q = (m - p % m) % m; q <= p; q += m) {
         const int w = path(b, q);
         const double pq = pcost[p] * pcost[q];
-        c += pq * (w == kSkip ? 0.01 : 1.0);  // = qcost without the J-engine (the single test decides the same)
         if (w == kJeng) jo += pq;
         if (w != kSkip) all += pq;
       }
-      rowcost[p] = c;
       rowjo[p] = jo;
       rowall[p] = all;
     });
@@ -391,21 +394,13 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     for (size_t p = 0; p < K_; ++p) jo += rowjo[p], all += rowall[p];
     use_je = jo >= kJengMinShare * all;
     split = use_je;
-    if (use_je)  // the cost model with the J-engine weights
-      parallel_for(K_, nt, [&](size_t p, ThreadState&) {
-        const Bra b = bra(p);
-        double c = 0.0;
-        for (size_t q = 0; q <= p; ++q) c += qcost(b, p, q);
-        rowcost[p] = c;
-      });
-  } else {
-    parallel_for(K_, nt, [&](size_t p, ThreadState&) {
-      const Bra b = bra(p);
-      double c = 0.0;
-      for (size_t q = 0; q <= p; ++q) c += qcost(b, p, q);
-      rowcost[p] = c;
-    });
   }
+  parallel_for(K_, nt, [&](size_t p, ThreadState&) {
+    const Bra b = bra(p);
+    double c = 0.0;
+    for (size_t q = 0; q <= p; ++q) c += qcost(b, p, q);
+    rowcost[p] = c;
+  });
   // rowstart[p] = estimated cost of the rows before p (rowstart[K_] = total)
   std::vector<double> rowstart(K_ + 1);
   double total = 0.0;
