@@ -890,6 +890,19 @@ counted once in the estimate and taken off the cap before the threads, the rest 
 | `coulomb_3c_hessian_general` / `_lowrank`, `coulomb_2c_hessian_general` (#50) | `HessianGeneral` (`aux`, `ndens` = rank, `natoms` = natom; no `aux`: the 2c form on `orb`) | probe over every route | chunk accumulators (`<= 128` upper triangles of `3 natom`, at most 128 MiB), transposed c, rank-1 density | fewer threads; error (the chunk plan is fixed: results are bit-identical, so it cannot shrink) |
 | `multipole_hessian` | `MultipoleHessian` (`order`, `natoms` = natom) | probe | the larger of the slot array (`<= 32 MiB`) and the chunk accumulators | fewer threads; error |
 
+```cpp
+bite::ExecOptions opt;
+opt.nthreads = 4;
+bite::WorkspaceArgs args;
+args.natoms = natom;
+args.order = 2;
+const std::size_t mp = bite::workspace_bytes(bite::Workload::MultipoleHessian, orb, opt, args);
+args.ndens = 1;
+const std::size_t jk4 = bite::workspace_bytes(bite::Workload::Coulomb4cDerivJK, orb, opt, args);
+opt.workspace_bytes_max = std::max(mp, jk4);  // the cap the two drivers can run under (fewer threads if it is tight)
+std::printf("multipole_hessian %zu bytes, coulomb_4c_deriv_jk %zu bytes\n", mp, jk4);
+```
+
 The C estimate for these is `bite_workspace_bytes_atoms` (`bite_workload_atoms`). Capped results are byte-identical to
 uncapped ones for every driver of the table except `coulomb_3c_deriv_atoms_mo` / `_half`, where a smaller cap shrinks
 the blocks of their blocked matrix products and so changes the rounding (documented for `buffer_bytes`; the tests allow
@@ -944,6 +957,17 @@ overload on caller-allocated memory. `bite::make_buffer(n, nthreads)` returns a 
 allocated without value-initialisation and zeroed (first touch) by the team; `bite::parallel_zero(p, n, nthreads)` does
 the same for memory you allocated. The results are bit-identical to the vector overloads (memcmp-tested at 1 and 16
 threads); `make_buffer` zeroes, so elements a driver does not write stay zero.
+
+```cpp
+bite::ExecOptions opt;
+opt.nthreads = 2;
+const std::size_t n4 = n * n * n * n;
+std::unique_ptr<double[]> eri = bite::make_buffer(n4, opt.nthreads);  // zeroed by the team, first touch in parallel
+bite::coulomb_4c(orb, eri.get(), opt);
+std::vector<double> more(n4, 1.0);
+bite::parallel_zero(more.data(), more.size(), opt.nthreads);  // the same for memory you allocated
+std::printf("eri[0] = %.6f, zeroed element = %g\n", eri[0], more[n4 - 1]);
+```
 
 ## 12. Accuracy
 
