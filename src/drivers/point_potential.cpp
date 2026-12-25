@@ -10,7 +10,8 @@
 // Per (pair, block): R tables of every primitive pair, scaled by 2 pi / p_k, in the box layout of the pair data,
 // written by md::hermite_r_point_box (SIMD across the points), then one product per (pair, block) turns the
 // Hermite-space potentials of all points into the contracted (spherical) AO blocks (dense: A[point][row], BLAS gemm;
-// contracted: transposed At[row][point] by tgemm, so that the products with F run along the points).
+// contracted: transposed At[row][point], by tgemm for s-s pairs and BLAS gemm otherwise, so that the products with
+// F run along the points).
 // Screening per (pair, block) first (issue #47, block_screen): skip the block, keep all its points, or test each point
 // (flags, then the kept indices); a partly kept block is contracted on the gathered kept points. Both give exactly the
 // per-point rule's (pair, point) set and the same operations per G element: bit-identical to the per-point code.
@@ -96,14 +97,16 @@ struct PairInfo {
 
 // At[r][j] = sum_k E[k][r] V[k][j] for r < nrows, j < ncol (ncol a multiple of 8): the transposed product of the
 // value path (E: pair data, row stride lde; V: Hermite rows of the block, stride ldv). Every element is one chain of
-// fused multiply-adds in the order k = 0, 1, ... from +0 (separate multiply and add without hardware FMA), whatever
-// the shape: the result does not depend on the thread count, the BLAS or its version. Register tiles of kTgemmRows
-// rows by 8 columns, the columns outer (the V tile of K x 8 stays in L1 for all rows). Replaces the BLAS gemm for
-// these small shapes (nrows = da db, K = nprim nherm, at most 128 columns), where its call overhead and, on
-// CPUs with AVX-512, its frequency penalty outweigh its kernels (docs/optimization-backlog.md row 41).
+// fused multiply-adds in the order k = 0, 1, ... from +0 (separate multiply and add without hardware FMA): the result
+// does not depend on the thread count, the BLAS or its version. Register tiles of kTgemmRows rows by 8 columns.
+// Used for nrows = 1 (s-s pairs) and K = nprim nherm <= kTgemmMaxK, where the BLAS call overhead (and, on CPUs with
+// AVX-512, its frequency penalty) outweighs its kernel (DUSK decane COSX: 22.9 -> 20.4 s; docs/optimization-
+// backlog.md row 41). Every other shape stays with the BLAS (R29 D1): one chain's rounding grows with K (9 x the
+// BLAS error at K = 11375), and without packing the kernel made calls with d to l = 8 shells 1.5-5 x slower.
 constexpr int kTgemmCols = 8;
 constexpr int kTgemmVecs = kTgemmCols / simd::width;
 constexpr int kTgemmRows = simd::width >= 4 ? 6 : simd::width == 2 ? 3 : 1;  // 12 (24, 8) accumulators
+constexpr int kTgemmMaxK = 256;
 template <int RB>
 BITE_SIMD_INLINE void tgemm_tile(int K, const double* E, size_t lde, const double* V, size_t ldv, double* C,
                                  size_t ldc) noexcept {
@@ -625,8 +628,8 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           continue;
         }
         // A[point][row] = sum_{kh} Vt[kh][point] E[kh][row]: one product per (pair, block) instead of the loop nest
-        // of kernel::hermite_apply (dense: BLAS gemm, single-threaded inside the task; contracted: tgemm). Same block
-        // shape for any thread count, so the result does not depend on it.
+        // of kernel::hermite_apply (BLAS gemm, single-threaded inside the task; contracted s-s pairs: tgemm). Same
+        // block shape for any thread count, so the result does not depend on it.
         const size_t oa = S.v[pi.i].offset, ob = S.v[pi.j].offset, da = S.dim[pi.i], db = S.dim[pi.j];
         const bool diag = pi.i == pi.j;
         if (dense) {
@@ -662,9 +665,13 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           }
         } else {
           // transposed product At[row][point] = sum_kh E[kh][row] Vt[kh][point]
-          // (all ldr columns: the padding columns repeat the first point and are not read)
+          // (tgemm writes all ldr columns: the padding columns repeat the first point and are not read)
           double* A = ws.alloc(sz(nrows) * ldr);
-          tgemm(nrows, ldr, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldr, A, ldr);
+          if (nrows == 1 && ldh <= sz(kTgemmMaxK))
+            tgemm(nrows, ldr, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldr, A, ldr);
+          else  // the BLAS (single-threaded in the task: its result does not depend on the thread count)
+            la::gemm(true, false, nrows, static_cast<int>(m), static_cast<int>(ldh), 1.0, d.E, d.nrows_pad, Vt,
+                     static_cast<int>(ldr), 0.0, A, static_cast<int>(ldr), 1);
           // Some points kept (issue #47): gather the kept points' F rows of both shells and each G row once,
           // accumulate along the compact points, scatter the G row back. Each G element receives the same products
           // in the same order as with fma_pts below: bit-identical, with (da + db) instead of da db indexed rows.

@@ -3299,3 +3299,26 @@ of the largest element (basis gradient: atom sums that cancel). DUSK: SCF energy
 convergence 4e-11), gradient by 4.1e-14 (max 2.6e-2); every run of one build gives the same bits. Boys:
 `boys_batch_simd_range` / `_exact`, 131072 arguments (T 40 .. 2200, all-large and mixed vectors), mmax 0 .. 15:
 3.6e7 values memcmp-equal to old.
+
+Follow-up (review R29 D1, same day): one FMA chain per element is less accurate than MKL beyond K = nprim nherm =
+256, and the unpacked kernel is slow for large shells. `$B/scratch/w52-q24/r29d1` (R29's reproducer `r29.cpp`, mode
+k: two shells of one l, 640 points, unscreened, G against a long-double contraction of the dense A; mode t: the
+same shells, 2560 points, `contract_point_potential` at 1 thread, best of 7; portable builds, AKL006).
+Columns: old = w8 (MKL for every shape), Q24 = b5e16ce (`tgemm` for every shape), now = `tgemm` for nrows = 1 and
+K <= 256 only, MKL otherwise:
+
+| l, nprim (K) | max err / max: old / Q24 / now | time Q24 / old (job 1) | time now / old (job 2, 2 rounds) |
+|---|---|---|---|
+| 2, 1 (35) | 3.1e-16 / 3.1e-16 / 3.1e-16 | 1.78 (0.56 -> 0.99 ms) | 1.15 / 1.17 (0.48 -> 0.55 ms) |
+| 2, 5 (875) | 2.6e-16 / 5.1e-16 / 2.6e-16 | 3.12 | 1.02 / 1.00 |
+| 4, 1 (165) | 4.0e-16 / 4.0e-16 / 4.0e-16 | 2.54 | 1.03 / 1.04 |
+| 4, 5 (4125) | 2.5e-16 / 7.8e-16 / 2.5e-16 | 4.79 | 1.00 / 1.01 |
+| 6, 3 (4095) | 8.2e-16 / 2.2e-15 / 8.3e-16 | 4.90 | 0.97 / 1.01 |
+| 6, 5 (11375) | 3.5e-16 / 3.2e-15 / 3.5e-16 | 4.03 | 1.00 / 1.00 |
+| 8, 5 (24225) | 2.0e-15 / 3.1e-15 / 2.0e-15 | 5.17 (3.9 -> 20.3 s) | 1.01 / 1.00 |
+
+The remaining 15 % at l = 2, K = 35 is probably the two-segment split of a 20-block call with 3 pairs (not
+measured separately). A variant with K
+blocks of 256 (partials added in block order) halved the error but stayed up to 2x above MKL at K = 4125 .. 11375
+and as slow as Q24. DUSK and the bench (def2-SVP, K <= 256): the shapes with nrows >= 2 are back on MKL; checker 47
+records memcmp-identical at 1 / 4 / 16 threads, 44 memcmp-equal to b5e16ce and 3 within 1.2e-16 of max.
