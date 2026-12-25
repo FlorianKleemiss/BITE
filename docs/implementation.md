@@ -555,7 +555,7 @@ $$W_k[h][r_Y] = (-1)^{|h|}\sum_{l}\sum_{h'}\tilde R_{kl}[h + h']\,E_Y[l][h'][r_Y
 
 with $\tilde R_{kl}$ the $R$ table of quartet $(k,l)$ scaled by $2\pi^{5/2}/(p_kq_l\sqrt{p_k+q_l})$. $R$ is evaluated at $\mathbf P_Y - \mathbf P_X$; then $R_{h+h'}(\mathbf P_Y - \mathbf P_X) = (-1)^{|h|+|h'|}R_{h+h'}(\mathbf P_X - \mathbf P_Y)$, so the ket sign reduces to $(-1)^{|h|}$ on the outer index for either orientation. The inner pair is contracted over $l$ inside $W_k$ before the outer $E$ product. That product therefore runs once per outer primitive pair, not once per quartet. Both $E$ matrices are already contracted and spherical.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 656–661
+Source: `src/integrals/coulomb_4c.cpp` lines 1058–1063
 ```cpp
   auto cost = [](const ShellPairData& X, const ShellPairData& Y) {
     const double nX = X.nprim, nY = Y.nprim, hX = X.nherm, hY = Y.nherm;
@@ -567,7 +567,7 @@ Source: `src/integrals/coulomb_4c.cpp` lines 656–661
 
 The orientation is the one with the smaller flop model: inner product $n_Xn_Yh_Xh_Y(n_{rY}+2)$ plus outer product $n_Xh_Xn_{rX}n_{rY}$.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 818–939
+Source: `src/integrals/coulomb_4c.cpp` lines 1246–1367
 ```cpp
         if (ys1) {
           for (int h = 0; h < nhX; ++h) {
@@ -727,7 +727,7 @@ $$W_k[h][r] = (-1)^{|h|}\sum_{l\ge k}\sum_{h'}w_{kl}\tilde R_{kl}[h+h']\,E[l][h'
 
 The second (outer) product of the full block becomes an elementwise product. No primitive-quartet screening is applied.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 558–581
+Source: `src/integrals/coulomb_4c.cpp` lines 819–842
 ```cpp
     for (int k = k0; k < k1; ++k) {
       const double pk = ab.p[k], xk = ab.Px[k], yk = ab.Py[k], zk = ab.Pz[k];

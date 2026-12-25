@@ -26,8 +26,13 @@ job's allowed set):
 Summarise either kind of run with `py -3 tools/overnight_summary.py <out dir> --md <file.md>` (needs scipy).
 
 - Suites: `1e`, `2c`, `3c`, `4c`, `micro` (single shell block), `batch` (SIMD helpers vs their scalar
-  versions); `--suite all` runs these. `mt` (thread scaling of the tensor drivers), `deriv`, `contracted` and
-  `scf` run only when named.
+  versions); `--suite all` runs these. `mt` (thread scaling of the tensor drivers), `deriv`, `contracted`,
+  `scf` and `eri4c` run only when named. `eri4c` (pinned, one thread) profiles `kernel::coulomb_4c` per class
+  (la lb|lc ld): `eri4c classes <system>` samples the Schwarz-surviving quartets of decane, sucrose or gly15
+  (def2-SVP / def2-TZVP) and prints per class the share, primitive quartets, ns per quartet and the share of the
+  kernel time; `eri4c highl` times random contracted classes up to l = 5 and some l = 6 ones. With
+  `BITE_BENCH_ERI4C_DUMP=<prefix>` every case writes its blocks, and `bench/eri4c_compare.py` compares the dumps of
+  two builds (memcmp count, largest deviation relative to the block maximum).
 - Pinning: the single-thread suites are pinned to one logical CPU. `mt`, `contracted`, `scf` and the driver
   cases of `deriv` release the pin and set the thread count with `num_threads` only.
 
@@ -3428,3 +3433,43 @@ decane / def2-SVP B3LYP COSX, 16 threads, n = 10 interleaved against 765eca4 (on
 
 Peak RSS unchanged (3354 / 3545 MB). Checker: 47 records memcmp-identical at 1 / 4 / 16 threads and memcmp-equal to
 b5e16ce (every product of these H / C / N / O systems takes the same path), so the DUSK energies and gradients are b5e16ce's.
+## AKL005 / AKL003G, 2026-12-25: four-centre kernel, fused small-class steps (W52 Q31, backlog row 42)
+
+Profile before (gperftools, `build_jk conv @1t gly15/def2-SVP K`, 99.9 s per call, base f8ef1a8 + bench commits):
+kernel overhead (batching, call set-up, copies) 21.8 %, inner contraction (`gemm1`, W = R E_Y) 18.4 %, Boys
+13.4 %, outer contraction (`gemm_seg`, C += E_X^T W) 12.1 %, R recursion 10.5 %, `jk_direct` driver 10.2 %,
+digestion (J/K scatter) 8.6 %, primitive-quartet data 2.0 %, screening 1.6 %, (ss|ss) 1.4 %. There is no separate
+HRR or cart -> sph stage: the pair E matrices carry contraction and the spherical transform. Per-class micro bench
+(`bite_bench --suite eri4c`, new; `eri4c classes <sys>`: 300000 Schwarz-surviving quartets sampled, up to 3000 per
+class; `eri4c highl`: random quartets of every class up to l = 5 plus l = 6 classes; `BITE_BENCH_ERI4C_DUMP` writes
+the blocks, `bench/eri4c_compare.py` compares two dumps): (ss|ss) 230 ns, (sp|ss) 495 ns, (pp|pp) 1540 ns per quartet
+(gly15 def2-SVP, 1 thread); 70 % of the time is in classes with both pair L <= 2, 90 % with L <= 3.
+
+Change: for quartets whose pairs both have L <= 3 one fused step per outer primitive with compile-time Hermite
+counts (W = R E_Y, C += E_X^T W directly in the output layout) and a lean driver when all outer primitives fit one
+batch (the same lanes, R and sums as the generic loop). Every element gets the same FMA sequence as before:
+bit-identical (memcmp of all blocks: `eri4c highl` 1416 / 1416, `eri4c classes gly15/def2-SVP` 141208 / 141208,
+`decane/def2-TZVP` 164871 / 164871; `build_jk` K hashes unchanged).
+
+Same-job old / new (1 thread, pinned, not `ab.sh`): `build_jk conv` K gly15 def2-SVP 127.8 -> 111.3 s (0.87),
+decane def2-SVP 9.52 -> 8.46 s (0.89, mean of 2); eri4c classes mean ns per quartet gly15 def2-SVP 0.90, s / p
+classes 0.83-0.86 (`bench/q31-t1`, `bench/q31-t2`).
+
+`ab.sh` n = 10, old = d9865b1 (`wt/w52-q31-base`, bench commits only), new = d697fb4, new / old median with 95 % interval
+(shared AKL005 / AKL002G nodes, Xeon Platinum 8160; `bench/20261225-*-q31ab-*`):
+
+| case | new / old |
+|---|---|
+| build_jk conv @1t gly15/def2-SVP K | 0.900 [0.888, 0.913] (n = 16: two 8-round jobs pooled) |
+| build_jk conv @16t gly15/def2-SVP K / J+K / J / dJ+dK | 0.931 [0.881, 0.985] / 0.919 [0.874, 0.965] / 0.912 [0.870, 0.955] / 0.936 [0.884, 0.991] |
+| build_jk conv @1t decane/def2-SVP K / J+K / J / dJ+dK | 0.899 [0.886, 0.912] / 0.890 [0.870, 0.910] / 0.888 [0.873, 0.903] / 0.908 [0.893, 0.924] |
+| mt (ab\|cd) benzene/def2-SVP dense @1t | 0.930 [0.905, 0.956] |
+| mt (ab\|cd) benzene/def2-SVP dense @8t / @32t (32-cpu job) | no difference (0.918 [0.783, 1.076] / 1.041 [0.922, 1.176]) |
+| deriv benzene/def2-SVP coulomb_4c_gradient J+K @1t | 0.944 [0.911, 0.979] |
+| deriv benzene/def2-SVP coulomb_4c_gradient J+K @8t (32-cpu job) | no difference (0.991 [0.896, 1.097]) |
+
+All `build_jk` J / K hashes are identical old vs new and 1 vs 16 threads. At 16 threads the gain is smaller because
+`jk_direct` (driver, digestion) is a larger share (25 %). High-l classes (pair L >= 4, not on the new path;
+`eri4c highl`, best of 3, `bench/q31-t4`): geometric mean 1.014 over 215 classes, per-class scatter 0.89-1.39 with
+single quartets of up to 50 ms; no `ab.sh` evidence either way.
+
