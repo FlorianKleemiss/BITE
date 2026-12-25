@@ -3249,3 +3249,26 @@ n = 252, eigenvalue pairs split by 1e-14 relative) gave 5.7e-10, which exceeds t
 <= 9e-11). Near-degenerate pairs determine the eigenvectors only to that level, MKL is not better defined there.
 Workspace: the peak RSS at n = 3000 (input matrix 72 MB) is 253 MB (1 thread; 316 MB with 16 threads) against 141 MB for the
 old code (tred2 / tql2), about 1.8 times.
+
+## AKL005 / AKL003G, 2026-12-25: four-centre kernel, fused small-class steps (W52 Q31, backlog row 42)
+
+Profile before (gperftools, `build_jk conv @1t gly15/def2-SVP K`, 99.9 s per call, base f8ef1a8 + bench commits):
+kernel overhead (batching, call set-up, copies) 21.8 %, inner contraction (`gemm1`, W = R E_Y) 18.4 %, Boys
+13.4 %, outer contraction (`gemm_seg`, C += E_X^T W) 12.1 %, R recursion 10.5 %, `jk_direct` driver 10.2 %,
+digestion (J/K scatter) 8.6 %, primitive-quartet data 2.0 %, screening 1.6 %, (ss|ss) 1.4 %. There is no separate
+HRR or cart -> sph stage: the pair E matrices carry contraction and the spherical transform. Per-class micro bench
+(`bite_bench --suite eri4c`, new; `eri4c classes <sys>`: 300000 Schwarz-surviving quartets sampled, up to 3000 per
+class; `eri4c highl`: random quartets of every class up to l = 5 plus l = 6 classes; `BITE_BENCH_ERI4C_DUMP` writes
+the blocks, `bench/eri4c_compare.py` compares two dumps): (ss|ss) 230 ns, (sp|ss) 495 ns, (pp|pp) 1540 ns per quartet
+(gly15 def2-SVP, 1 thread); 70 % of the time is in classes with both pair L <= 2, 90 % with L <= 3.
+
+Change: for quartets whose pairs both have L <= 3 one fused step per outer primitive with compile-time Hermite
+counts (W = R E_Y, C += E_X^T W directly in the output layout) and a lean driver when all outer primitives fit one
+batch (the same lanes, R and sums as the generic loop). Every element gets the same FMA sequence as before:
+bit-identical (memcmp of all blocks: `eri4c highl` 1416 / 1416, `eri4c classes gly15/def2-SVP` 141208 / 141208,
+`decane/def2-TZVP` 164871 / 164871; `build_jk` K hashes unchanged).
+
+Same-job old / new (1 thread, pinned, not `ab.sh`): `build_jk conv` K gly15 def2-SVP 127.8 -> 111.3 s (0.87),
+decane def2-SVP 9.52 -> 8.46 s (0.89, mean of 2); eri4c classes mean ns per quartet gly15 def2-SVP 0.90, s / p
+classes 0.83-0.86 (`bench/q31-t1`, `bench/q31-t2`).
+
