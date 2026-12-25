@@ -13,7 +13,7 @@ and Python. Programs that call libcint today can switch function by function
 
 ```cpp
 #include <bite/bite.hpp>
-const bite::Basis basis = bite::make_basis(atoms, bite::load_gaussian94("def2-svp.gbs"), bite::Angular::Spherical);
+const bite::Basis basis = bite::make_basis(atoms, bite::load_gaussian94("data/basis/def2-svp.gbs"), bite::Angular::Spherical);
 const std::vector<double> S = bite::overlap(basis);   // row-major nbf x nbf, OpenMP-parallel
 ```
 

@@ -345,3 +345,14 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
 * Driver results are bit-identical across thread counts, the `DensityFitter` Cholesky path included (fixed-tile
   factorisation and inverse root). Only its eigen path needs the metric thread count held fixed, see
   [guide.md](guide.md#7-threading).
+
+## 8. Code examples in the documents
+
+Every ```` ```cpp ```` and ```` ```c ```` fence in `README.md` and `docs/*.md` is compiled by the ctest `docs.examples_compile`
+(`tools/check_doc_examples.py`, shared setup `tests/docs/prelude.hpp`: water / def2-SVP with `atoms`, `basis` (= `orb`), `aux`,
+`D`, `W`, `n`, `natom`, `naux`, `nuclei`, `batch`, ...). A block with `int main(` is a complete program, built and run from the
+source directory (a `// prints: text` comment must then appear in its output). Any other block is a snippet: compiled as a function body,
+`#include` lines hoisted, run. Fence flags: ```` ```cpp compile-only ```` (compile, do not run), ```` ```cpp nocompile ```` (pseudo-code or a
+fragment of a larger program, skipped). `inline`/`template` blocks go to file scope. A block directly under a
+`Source: ...` line is a verbatim source excerpt checked by `tools/report/check_excerpts.py` instead. ````c` blocks are complete
+programs, syntax-checked against `bite.h`. Change an API: run the test, fix the document, do not mark it `nocompile`.
