@@ -3007,6 +3007,11 @@ above), so the work distribution was left alone. The fused call has about a thir
 flops (estimate over the propane quartets: 8.2 against 24.5 GFMA), but small classes are set-up bound, so the gain
 is 8-11 %. Output: largest deviation from the old code 5.6e-13 absolute (1.7e-14 of the largest element, heptane;
 decane 4.7e-13, 9.0e-15), identical for 1 and 16 threads (memcmp, one density per process). Screening unchanged.
+The 1.7e-14 is specific to these molecules. Review R25 (96 random 3-atom molecules, l <= 6, J / K / J+K, omega 0 and +-0.3,
+sph / cart) measured new against old up to 5e-13 of max|H| for well-conditioned cases (exponents 0.25..4) and up to 1.6e-11 for
+ill-conditioned ones (exponents 0.08..60); reversing the shell order in the same library changes H by 4e-12..2.8e-11, so the
+difference is shell-reordering noise, and the agreement with 5-point finite differences of coulomb_4c_gradient (screening off) is unchanged
+(max error / max|H| 5.909e-11 old, 5.908e-11 new).
 
 ## AKL002, 2026-12-24: `multipole_hessian` work distribution (BITE #43 follow-up, backlog row 38)
 
