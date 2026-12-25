@@ -1448,16 +1448,13 @@ void sytrd_blocked(int n, double* A, double* d, double* e, Reflectors& R, int nt
     // One team per panel. Phases separated by barriers; every partition depends on n and the column only, and every
     // element and partial sum is computed by one thread in a fixed order. Scalars (tau, the dot products' sums) are
     // computed by every thread from the same shared values, so they agree.
-#if BITE_HAVE_OPENMP
-#pragma omp parallel num_threads(nt) if (nt > 1)
-#endif
-    {
-#if BITE_HAVE_OPENMP
-      const int tid = omp_get_thread_num();
-#else
-      const int tid = 0;
-      (void)nt;
-#endif
+    // The team's work is a lambda that the parallel region calls (its omp for constructs are orphaned worksharing
+    // constructs of that team): clang outlines a parallel region into a function of its own, which in the AVX2 copy
+    // of this source (BITE_BLAS=NONE, cmake/isa_avx2_tu.cpp.in) does not get the target("avx2,fma") of the pragma
+    // region, so sd::vd code written directly in the region was an ABI error there (XREV_W8 F1). The lambda is a
+    // function defined inside the region and gets the target; tests/isa_dispatch_objs.sh checks that no function of
+    // a copy contains SSE (non-VEX) code.
+    auto team = [&](int tid) {
       // the panel's columns (lower part) column by column, pc[j m + i - k0] = A(i, k0 + j); A keeps the values of
       // the panel start, which the products of the later columns need
 #if BITE_HAVE_OPENMP
@@ -1660,7 +1657,14 @@ void sytrd_blocked(int n, double* A, double* d, double* e, Reflectors& R, int nt
         gemm_nt_sub(iw, jw, k2, P.data() + at(i0, 0, k2), k2, Qm.data() + at(j0, 0, k2), k2, A + at(r0u + i0, r0u + j0, n), n,
                     i0 == j0, tbuf[static_cast<size_t>(tid)]);
       }
-    }
+    };
+#if BITE_HAVE_OPENMP
+#pragma omp parallel num_threads(nt) if (nt > 1)
+    team(omp_get_thread_num());
+#else
+    (void)nt;
+    team(0);
+#endif
   }
   d[n - 1] = A[at(n - 1, n - 1, n)];
 }

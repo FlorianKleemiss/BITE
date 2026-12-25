@@ -3,7 +3,8 @@
 // (isa::set_mode(0), the test hook) and with the AVX2 copies (set_mode(1)); the two agree to 1e-12 relative to the
 // largest element, each mode is deterministic (a second run is bit-identical) and build_jk / coulomb_4c_gradient give
 // the same bits for 1 and 3 threads in each mode; likewise for the drivers dispatched later (ECP, point potentials,
-// StoredJK, the built-in linear algebra without BLAS). Other builds and CPUs: only the bookkeeping is checked. The
+// StoredJK, the built-in linear algebra without BLAS, the #51 per-atom 3c derivative kernels and the blocked eigh with
+// its OpenMP team). Other builds and CPUs: only the bookkeeping is checked. The
 // instruction-level checks (no VEX code outside the avx2 namespace and the copies) are the ctest entry
 // unit.isa_dispatch_objs (tests/isa_dispatch_objs.sh).
 #include <doctest.h>
@@ -97,6 +98,7 @@ TEST_CASE("isa dispatch: AVX2 + FMA copies against the baseline kernels") {
   const int natom = static_cast<int>(atoms.size());
   const Vec D = core_density(orb, atoms);
   const Vec c(aux.nbf(), 0.01);
+  const std::vector<int> atoms3{0, 1, 2};
   const std::vector<Case> cases = {
       {"coulomb_4c", [&](int nt) { return coulomb_4c(orb, threads(nt)); }, false},
       {"coulomb_3c_packed", [&](int nt) { return coulomb_3c_packed(orb, aux, threads(nt)); }, false},
@@ -134,6 +136,11 @@ TEST_CASE("isa dispatch: AVX2 + FMA copies against the baseline kernels") {
        },
        false},
       {"coulomb_2c_deriv", [&](int nt) { return coulomb_2c_deriv(aux, threads(nt)); }, false},
+      // #51 kernels contract_deriv_pair_rows / coulomb_3c_deriv_ket_contracted (XREV_W8 F2: their copies were dead)
+      {"coulomb_3c_deriv_atoms_density",
+       [&](int nt) { return coulomb_3c_deriv_atoms_density(orb, aux, D, atoms3, threads(nt)); }, true},
+      {"coulomb_3c_deriv_atoms_coefficients",
+       [&](int nt) { return coulomb_3c_deriv_atoms_coefficients(orb, aux, c, atoms3, threads(nt)); }, true},
   };
   compare_modes(cases);
 }
@@ -181,6 +188,12 @@ TEST_CASE("isa dispatch: ECP / point potentials / StoredJK / built-in linear alg
       for (int k = 0; k < n; ++k) v += M[static_cast<std::size_t>(i * n + k)] * M[static_cast<std::size_t>(j * n + k)];
       S[static_cast<std::size_t>(i * n + j)] = v + (i == j ? n : 0.0);
     }
+  const int ne = 300;
+  Vec E(static_cast<std::size_t>(ne) * ne);
+  for (int i = 0; i < ne; ++i)
+    for (int j = 0; j <= i; ++j)
+      E[static_cast<std::size_t>(i * ne + j)] = E[static_cast<std::size_t>(j * ne + i)] =
+          std::sin(0.37 * (i + 1) * (j + 2)) + (i == j ? 0.01 * i : 0.0);
   const std::vector<Case> cases = {
       {"ecp", [&](int nt) { return ecp(bh, cs, threads(nt)); }, true},
       {"ecp_gradient", [&](int nt) { return ecp_gradient(bh, cs, Dh, threads(nt)); }, true},
@@ -230,6 +243,17 @@ TEST_CASE("isa dispatch: ECP / point potentials / StoredJK / built-in linear alg
          return L;
        },
        false},
+      // n > kSymvSerial: the reduction's panels run in an OpenMP team (XREV_W8 F1); the built-in eigh gives the same
+      // bits for every thread count, LAPACK need not
+      {"la::eigh n = 300",
+       [&](int nt) {
+         Vec V = E;
+         Vec w(static_cast<std::size_t>(ne));
+         REQUIRE(la::eigh(ne, V.data(), w.data(), nt) == 0);
+         V.insert(V.end(), w.begin(), w.end());
+         return V;
+       },
+       !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)},
   };
   compare_modes(cases);
 }

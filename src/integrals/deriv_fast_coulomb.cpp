@@ -680,6 +680,10 @@ void coulomb_4c_deriv(const DerivPair& ab, const DerivPair& cd, double omega, un
                       double* out);
 void coulomb_4c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
                       Angular ang, unsigned mask, Workspace& ws, double* out);
+DerivPair contract_deriv_pair_rows(const DerivPair& ab, int nw, const double* w, std::size_t wstride, Workspace& ws);
+void coulomb_3c_deriv_ket_contracted(const DerivPair& ab, const ShellPairData& c, double omega, unsigned mask,
+                                     int nvec, const double* cvec, std::size_t cstride, Workspace& ws, double* gA,
+                                     double* gC);
 ContractedBra contract_deriv_bra(const DerivPair& ab, const double* w, Workspace& ws);
 void coulomb_3c_deriv_contracted(const ContractedBra& cb, const ShellPairData& c, const double* cvec, double omega,
                                  Workspace& ws, double g[3][3]);
@@ -905,6 +909,7 @@ void coulomb_4c_deriv(const ShellView& a, const ShellView& b, const ShellView& c
 // before the Hermite -> AO products (nvec instead of ncol columns).
 
 DerivPair contract_deriv_pair_rows(const DerivPair& ab, int nw, const double* w, std::size_t wstride, Workspace& ws) {
+  BITE_ISA_TRY_AVX2(contract_deriv_pair_rows(ab, nw, w, wstride, ws));
   require(ab.base.E != nullptr, "bite::kernel::contract_deriv_pair_rows: pair lacks the plain Hermite expansion");
   require(nw >= 1, "bite::kernel::contract_deriv_pair_rows: needs at least one weight vector");
   DerivPair r = ab;
@@ -968,6 +973,7 @@ DerivPair contract_deriv_pair_rows(const DerivPair& ab, int nw, const double* w,
 void coulomb_3c_deriv_ket_contracted(const DerivPair& ab, const ShellPairData& c, double omega, unsigned mask,
                                      int nvec, const double* cvec, std::size_t cstride, Workspace& ws, double* gA,
                                      double* gC) {
+  BITE_ISA_TRY_AVX2(coulomb_3c_deriv_ket_contracted(ab, c, omega, mask, nvec, cvec, cstride, ws, gA, gC));
   const ShellPairData& base = ab.base;
   if (base.one_centre || !c.one_centre)
     throw std::invalid_argument("bite::kernel::coulomb_3c_deriv_ket_contracted: expects a pair and a one-centre shell");

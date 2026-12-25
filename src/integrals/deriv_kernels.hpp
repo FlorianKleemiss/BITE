@@ -195,6 +195,7 @@ BITE_ISA_END
 /// have nw (base) and 3 nw (da, rows [x][d]) rows, so coulomb_3c_deriv on the result returns contracted blocks:
 /// A: [3][nw][c], C: [3][nw][c] (B by translational invariance on the contracted values). The primitive arrays still
 /// point into the original pair's workspace; the new matrices live in ws. da only if ab has it.
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 DerivPair contract_deriv_pair_rows(const DerivPair& ab, int nw, const double* w, std::size_t wstride, Workspace& ws);
 /// d(ab|c) contracted over the auxiliary functions with nvec coefficient vectors cvec[v][col] (stride cstride, col over
 /// the block columns of c): gA[v][x][r] = sum_col cvec[v][col] d(ab|c)[r][col]/dA_x (mask kDerivA, needs ab.da), gC
@@ -203,6 +204,7 @@ DerivPair contract_deriv_pair_rows(const DerivPair& ab, int nw, const double* w,
 void coulomb_3c_deriv_ket_contracted(const DerivPair& ab, const ShellPairData& c, double omega, unsigned mask,
                                      int nvec, const double* cvec, std::size_t cstride, Workspace& ws, double* gA,
                                      double* gC);
+BITE_ISA_END
 /// Density-contracted (ab|c) gradient pieces (RI-J), all centres:
 ///   g[centre][x] = sum_{rows r, cols f} w[r] cvec[f] d(ab|c)[r][f] / d centre_x,   centres A, B, C
 /// with the contracted bra (contract_deriv_bra) of one pair and one density block w. No block is formed.
