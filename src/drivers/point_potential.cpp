@@ -159,8 +159,12 @@ struct PotTask {
   std::size_t q0 = 0, q1 = 0;  // pairs [q0, q1)
   double cost = 0.0;
 };
-// Contracted potentials with fewer blocks than this split each block into two pair segments (run()).
+// Contracted potentials with fewer blocks than this split each block into two pair segments (run()) ...
 constexpr std::size_t kSegmentBlocks = 48;
+// ... if the second segments' G rows (seg_buf: blocks x ndens x nbf x kBlock doubles, a per-call buffer outside the
+// workspace cap of #44) fit this many bytes; larger calls (ndens 8, nbf 1500: 0.6 GB) run with one segment. Data
+// shape only: the same for every thread count and every ExecOptions (R29 D2).
+constexpr std::size_t kSegmentBufBytes = std::size_t{64} << 20;
 // The gradient splits each block into ceil(kGradTasks / blocks) pair segments, at most kGradMaxSegments
 // (gradient_run(); each segment boundary reassociates the sums of the basis gradient).
 constexpr std::size_t kGradTasks = 96;
@@ -397,9 +401,10 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   // energy calls of 8192 points) every G element receives its pair terms in one chain as before: bit-identical to
   // the unscheduled code. With two, the second segment's G rows are kept in seg_buf (the size of G) and added after
   // the chunk's tasks: out = (out + G_first) + G_second, which depends on the segment boundary (data only), not on
-  // the thread count or on the order the tasks ran in.
+  // the thread count or on the order the tasks ran in. seg_buf is bounded by kSegmentBufBytes (one segment above).
   const int nthreads = drv::resolve_threads(opt.nthreads);
-  const size_t nseg = !dense && nblk >= 2 && nblk < kSegmentBlocks ? 2 : 1;
+  const bool seg_fits = nblk * nd * n * kBlock * sizeof(double) <= kSegmentBufBytes;
+  const size_t nseg = !dense && nblk >= 2 && nblk < kSegmentBlocks && seg_fits ? 2 : 1;
   const double omega = opt.omega;
   for (size_t c = 0; c + 1 < chunk.size(); ++c) {
     const size_t c0 = chunk[c], c1 = chunk[c + 1];
