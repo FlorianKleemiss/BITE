@@ -53,8 +53,8 @@ per route the failures and the worst error per total-L band.
 ## Test time scaling (slow builds)
 Sanitizer, valgrind and emulator runs are 3-10 times slower than the normal build. Two knobs, no source edits:
 - `BITE_TEST_TIME_SCALE` (environment, float > 0, default 1; invalid values count as 1) multiplies the limit of the
-  in-test watchdogs: `unit.test_jk_window_stress` (900 s, above its ctest TIMEOUT of 600 s, so ctest decides on a loaded machine; slow builds raise the ctest timeout too: `ctest --timeout`) and `unit.test_robustness` (240 s without progress). Helper:
-  `tests/common/time_scale.hpp`. Example: `BITE_TEST_TIME_SCALE=4 ctest --timeout 3000 -R test_jk_window_stress`.
+  in-test watchdogs: `unit.test_jk_window_stress` (900 s, above its ctest TIMEOUT of 600 s, so ctest decides on a loaded machine; slow builds also raise the ctest TIMEOUT property, see below) and `unit.test_robustness` (240 s without progress). Helper:
+  `tests/common/time_scale.hpp`. Example: `BITE_TEST_TIME_SCALE=4 ctest -R test_jk_window_stress`.
 - The ctest `TIMEOUT` properties (CMake, unchanged) are not scaled by `ctest --timeout` (that only sets the default for
   tests without a property; `CTEST_TEST_TIMEOUT` likewise). To scale them, set the property again from a file listed in
   the directory property `TEST_INCLUDE_FILES` (read by ctest after the tests are defined), as `scripts/san.sh` does:
