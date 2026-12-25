@@ -38,9 +38,9 @@
 #include "bite/grid.hpp"
 #include "bite/hessians.hpp"
 #include "bite/point_potential.hpp"
-#include "drivers/jk_rule.hpp"
 #include "drivers/mo_eri_plan.hpp"
 #include "drivers/parallel.hpp"
+#include "drivers/jk_rule.hpp"
 
 namespace bite {
 
