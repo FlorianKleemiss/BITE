@@ -13,14 +13,17 @@
 // final steps (unpacking J, symmetrising J and K) run over the threads.
 // Quartets whose four shells have 1, 3 or 5 functions (s, p, spherical d) run a kernel compiled for that
 // shape (81 instantiations: block sums in registers, one update of J / K per block, FMA where available);
-// the others the general per-element update.
+// the others the general per-element update. The K part of the compiled shapes is one function (k_block, lanes
+// over the last ket index with more than one function, contiguous loads and broadcasts only) shared by both paths.
 // With one symmetric density in memory a bra row runs in row_one: the same arithmetic with independent
 // accumulators in four-double vector lanes, the screening test first over the row's kets (four at a time; skipped
 // for a row whose weakest ket passes with the bra weight alone), the kernels reading one precomputed record per
 // ket (KetRec); on x86-64 CPUs with AVX-512 an x86-64-v4 clone of it (chosen once by CPUID; bit-identical). The
-// value store has 3 doubles of padding for the whole-vector loads at block ends. Kets stay in Schwarz order
-// (grouping them by shape inside segments of 64 kets was 1.2 times slower: locality of the J / K / D accesses of
-// consecutive kets; I70 found the same for whole rows and segments of 16).
+// value store has 3 doubles of padding for the whole-vector loads at block ends, the chunk buffers, the density
+// planes and the streaming windows as many. Each block in memory prefetches the values 4 KiB ahead of it.
+// Kets stay in Schwarz order (grouping them by shape inside segments of 64 kets was 1.2 times slower: locality of
+// the J / K / D accesses of consecutive kets; I70 found the same for whole rows and segments of 16, Q20 1.5 times
+// for whole rows).
 // Portable builds (core/isa.hpp): the contraction (drv::sjk::contract) also has an AVX2 + FMA copy, whose row kernels
 // and AVX-512 clones fuse like those of an x86-64-v3 build (the baseline's clones do not: no FMA in its source);
 // planning, computing, saving and loading the stored values are baseline code.
@@ -474,6 +477,168 @@ BITE_SIMD_INLINE v4d v4_sum4(v4d S0, v4d S1, v4d S2, v4d S3) {
   const v4d hi = v4_make(S0[2] + S0[3], S1[2] + S1[3], S2[2] + S2[3], S3[2] + S3[3]);
   return v4_add(lo, hi);
 }
+/// Software prefetch distance ahead of the value stream of a bra row (bytes; 2 .. 16 KiB measured on P1_test,
+/// Xeon 8160: 4 KiB best)
+constexpr size_t kPrefetchAhead = 4096;
+/// Prefetches the cache lines of [p + kPrefetchAhead, p + kPrefetchAhead + bytes): called with the block being
+/// contracted, so the lines of the blocks that follow it in the row are requested ahead of the hardware prefetcher
+/// (which stops at 4 KiB page boundaries; 2026-12-24, Q20: J 1.25 times, J + K 1.1 times faster on P1_test at 1
+/// thread, where I46 had found prefetching slower with the former K kernel). A prefetch never faults, also past the
+/// end of the store.
+BITE_SIMD_INLINE void prefetch_ahead(const double* p, size_t bytes) {
+#if defined(__clang__) || defined(__GNUC__)
+  const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p) + kPrefetchAhead;
+  for (size_t o = 0; o < bytes; o += 64) __builtin_prefetch(reinterpret_cast<const void*>(a + o));
+#else
+  (void)p;
+  (void)bytes;
+#endif
+}
+/// p[0..3] += x
+BITE_SIMD_INLINE void v4_addto(double* p, v4d x) { v4_store(p, v4_add(v4_load(p), x)); }
+/// x with lanes keep .. 3 set to +0 (exactly, also where x holds inf or NaN); keep in 1 .. 4
+template <size_t keep>
+BITE_SIMD_INLINE v4d v4_keep(v4d x) {
+  if constexpr (keep >= 4) {
+    return x;
+  } else {
+#if defined(__clang__)
+    return __builtin_shufflevector(x, v4_set1(0.0), 0, keep > 1 ? 1 : 5, keep > 2 ? 2 : 6, 7);
+#else
+    for (size_t l = keep; l < 4; ++l) x[l] = 0.0;
+    return x;
+#endif
+  }
+}
+/// Vector t of a segment of F doubles in vectors of four: the lanes past the segment set to +0
+template <size_t F>
+BITE_SIMD_INLINE v4d seg_keep(v4d x, size_t t) {
+  constexpr size_t NV = (F + 3) / 4;
+  return t + 1 < NV ? x : v4_keep<F - 4 * (NV - 1)>(x);
+}
+
+/// p[o] += the sum of the lanes of acc[o][0] + ... + acc[o][NV-1], o < FO (four o at a time through v4_sum4: one
+/// vector update of p per four, +0 added past FO)
+template <size_t FO, size_t NV>
+BITE_SIMD_INLINE void reduce_add(double* p, const v4d (&acc)[FO][NV]) {
+  constexpr size_t FO4 = (FO + 3) / 4 * 4;
+  v4d s[FO4];
+  for (size_t o = 0; o < FO4; ++o) s[o] = v4_set1(0.0);
+  for (size_t o = 0; o < FO; ++o) {
+    s[o] = acc[o][0];
+    for (size_t t = 1; t < NV; ++t) s[o] = v4_add(s[o], acc[o][t]);
+  }
+  if constexpr (FO == 1) {
+    p[0] += (s[0][0] + s[0][1]) + (s[0][2] + s[0][3]);
+  } else {
+    for (size_t g = 0; g < FO; g += 4) v4_addto(p + g, v4_sum4(s[g], s[g + 1], s[g + 2], s[g + 3]));
+  }
+}
+
+/// K of one block of compiled shape (FI x FJ | FK x FL) and one density, from v = deg (ab|cd) as stored ([a][b][c][d]):
+///   K[a][c] += v D[b][d],  K[a][d] += v D[b][c],  K[b][c] += v D[a][d],  K[b][d] += v D[a][c]
+/// (Dd, Ka: n x n, rows oi + a, oj + b, columns ok + c, ol + d). The lanes run over the last ket index with more than
+/// one function, e (d, or c if FL = 1; o is the other ket index): the terms K[.][e] are lane-wise sums over the
+/// block, the terms K[.][o] lane-wise partial sums over e, reduced once per block row (reduce_add). Every vector is a
+/// contiguous load or a broadcast, so a block has no element inserts or extracts beyond that reduction (the per-element
+/// gathers and lane extracts of the former kernel were the cost of K, 2026-12-24, Q20). The same order for every
+/// call: the row kernels and the per-run kernels give the same bits. FK = FL = 1: scalar sums.
+/// Reads up to 3 doubles past the block and past the D row segments (padded stores; the lanes past a segment are
+/// set to +0 before they enter a sum, so whatever they hold does not matter) and adds +0 to up to 3 doubles past the K
+/// row segments (padded buffers; an accumulator is never -0, so adding +0 leaves it unchanged).
+template <size_t FI, size_t FJ, size_t FK, size_t FL>
+BITE_SIMD_INLINE void k_block(const double* v, const double* Dd, double* Ka, size_t n, size_t oi, size_t oj, size_t ok,
+                              size_t ol) {
+  if constexpr (FK == 1 && FL == 1) {
+    double kak[FI] = {}, kal[FI] = {}, kbk[FJ] = {}, kbl[FJ] = {};
+    for (size_t a = 0; a < FI; ++a) {
+      const double dak = Dd[(oi + a) * n + ok], dal = Dd[(oi + a) * n + ol];
+      for (size_t b = 0; b < FJ; ++b) {
+        const double x = v[a * FJ + b], dbk = Dd[(oj + b) * n + ok], dbl = Dd[(oj + b) * n + ol];
+        kak[a] = madd(x, dbl, kak[a]);  // K[a][c] += (ab|cd) D[b][d]
+        kal[a] = madd(x, dbk, kal[a]);  // K[a][d] += (ab|cd) D[b][c]
+        kbk[b] = madd(x, dal, kbk[b]);  // K[b][c] += (ab|cd) D[a][d]
+        kbl[b] = madd(x, dak, kbl[b]);  // K[b][d] += (ab|cd) D[a][c]
+      }
+    }
+    for (size_t a = 0; a < FI; ++a) {
+      Ka[(oi + a) * n + ok] += kak[a];
+      Ka[(oi + a) * n + ol] += kal[a];
+    }
+    for (size_t b = 0; b < FJ; ++b) {
+      Ka[(oj + b) * n + ok] += kbk[b];
+      Ka[(oj + b) * n + ol] += kbl[b];
+    }
+    return;
+  } else {
+    constexpr size_t FE = FL > 1 ? FL : FK, FO = FL > 1 ? FK : 1, NE = (FE + 3) / 4;
+    const size_t oe = FL > 1 ? ol : ok, oo = FL > 1 ? ok : ol;
+    v4d dae[FI][NE], dbe[FJ][NE];  // D[a][e], D[b][e] (lanes past e: +0)
+    for (size_t a = 0; a < FI; ++a)
+      for (size_t t = 0; t < NE; ++t) dae[a][t] = seg_keep<FE>(v4_load(Dd + (oi + a) * n + oe + 4 * t), t);
+    for (size_t b = 0; b < FJ; ++b)
+      for (size_t t = 0; t < NE; ++t) dbe[b][t] = seg_keep<FE>(v4_load(Dd + (oj + b) * n + oe + 4 * t), t);
+    // FO = 1: the partial sums of K[a][o] (rows a, then rows b), reduced four rows at a time at the end
+    constexpr size_t NPO = FO == 1 ? (FI + FJ + 3) / 4 * 4 : 1;
+    v4d po[NPO];
+    for (size_t r = 0; r < NPO; ++r) po[r] = v4_set1(0.0);
+    auto sum_parts = [](const v4d(&s)[NE]) BITE_SJK_ALWAYS_INLINE {
+      v4d x = s[0];
+      for (size_t t = 1; t < NE; ++t) x = v4_add(x, s[t]);
+      return x;
+    };
+    v4d kbe[FJ][NE], kbo[FJ][FO][NE];  // K[b][e]; K[b][o] partial sums over e
+    for (size_t b = 0; b < FJ; ++b)
+      for (size_t t = 0; t < NE; ++t) {
+        kbe[b][t] = v4_set1(0.0);
+        for (size_t o = 0; o < FO; ++o) kbo[b][o][t] = v4_set1(0.0);
+      }
+    for (size_t a = 0; a < FI; ++a) {
+      v4d kae[NE], kao[FO][NE];  // K[a][e]; K[a][o] partial sums over e
+      for (size_t t = 0; t < NE; ++t) {
+        kae[t] = v4_set1(0.0);
+        for (size_t o = 0; o < FO; ++o) kao[o][t] = v4_set1(0.0);
+      }
+      const double* const Dao = Dd + (oi + a) * n + oo;
+      for (size_t b = 0; b < FJ; ++b) {
+        const double* const Dbo = Dd + (oj + b) * n + oo;
+        const double* const row = v + (a * FJ + b) * (FO * FE);
+        for (size_t o = 0; o < FO; ++o) {
+          const v4d xa = v4_set1(Dao[o]), xb = v4_set1(Dbo[o]);
+          for (size_t t = 0; t < NE; ++t) {
+            const v4d x = v4_load(row + o * FE + 4 * t);
+            kae[t] = v4_madd(x, xb, kae[t]);                  // K[a][e] += v D[b][o]
+            kbe[b][t] = v4_madd(x, xa, kbe[b][t]);            // K[b][e] += v D[a][o]
+            kao[o][t] = v4_madd(x, dbe[b][t], kao[o][t]);     // K[a][o] += v D[b][e]
+            kbo[b][o][t] = v4_madd(x, dae[a][t], kbo[b][o][t]);  // K[b][o] += v D[a][e]
+          }
+        }
+      }
+      double* const Kr = Ka + (oi + a) * n;
+      for (size_t t = 0; t < NE; ++t) v4_addto(Kr + oe + 4 * t, seg_keep<FE>(kae[t], t));
+      if constexpr (FO == 1)
+        po[a] = sum_parts(kao[0]);
+      else
+        reduce_add<FO, NE>(Kr + oo, kao);
+    }
+    for (size_t b = 0; b < FJ; ++b) {
+      double* const Kr = Ka + (oj + b) * n;
+      for (size_t t = 0; t < NE; ++t) v4_addto(Kr + oe + 4 * t, seg_keep<FE>(kbe[b][t], t));
+      if constexpr (FO == 1)
+        po[FI + b] = sum_parts(kbo[b][0]);
+      else
+        reduce_add<FO, NE>(Kr + oo, kbo[b]);
+    }
+    if constexpr (FO == 1) {  // K[a][o], then K[b][o]: the lane sums of four rows at a time
+      for (size_t g = 0; g < FI + FJ; g += 4) {
+        double sum[4];
+        v4_store(sum, v4_sum4(po[g], po[g + 1], po[g + 2], po[g + 3]));
+        for (size_t l = 0; l < 4 && g + l < FI + FJ; ++l)
+          Ka[(g + l < FI ? oi + g + l : oj + (g + l - FI)) * n + oo] += sum[l];
+      }
+    }
+  }
+}
 
 /// Calls f.template operator()<FI, FJ, FK, FL>() for shape key = ((i * 3 + j) * 3 + k) * 3 + l, each index
 /// selecting a dimension 1, 3 or 5 (one jump table).
@@ -540,6 +705,7 @@ constexpr unsigned char kShapeSize[9] = {1, 3, 5, 3, 9, 15, 5, 15, 25};
 template <size_t FI, size_t FJ>
 BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshape, size_t q, size_t end) {
   constexpr size_t FP = FI * FJ;
+  static_assert(FP % 4 != 2, "bra blocks of 1, 3, 5, 9, 15 or 25 functions");
   const bool scr = r.scr, wantJ = r.wantJ, wantK = r.wantK;
   const double qp = r.qp, wb = r.wb, tau = r.tau;
   const size_t n = r.n, oi = r.oi, oj = r.oj;
@@ -551,6 +717,7 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
     constexpr size_t SKL = FK * FL;
     const size_t ok = kr.ok, ol = kr.ol, cq = kr.cq;  // screened by the caller
     const double* v = r.v0 + FP * cq;
+    prefetch_ahead(v, FP * SKL * sizeof(double));
     if (wantJ) {
       const double* Dk = r.Dp + cq;
       double* Jk = r.Jacc + cq;
@@ -598,7 +765,7 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
           Jb[ab] += dot4_madd<3>(row, Dk);
           tj = v4_madd(v4_load(row), v4_set1(Db[ab]), tj);
         }
-        for (size_t cd = 0; cd < 3; ++cd) Jk[cd] += tj[cd];
+        v4_addto(Jk, v4_keep<3>(tj));  // lane 3 (the next row's values): +0 to the padded buffer
       } else {
         v4d tj[NT];
         for (size_t t = 0; t < NT; ++t) tj[t] = v4_set1(0.0);
@@ -613,94 +780,25 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
           for (size_t i = 0; i < 4; ++i) col(row + i * SKL, Db[ab + i]);
           v4_store(Jb + ab, v4_add(v4_load(Jb + ab), v4_sum4(S0, S1, S2, S3)));
         }
-        for (; ab < FP; ++ab) {
+        if constexpr (FP % 4 != 0) {  // the last 1 or 3 rows: v4_sum4 with zero rows (lanes past FP: +0)
           const double* row = v + ab * SKL;
-          const v4d S = dotv(row);
+          const v4d z = v4_set1(0.0), S0 = dotv(row);
           col(row, Db[ab]);
-          Jb[ab] += (S[0] + S[1]) + (S[2] + S[3]);
+          v4d S1 = z, S2 = z;
+          if constexpr (FP % 4 > 1) {
+            S1 = dotv(row + SKL);
+            S2 = dotv(row + 2 * SKL);
+            col(row + SKL, Db[ab + 1]);
+            col(row + 2 * SKL, Db[ab + 2]);
+          }
+          v4_addto(Jb + ab, v4_sum4(S0, S1, S2, z));
         }
-        for (size_t cd = 0; cd < SKL; ++cd) Jk[cd] += tj[cd / 4][cd % 4];
+        // the lanes past SKL (the next row's values) set to +0, added to the padded buffer
+        for (size_t t = 0; t < NT; ++t) v4_addto(Jk + 4 * t, seg_keep<SKL>(tj[t], t));
       }
     }
     if (!wantK) return;
-    double dac[FI][FK], dad[FI][FL], dbc[FJ][FK], dbd[FJ][FL];
-    for (size_t a = 0; a < FI; ++a) {
-      for (size_t cc = 0; cc < FK; ++cc) dac[a][cc] = Dd[(oi + a) * n + ok + cc];
-      for (size_t dd = 0; dd < FL; ++dd) dad[a][dd] = Dd[(oi + a) * n + ol + dd];
-    }
-    for (size_t b = 0; b < FJ; ++b) {
-      for (size_t cc = 0; cc < FK; ++cc) dbc[b][cc] = Dd[(oj + b) * n + ok + cc];
-      for (size_t dd = 0; dd < FL; ++dd) dbd[b][dd] = Dd[(oj + b) * n + ol + dd];
-    }
-    constexpr size_t NL = (FL + 3) / 4, NK = (FK + 3) / 4;
-    // K[a][d], K[b][d]: lanes over d (FL > 1), scalar for FL = 1
-    v4d kadv[FI][NL], kbdv[FJ][NL];
-    double kad1[FI] = {}, kbd1[FJ] = {};
-    // K[a][c], K[b][c]: lanes over c (FK > 1), scalar for FK = 1
-    v4d kacv[FI][NK], kbcv[FJ][NK];
-    double kac1[FI] = {}, kbc1[FJ] = {};
-    for (size_t a = 0; a < FI; ++a)
-      for (size_t t = 0; t < NL; ++t) kadv[a][t] = v4_set1(0.0);
-    for (size_t b = 0; b < FJ; ++b)
-      for (size_t t = 0; t < NL; ++t) kbdv[b][t] = v4_set1(0.0);
-    for (size_t a = 0; a < FI; ++a)
-      for (size_t t = 0; t < NK; ++t) kacv[a][t] = v4_set1(0.0);
-    for (size_t b = 0; b < FJ; ++b)
-      for (size_t t = 0; t < NK; ++t) kbcv[b][t] = v4_set1(0.0);
-    for (size_t a = 0; a < FI; ++a)
-      for (size_t b = 0; b < FJ; ++b) {
-        const double* vab = v + (a * FJ + b) * SKL;
-        for (size_t cc = 0; cc < FK; ++cc) {
-          if constexpr (FL == 1) {
-            const double x = vab[cc];
-            kbd1[b] = madd(x, dac[a][cc], kbd1[b]);  // K[b][d] += (ab|cd) D[a][c]
-            kad1[a] = madd(x, dbc[b][cc], kad1[a]);  // K[a][d] += (ab|cd) D[b][c]
-          } else {
-            const v4d xac = v4_set1(dac[a][cc]), xbc = v4_set1(dbc[b][cc]);
-            for (size_t t = 0; t < NL; ++t) {
-              const v4d x = v4_load(vab + cc * FL + 4 * t);
-              kbdv[b][t] = v4_madd(x, xac, kbdv[b][t]);
-              kadv[a][t] = v4_madd(x, xbc, kadv[a][t]);
-            }
-          }
-        }
-        if constexpr (FK == 1) {
-          double sac = 0.0, sbc = 0.0;
-          for (size_t dd = 0; dd < FL; ++dd) {
-            const double x = vab[dd];
-            sac = madd(x, dbd[b][dd], sac);  // K[a][c] += (ab|cd) D[b][d]
-            sbc = madd(x, dad[a][dd], sbc);  // K[b][c] += (ab|cd) D[a][d]
-          }
-          kac1[a] += sac;
-          kbc1[b] += sbc;
-        } else {
-          for (size_t t = 0; t < NK; ++t) {
-            v4d sac = v4_set1(0.0), sbc = v4_set1(0.0);
-            for (size_t dd = 0; dd < FL; ++dd) {
-              v4d x;
-              for (size_t l = 0; l < 4; ++l) x[l] = 4 * t + l < FK ? vab[(4 * t + l) * FL + dd] : 0.0;
-              sac = v4_madd(x, v4_set1(dbd[b][dd]), sac);
-              sbc = v4_madd(x, v4_set1(dad[a][dd]), sbc);
-            }
-            kacv[a][t] = v4_add(kacv[a][t], sac);
-            kbcv[b][t] = v4_add(kbcv[b][t], sbc);
-          }
-        }
-      }
-    auto kac = [&](size_t a, size_t cc) { return FK == 1 ? kac1[a] : kacv[a][cc / 4][cc % 4]; };
-    auto kbc = [&](size_t b, size_t cc) { return FK == 1 ? kbc1[b] : kbcv[b][cc / 4][cc % 4]; };
-    auto kad = [&](size_t a, size_t dd) { return FL == 1 ? kad1[a] : kadv[a][dd / 4][dd % 4]; };
-    auto kbd = [&](size_t b, size_t dd) { return FL == 1 ? kbd1[b] : kbdv[b][dd / 4][dd % 4]; };
-    for (size_t a = 0; a < FI; ++a) {
-      double* Kr = Ka + (oi + a) * n;
-      for (size_t cc = 0; cc < FK; ++cc) Kr[ok + cc] += kac(a, cc);
-      for (size_t dd = 0; dd < FL; ++dd) Kr[ol + dd] += kad(a, dd);
-    }
-    for (size_t b = 0; b < FJ; ++b) {
-      double* Kr = Ka + (oj + b) * n;
-      for (size_t cc = 0; cc < FK; ++cc) Kr[ok + cc] += kbc(b, cc);
-      for (size_t dd = 0; dd < FL; ++dd) Kr[ol + dd] += kbd(b, dd);
-    }
+    k_block<FI, FJ, FK, FL>(v, Dd, Ka, n, oi, oj, ok, ol);
   };
   auto one_ket = [&](const KetRec& k) BITE_SJK_ALWAYS_INLINE {
     switch (k.shape) {
@@ -817,14 +915,19 @@ const RowOne* row_one_table() {
 }
 
 
-/// Streamed values of one contraction chunk: values lo .. hi-1 are in buf (counted in m.held while alive).
+/// Doubles past the values that the kernels may read (k_block's and the row kernels' whole-vector loads; never used)
+constexpr size_t kReadPad = 3;
+
+/// Streamed values of one contraction chunk: values lo .. hi-1 are in buf, which holds len values (counted in m.held
+/// while alive) and kReadPad doubles behind them.
 struct ValueWindow {
   const StoredJK::Impl& m;
   std::vector<double> buf;
+  size_t len = 0;
   uint64_t lo = 0, hi = 0;
   std::ifstream f;
   explicit ValueWindow(const StoredJK::Impl& impl) : m(impl) {}
-  ~ValueWindow() { m.held -= buf.size() * sizeof(double); }
+  ~ValueWindow() { m.held -= len * sizeof(double); }
 };
 
 /// OrderedFold (drivers/contracted_detail.hpp) restricted to the parts of each chunk buffer that the chunk wrote
@@ -850,7 +953,7 @@ class PartFold {
         return b;
       }
     }
-    auto fresh = std::make_unique<double[]>(len_);  // value-initialised: zero
+    auto fresh = std::make_unique<double[]>(len_ + kReadPad + 1);  // value-initialised: zero; padded (k_block)
     double* b = fresh.get();
     std::lock_guard<std::mutex> lk(m_);
     store_.push_back(std::move(fresh));
@@ -915,7 +1018,8 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
   const double tau = screen_threshold_finite(opt, D, ndens * n2);
   const bool scr = tau > 0.0;
 
-  const JKDensityParts densities(D, ndens, n, wantK && opt.nonsymmetric_k);
+  // kReadPad zeros behind the planes: k_block's whole-vector loads of D row segments
+  const JKDensityParts densities(D, ndens, n, wantK && opt.nonsymmetric_k, kReadPad);
   const size_t ndk = densities.count;
   const auto& Ds = densities.values;
   const size_t ns = O.size();
@@ -1046,15 +1150,16 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
       if (off >= win.lo && off + m.block(p, q) <= win.hi) return win.buf.data() + (off - win.lo);
       const size_t pe = bounds[c + 1];
       if (win.buf.empty()) {
-        win.buf.resize(static_cast<size_t>(std::min<uint64_t>(cap, m.rowoff[pe] - off)));
-        const size_t now = m.held += win.buf.size() * sizeof(double);
+        win.len = static_cast<size_t>(std::min<uint64_t>(cap, m.rowoff[pe] - off));
+        win.buf.resize(win.len + kReadPad);
+        const size_t now = m.held += win.len * sizeof(double);
         size_t pk = m.peak.load();
         while (pk < now && !m.peak.compare_exchange_weak(pk, now)) {
         }
         win.f.open(m.file, std::ios::binary);
       }
       size_t pp = p, qq = q;
-      const uint64_t n = m.take_blocks(pp, qq, pe, win.buf.size());
+      const uint64_t n = m.take_blocks(pp, qq, pe, win.len);
       if (!win.f.seekg(static_cast<std::streamoff>(m.val_off + off * sizeof(double))) ||
           !win.f.read(reinterpret_cast<char*>(win.buf.data()), static_cast<std::streamsize>(n * sizeof(double))))
         throw std::runtime_error("bite::StoredJK::contract: read failed: " + m.file.string());
@@ -1107,6 +1212,7 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
         const size_t ok = O.v[Kn].offset, ol = O.v[Ln].offset, skl = dk * dl;
         // in memory: the address inline (no call per quartet, which would spill the live FP registers)
         const double* v = stream ? values(p, q) : m.val.get() + (m.rowoff[p] + fp * m.cum[q]);
+        if (!stream) prefetch_ahead(v, fp * skl * sizeof(double));
         if constexpr (FI != 0) {
           constexpr size_t FP = FI * FJ, SKL = FK * FL;
           if (wantJ)
@@ -1126,46 +1232,8 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
               for (size_t cd = 0; cd < SKL; ++cd) Jk[cd] += tj[cd];
             }
           if (!wantK) return;
-          for (size_t d = 0; d < ndk; ++d) {
-            const double* Dd = Ds.data() + d * n2;
-            double* Ka = buf + lenJ + d * n2;
-            double dac[FI][FK], dad[FI][FL], dbc[FJ][FK], dbd[FJ][FL];
-            for (size_t a = 0; a < FI; ++a) {
-              for (size_t cc = 0; cc < FK; ++cc) dac[a][cc] = Dd[(oi + a) * n + ok + cc];
-              for (size_t dd = 0; dd < FL; ++dd) dad[a][dd] = Dd[(oi + a) * n + ol + dd];
-            }
-            for (size_t b = 0; b < FJ; ++b) {
-              for (size_t cc = 0; cc < FK; ++cc) dbc[b][cc] = Dd[(oj + b) * n + ok + cc];
-              for (size_t dd = 0; dd < FL; ++dd) dbd[b][dd] = Dd[(oj + b) * n + ol + dd];
-            }
-            double kac[FI][FK] = {}, kad[FI][FL] = {}, kbc[FJ][FK] = {}, kbd[FJ][FL] = {};
-            for (size_t a = 0; a < FI; ++a)
-              for (size_t b = 0; b < FJ; ++b) {
-                const double* vab = v + (a * FJ + b) * SKL;
-                for (size_t cc = 0; cc < FK; ++cc) {
-                  double sac = 0.0, sbc = 0.0;
-                  for (size_t dd = 0; dd < FL; ++dd) {
-                    const double x = vab[cc * FL + dd];
-                    sac = madd(x, dbd[b][dd], sac);// K[a][c] += (ab|cd) D[b][d]
-                    sbc = madd(x, dad[a][dd], sbc);// K[b][c] += (ab|cd) D[a][d]
-                    kbd[b][dd] = madd(x, dac[a][cc], kbd[b][dd]);// K[b][d] += (ab|cd) D[a][c]
-                    kad[a][dd] = madd(x, dbc[b][cc], kad[a][dd]);// K[a][d] += (ab|cd) D[b][c]
-                  }
-                  kac[a][cc] += sac;
-                  kbc[b][cc] += sbc;
-                }
-              }
-            for (size_t a = 0; a < FI; ++a) {
-              double* Kr = Ka + (oi + a) * n;
-              for (size_t cc = 0; cc < FK; ++cc) Kr[ok + cc] += kac[a][cc];
-              for (size_t dd = 0; dd < FL; ++dd) Kr[ol + dd] += kad[a][dd];
-            }
-            for (size_t b = 0; b < FJ; ++b) {
-              double* Kr = Ka + (oj + b) * n;
-              for (size_t cc = 0; cc < FK; ++cc) Kr[ok + cc] += kbc[b][cc];
-              for (size_t dd = 0; dd < FL; ++dd) Kr[ol + dd] += kbd[b][dd];
-            }
-          }
+          for (size_t d = 0; d < ndk; ++d)  // the row kernels' K arithmetic (same bits)
+            k_block<FI, FJ, FK, FL>(v, Ds.data() + d * n2, buf + lenJ + d * n2, n, oi, oj, ok, ol);
           return;
         }
         // build_jk's update (jk_direct.cpp), on deg * (ab|cd) as stored
