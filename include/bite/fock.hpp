@@ -15,7 +15,8 @@
 // by the four-centre kernel from shell-pair data built once per call; every quartet updates the J/K
 // blocks of all of its symmetric images with the degeneracy factor. A quartet that only J needs (J alone; with
 // J and K and screening on: Q_ab Q_cd min(1, max(|D_ac|,|D_ad|,|D_bc|,|D_bd|)) < threshold) takes the J-engine
-// path: no AO integral block, only the Coulomb interaction of the pairs' Hermite densities (McMurchie-Davidson;
+// path (always for J alone; for J and K only if such quartets carry at least 11 % of the estimated work, a
+// decision from the basis, densities and threshold alone, never from the thread count): no AO integral block, only the Coulomb interaction of the pairs' Hermite densities (McMurchie-Davidson;
 // per pair and density built once per call, at most 8 nd sum_pairs nprim_pair nherm bytes, e.g. <= 16 MiB per density for
 // polyglycine-15 def2-SVP, 1089 functions). J equals the full path's to rounding (measured <= 6e-15 relative).
 //
@@ -27,9 +28,9 @@
 // deviation from the unscreened build (screening plus the rounding of the other summation order) up to
 // 2.2e-14 relative to max|J|, max|K| (def2-SVP core densities of decane, water18, eicosane, 2026-12-10); at
 // 1e-12 / 1e-9 the absolute error is <= 8e-13 / 8e-10 (tests/ref/test_contracted_jk.cpp, water dimer 10 A apart).
-// Screening::off() computes every unique quartet. With J and K requested, K receives exactly the quartets whose
-// K weight passes (since 2026-12-25; before, also those kept only for J), so K of a J + K call
-// equals that of a K-only call up to rounding (the chunk boundaries differ).
+// Screening::off() computes every unique quartet. With J and K requested and the J-engine in use (above), K receives
+// exactly the quartets whose K weight passes (since 2026-12-25; before, also those kept only for J), so K of such a
+// J + K call equals that of a K-only call up to rounding (the chunk boundaries differ).
 //
 // REPRODUCIBILITY. Quartets are split into chunks independent of the thread count; every chunk
 // accumulates into its own buffer and the buffers are folded in chunk order (the number of buffers alive

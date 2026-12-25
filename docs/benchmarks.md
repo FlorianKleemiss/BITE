@@ -3282,7 +3282,7 @@ alone, J + K and dJ + dK: 23-115 tau, `scratch/w52-q27/acc2`); K of J + K 8.3 ->
 dJ + dK 1296 / 1234 MiB (+5 %); the Hermite densities are at most 8 nd sum_pairs nprim nherm bytes (gly15: <= 16 MiB per
 density).
 
-Follow-up runs (the code of 7f39c6c, same old tree): many densities (`build_jk multi @16t decane/def2-SVP nd=<k>`, J + K, `ab.sh`
+Follow-up runs on 7f39c6c (same old tree): many densities (`build_jk multi @16t decane/def2-SVP nd=<k>`, J + K, `ab.sh`
 n = 10, exclusive AKL005, `bench/20261225-072209-q27b-multi-16t`): nd 1, 2, 3, 9, 24 no difference (0.989-1.014),
 nd 69 1.024 [1.016, 1.031] (2.945 -> 3.017 s), the small-system J + K overhead above. Sucrose J + K at 1 thread (`ab.sh` n = 10,
 shared AKL006, `bench/20261225-074303-q27c-sucrose-1t`): 0.994 [0.921, 1.072], no difference (medians 54.5 -> 56.0 s; two
@@ -3290,3 +3290,24 @@ rounds under node load widen the interval).
 DUSK end to end (`scripts/e2e_run.py` workload D6, sucrose B3LYP/def2-SVP exact-K SCF + gradient, 16 threads, shared
 AKL006, 2 rounds alternating, DUSK 8ea8a18 against f8ef1a8 and 7f39c6c, `scratch/w52-q27/e2e`): 60.3 -> 61.1 s (no gain,
 as the sucrose J + K bench case); energy deviation 2.1e-11 Eh, gradient 2.6e-11 relative to its largest element.
+
+### Follow-up (W52 Q27 review): J-engine in J + K only above a work share of 0.11
+
+The J + K slowdowns above (decane 1 t +3 %, sucrose 1 t +2.6 %, nd 69 +2.4 %, DUSK sucrose +1.3 %, no gain for
+sucrose at 16 t) came from calls with few J-only quartets. J + K now measures, in the cost model's pass, the share of
+the work (sum of pcost_p pcost_q, rows summed in row order) that falls on J-only quartets, and uses the J-engine only
+if it is at least `kJengMinShare` = 0.11; otherwise the single screening test of before Q27 decides and every quartet
+takes the full path (the decision depends on basis, densities and threshold only, never on the thread count). J alone
+always uses the J-engine. Shares (def2-SVP, converged densities, threshold 1e-12; J + K / dJ + dK): decane 0.023 /
+0.062, sucrose 0.036 / 0.099, C33H68 0.129 / 0.426, gly15 0.407 / 0.640; nd 69 decane like decane. With the J-engine
+(7f39c6c) the cases below 0.1 were 1-3 % slower, those above faster (gly15 J + K 0.85, dJ + dK 0.76; C33H68 dJ + dK
+0.86, J + K 0.93-1.00 at 16 t; C33H68 J + K at 1 t no difference in the quiet rounds of
+`bench/20261225-092316-q27d-c33-1t-jk`, 105.6 vs 105.9 s), so 0.11 lies between sucrose dJ + dK and C33H68 J + K.
+
+`ab.sh` n = 10 on the new commit, new / old (old = 4176e83 as above), 16 threads:
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15, AKL006 (`bench/20261225-101821-q27f-gly15-16t`) | 0.605 [0.584, 0.627] | 0.865 [0.832, 0.899], 12.15 -> 10.54 s | 0.779 [0.750, 0.808] | 0.954 [0.911, 0.999] |
+| C33H68, AKL005 (`-101834-q27f-c33-16t`) | 0.651 [0.648, 0.654] | 0.998 [0.992, 1.003] | 0.924 [0.919, 0.929] | 0.995 [0.990, 1.001] |
+| sucrose, AKL005 (`-101835-q27f-sucrose-16t`) | 0.596 [0.593, 0.600] | 0.993 [0.984, 1.002] | 0.996 [0.986, 1.006] | 0.990 [0.980, 1.000] |
