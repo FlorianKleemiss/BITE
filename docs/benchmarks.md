@@ -3237,3 +3237,10 @@ Coulomb metric (condition 1.6e9) and overlap metric (1.8e7):
 
 Residual and orthogonality stay within a factor of about 3.5 of MKL's (n eps = 6.7e-13 at n = 3000); the projectors
 differ by about eps max\|w\| / gap, as expected for eigenvectors that are determined only to that level.
+
+Review R26 correction: the projector bound is <= 3.1e-11 typical, up to ~6e-10 for tightly clustered spectra (random, clustered and overlap-metric matrices;
+all others measured <= 3.3e-11) and up to about 6e-10 for tightly clustered spectra: glued Wilkinson matrices (W21 blocks,
+n = 252, eigenvalue pairs split by 1e-14 relative) gave 5.7e-10, which exceeds the 3.1e-11 stated above (rotated Wilkinson
+<= 9e-11). Near-degenerate pairs determine the eigenvectors only to that level, MKL is not better defined there.
+Workspace: the peak RSS at n = 3000 (input matrix 72 MB) is 253 MB (1 thread; 316 MB with 16 threads) against 141 MB for the
+old code (tred2 / tql2), about 1.8 times.
