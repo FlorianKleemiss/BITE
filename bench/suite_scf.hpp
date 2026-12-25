@@ -646,4 +646,5 @@ void suite_scf(Ctx& c) {
   scf_cases_mphess(c);
   scf_cases_buildjk_conv(c);
   scf_cases_buildjk_multi(c);
+  scf_cases_buildjk_ndscan(c);
 }

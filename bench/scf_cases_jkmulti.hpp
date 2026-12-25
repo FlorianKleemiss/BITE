@@ -223,3 +223,77 @@ void scf_cases_buildjk_multi(Ctx& c) {
         }
   }
 }
+
+// "build_jk nd <J|J+K> @<nt>t <sys> nd=<k>" (W52 R30: the J-engine rule by the number of densities): one call with the
+// first k of the 69 trial densities above (k = 1, 4, 12, 69), J alone or J + K, nt = 1 or 16, decane and
+// polyglycine-15 (gly15) def2-SVP, threshold 1e-12, buffers as DUSK. Warm-up, then best / median of up to 5 (at least
+// 2; no new repetition after 20 s); hashes of J (and K) and the process peak RSS are printed. Not run without a filter
+// that selects it.
+void scf_cases_buildjk_ndscan(Ctx& c) {
+  if (c.opt.filter.empty() || c.opt.quick) return;
+  struct Sys {
+    const char* label;
+    std::vector<Atom> atoms;
+  };
+  const std::vector<Sys> systems{{"decane/def2-SVP", testing::decane()}, {"gly15/def2-SVP", bench_gly15()}};
+  const std::size_t nds[] = {1, 4, 12, 69};
+  const int nts[] = {1, 16};
+  const char* modes[] = {"J", "J+K"};
+  auto selected = [&](const std::string& name) { return ("scf/" + name).find(c.opt.filter) != std::string::npos; };
+  auto case_name = [](const char* mode, int nt, const Sys& s, std::size_t nd) {
+    return std::string("build_jk nd ") + mode + " @" + std::to_string(nt) + "t " + s.label + " nd=" + std::to_string(nd);
+  };
+  for (const Sys& s : systems) {
+    bool any = false;
+    for (const char* m : modes)
+      for (int nt : nts)
+        for (std::size_t nd : nds) any = any || selected(case_name(m, nt, s, nd));
+    if (!any) continue;
+    const Basis o = load_basis(s.atoms, "def2-svp");
+    const std::size_t n2 = o.nbf() * o.nbf();
+    const buildjk_conv::Dens dens = buildjk_conv::density(o, s.atoms, s.label);
+    const std::vector<double> X = jkmulti::cached_trials(o, s.atoms, dens.D, s.label);
+    std::printf("[scf  ] build_jk nd %s: %zu functions, %zu shells\n", s.label, o.nbf(), o.nshell());
+    for (const char* m : modes)
+      for (int nt : nts)
+        for (std::size_t nd : nds) {
+          const std::string name = case_name(m, nt, s, nd);
+          if (!selected(name)) continue;
+          const bool wantK = std::string(m) == "J+K";
+          std::vector<double> J(nd * n2), K(wantK ? nd * n2 : 0);
+          ExecOptions eo;
+          eo.nthreads = nt;
+          eo.screening.threshold = 1e-12;
+          eo.buffer_bytes = jkmulti::dusk_buffer_bytes(nd, n2, nt);
+          std::vector<double> tn;
+          double tsum = 0.0;
+          for (int r = 0; r <= 5; ++r) {
+            const double t0 = now_s();
+            build_jk(o, nd, X.data(), J.data(), wantK ? K.data() : nullptr, eo);
+            const double t = now_s() - t0;
+            if (r == 0) continue;  // warm-up
+            tn.push_back(t);
+            tsum += t;
+            if (r >= 2 && tsum > 20.0) break;
+          }
+          const double tmin = *std::min_element(tn.begin(), tn.end());
+          std::printf("[scf  ] %-58s %8.4f s [med %8.4f]  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin, detail::median(tn),
+                      static_cast<unsigned long long>(buildjk_conv::fnv(J.data(), nd * n2)),
+                      static_cast<unsigned long long>(wantK ? buildjk_conv::fnv(K.data(), nd * n2) : 0), tn.size());
+#ifdef __linux__
+          rusage ru{};
+          getrusage(RUSAGE_SELF, &ru);
+          std::printf("[scf  ] %s: process peak RSS %.1f MiB\n", name.c_str(), static_cast<double>(ru.ru_maxrss) / 1024.0);
+#endif
+          std::fflush(stdout);
+          Result res;
+          res.suite = "scf";
+          res.name = name;
+          res.n_tuples = res.n_timed = 1;
+          res.n_integrals = static_cast<double>(nd) * std::pow(static_cast<double>(o.nbf()), 4) / 8.0;
+          res.gt_min = tmin;
+          res.gt_med = detail::median(tn);
+          c.results.push_back(std::move(res));
+        }
+  }
+}
