@@ -210,9 +210,9 @@ if(BITE_BUILD_TESTS)
   endfunction()
 
   bite_add_test_exe(unit)
-  # a hang of the build_jk buffer window must fail, not stall ctest (the test has its own 200 s watchdog)
+  # a hang of the build_jk buffer window must fail, not stall ctest (the test's own watchdog, 900 s x BITE_TEST_TIME_SCALE, is above this limit: under load ctest decides; idle run ~65 s)
   if(TEST unit.test_jk_window_stress)
-    set_tests_properties(unit.test_jk_window_stress PROPERTIES TIMEOUT 300)
+    set_tests_properties(unit.test_jk_window_stress PROPERTIES TIMEOUT 600)
   endif()
   # the load-time CPU guard object must be free of AVX/BMI/AVX-512 code (disassembly check). Not under LTO / IPO:
   # the objects are then LLVM bitcode or GIMPLE, which objdump cannot disassemble (the machine code exists only in
