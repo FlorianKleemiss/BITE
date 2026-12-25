@@ -3272,3 +3272,21 @@ Same-job old / new (1 thread, pinned, not `ab.sh`): `build_jk conv` K gly15 def2
 decane def2-SVP 9.52 -> 8.46 s (0.89, mean of 2); eri4c classes mean ns per quartet gly15 def2-SVP 0.90, s / p
 classes 0.83-0.86 (`bench/q31-t1`, `bench/q31-t2`).
 
+`ab.sh` n = 10, old = d9865b1 (`wt/w52-q31-base`, bench commits only), new = d697fb4, new / old median with 95 % interval
+(shared AKL005 / AKL002G nodes, Xeon Platinum 8160; `bench/20261225-*-q31ab-*`):
+
+| case | new / old |
+|---|---|
+| build_jk conv @1t gly15/def2-SVP K | 0.900 [0.888, 0.913] (n = 16: two 8-round jobs pooled) |
+| build_jk conv @16t gly15/def2-SVP K / J+K / J / dJ+dK | 0.931 [0.881, 0.985] / 0.919 [0.874, 0.965] / 0.912 [0.870, 0.955] / 0.936 [0.884, 0.991] |
+| build_jk conv @1t decane/def2-SVP K / J+K / J / dJ+dK | 0.899 [0.886, 0.912] / 0.890 [0.870, 0.910] / 0.888 [0.873, 0.903] / 0.908 [0.893, 0.924] |
+| mt (ab\|cd) benzene/def2-SVP dense @1t | 0.930 [0.905, 0.956] |
+| mt (ab\|cd) benzene/def2-SVP dense @8t / @32t (32-cpu job) | no difference (0.918 [0.783, 1.076] / 1.041 [0.922, 1.176]) |
+| deriv benzene/def2-SVP coulomb_4c_gradient J+K @1t | 0.944 [0.911, 0.979] |
+| deriv benzene/def2-SVP coulomb_4c_gradient J+K @8t (32-cpu job) | no difference (0.991 [0.896, 1.097]) |
+
+All `build_jk` J / K hashes are identical old vs new and 1 vs 16 threads. At 16 threads the gain is smaller because
+`jk_direct` (driver, digestion) is a larger share (25 %). High-l classes (pair L >= 4, not on the new path;
+`eri4c highl`, best of 3, `bench/q31-t4`): geometric mean 1.014 over 215 classes, per-class scatter 0.89-1.39 with
+single quartets of up to 50 ms; no `ab.sh` evidence either way.
+
