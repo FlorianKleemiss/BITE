@@ -401,6 +401,56 @@ if(BITE_BUILD_TESTS)
   endif()
 endif()
 
+# ---- C/C++ examples in README.md and docs/*.md must compile (and the complete programs run) ------------
+# tools/check_doc_examples.py extracts them at configure time (re-run when a document changes) into
+# <build>/docs_examples; snippets share tests/docs/prelude.hpp. Compile errors fail the build, a stale
+# extraction, a failing program or a C syntax error fails the ctest `docs.examples_compile`.
+if(BITE_BUILD_TESTS)
+  find_package(Python3 3.8 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    set(_docex_out "${CMAKE_BINARY_DIR}/docs_examples")
+    set(_docex_tool "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_doc_examples.py")
+    file(GLOB _docex_docs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/docs/*.md")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/README.md" ${_docex_docs} "${_docex_tool}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs/prelude.hpp")
+    execute_process(COMMAND ${Python3_EXECUTABLE} "${_docex_tool}" generate
+      --root "${CMAKE_CURRENT_SOURCE_DIR}" --out "${_docex_out}"
+      RESULT_VARIABLE _docex_rc OUTPUT_VARIABLE _docex_msg ERROR_VARIABLE _docex_msg)
+    if(NOT _docex_rc EQUAL 0)
+      message(FATAL_ERROR "documentation example extraction failed:\n${_docex_msg}")
+    endif()
+    include("${_docex_out}/manifest.cmake")
+    set(_docex_exes bite_docex_snippets)
+    add_executable(bite_docex_snippets "${_docex_out}/snippets.cpp")
+    foreach(_p IN LISTS BITE_DOCEX_PROGRAMS)
+      add_executable(bite_docex_${_p} "${_docex_out}/${_p}.cpp")
+      list(APPEND _docex_exes bite_docex_${_p})
+    endforeach()
+    foreach(_t IN LISTS _docex_exes)
+      target_link_libraries(${_t} PRIVATE bite::bite)
+      target_include_directories(${_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs")
+      bite_apply_options(${_t})
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT BITE_CLANG_CL)
+        target_compile_options(${_t} PRIVATE "-Wno-unused-variable")
+      endif()
+    endforeach()
+    set(_docex_run "")
+    foreach(_t IN LISTS _docex_exes)
+      list(APPEND _docex_run "$<TARGET_FILE:${_t}>")
+    endforeach()
+    add_test(NAME docs.examples_compile
+      COMMAND ${Python3_EXECUTABLE} "${_docex_tool}" check
+        --root "${CMAKE_CURRENT_SOURCE_DIR}" --out "${_docex_out}"
+        --cxx "${CMAKE_CXX_COMPILER}" --cxx-id "${CMAKE_CXX_COMPILER_ID}"
+        "--includes=$<JOIN:$<TARGET_PROPERTY:bite,INTERFACE_INCLUDE_DIRECTORIES>,|>"
+        --run ${_docex_run})
+    set_tests_properties(docs.examples_compile PROPERTIES LABELS docs TIMEOUT 600)
+  else()
+    message(STATUS "Python 3 not found: docs.examples_compile not registered")
+  endif()
+endif()
+
 # ---- shared build: the Python ctypes example runs against the built library -------------------------
 if(BITE_BUILD_TESTS AND BITE_BUILD_SHARED)
   find_package(Python3 3.8 COMPONENTS Interpreter QUIET)
