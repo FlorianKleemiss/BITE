@@ -3316,3 +3316,21 @@ decides alike except C33H68 J + K (now the old path):
 | gly15, AKL006 (`bench/20261225-101821-q27f-gly15-16t`) | 0.605 [0.584, 0.627] | 0.865 [0.832, 0.899], 12.15 -> 10.54 s | 0.779 [0.750, 0.808] | 0.954 [0.911, 0.999] |
 | C33H68, AKL005 (`-101834-q27f-c33-16t`) | 0.651 [0.648, 0.654] | 0.998 [0.992, 1.003] | 0.924 [0.919, 0.929] | 0.995 [0.990, 1.001] |
 | sucrose, AKL005 (`-101835-q27f-sucrose-16t`) | 0.596 [0.593, 0.600] | 0.993 [0.984, 1.002] | 0.996 [0.986, 1.006] | 0.990 [0.980, 1.000] |
+
+Also on ab79aad: decane nd 69 16 t 0.975 [0.966, 0.983] (`-110105-q27f-multi-16t`); sucrose 1 t J 0.630 [0.628, 0.632],
+J + K 1.000 [0.997, 1.002] (`-110912-q27f-sucrose-1t-j`), K 0.995 [0.952, 1.039] (`-111114-q27f-sucrose-1t-k`).
+
+`ab.sh` n = 10 on the final rule (554162e: 0.3, sampled pass), new / old (4176e83):
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15 16 t, AKL006 (`bench/20261225-121414-q27h-gly15-16t`) | 0.598 [0.585, 0.611] | 0.844 [0.824, 0.864], 12.33 -> 10.40 s | 0.756 [0.738, 0.775] | 0.948 [0.925, 0.970] |
+| decane 16 t, AKL005 (`-135850-q27h-decane-16t`) | 0.676 [0.665, 0.688] | 0.980 [0.957, 1.004] | 0.987 [0.966, 1.007] | 0.976 [0.957, 0.995] |
+| decane 1 t, AKL005 (`-132309-q27h-decane-1t`) | 0.709 [0.698, 0.720] | 0.994 [0.983, 1.006] | 0.992 [0.976, 1.008] | 1.000 [0.989, 1.011] |
+| sucrose 1 t, AKL005 (`-143914-q27h-sucrose-1t-djdk`) | | | 1.000 [0.993, 1.007] (31.49 -> 31.53 s) | |
+
+No case is slower. C33H68 and sucrose at 16 t, nd 69 and sucrose 1 t J / J + K / K were measured on ab79aad only: the
+final rule takes the same path for them (C33H68 J + K now the old one) with a cheaper share pass. Not measured at
+1 t: gly15 and C33H68 (1 t calls of 2 min). DUSK D6 sucrose exact-K SCF + gradient (16 t, 5 interleaved rounds,
+`scratch/w52-q27/e2e3`): f8ef1a8 59.2 s, 554162e 59.4 s (medians; paired ratios 0.982-1.008, median 1.002, i.e.
+no difference; 7f39c6c was 60.3 -> 61.1 s), energy 6.9e-11 Eh and gradient 2.9e-12 from the base.
