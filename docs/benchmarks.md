@@ -2977,3 +2977,13 @@ Water takes 0.1 to 0.9 ms, so the slower ratios there are about 0.1 to 0.25 ms o
 `multipole_deriv_atoms` (unchanged code): all 12 cases inside the interval. Output: the sums are ordered differently,
 largest deviation from the old code 4.3e-7 absolute (1.4e-14 of the largest element, order 4, C33H68); identical across
 1/3/16/48 threads (memcmp).
+
+### Workspace cap for the per-atom derivative drivers, general Hessians and multipole_hessian (W52 Q22)
+Uncapped, with `workspace_bytes_max` = 0 the drivers do the same work: `ab.sh` against ab8d7bd (exclusive node, n = 10,
+Xeon 8160): `scf` suite `derivjk` (`coulomb_4c_deriv_jk`) 4 cases, 0.986 [0.958, 1.015] to 1.000, all inside the
+interval; `mphess` (`multipole_hessian`, `multipole_deriv_atoms`) 24 cases, geometric mean 0.962, all inside the interval.
+Uncapped results of 13 drivers (decane-sized hexane, def2-SVP, 4 threads) are memcmp-identical to ab8d7bd. Capped, decane
+def2-SVP + jkfit at 16 threads (peak RSS of the call, outputs included): `coulomb_4c_deriv_jk` 8 atoms 835 -> 207 MB at the
+estimate (4.2 -> 30.6 s, results identical), `coulomb_3c_deriv_atoms_mo` 8 atoms x 20 x 20 MOs 1917 -> 103 MB at the
+estimate (0.70 -> 11.4 s, rounding-level deviation), `_half` 2824 -> 1073 MB, `coulomb_3c_deriv_atoms_density` retained
+scratch 90 -> 16 MB; the others are dominated by their output.
