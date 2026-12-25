@@ -3244,3 +3244,11 @@ n = 252, eigenvalue pairs split by 1e-14 relative) gave 5.7e-10, which exceeds t
 <= 9e-11). Near-degenerate pairs determine the eigenvectors only to that level, MKL is not better defined there.
 Workspace: the peak RSS at n = 3000 (input matrix 72 MB) is 253 MB (1 thread; 316 MB with 16 threads) against 141 MB for the
 old code (tred2 / tql2), about 1.8 times.
+
+## Head node, 2026-12-25: #51 kernels dispatched in portable builds (W52 q29, XREV_W8 F2)
+
+`coulomb_3c_deriv_atoms_coefficients` (two coefficient vectors, C6H5F def2-SVP / def2-universal-jkfit, 1 thread), harness
+`scratch-w52-q29/h/xr.cpp` (case `d3cA_coef`), static IOMP + MKL builds, minimum of 7 interleaved runs on the loaded head
+node (indicative only; `ab.sh` builds x86-64-v3 and cannot compare portable builds): portable at f8ef1a8 0.240 s, portable
+with this fix 0.195 s, x86-64-v3 0.183 s. The portable result is now memcmp-equal to x86-64-v3 (before: 102484 of 272322
+elements differed, by up to 4.4e-16).
