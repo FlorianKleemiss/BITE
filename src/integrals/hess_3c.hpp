@@ -49,7 +49,13 @@ enum : unsigned {
   kHessNeedD2 = 64u,   ///< d2: L + 2, rows [AA (6, kHessComp) | AB (9, 3 x + y) | BB (6)][row] (21; hess_4c.hpp)
   /// layout flag, not a view: every derivative view with component-minor rows [row][comp] instead of
   /// [comp][row] (HessPair::comp_minor; read only by contract_coulomb_4c_hess, which is told per view)
-  kHessCompMinor = 128u
+  kHessCompMinor = 128u,
+  /// r2: second derivative under a rigid shift of BOTH centres, (d/dA + d/dB)_x (d/dA + d/dB)_y = AA + AB + BA + BB,
+  /// L + 2, 6 components (kHessComp) laid out as daa. Shifting both centres by d moves P by d and leaves E unchanged,
+  /// so the view is the plain E with the Hermite index raised by e_x + e_y: copied, no arithmetic. For a pair on one
+  /// atom (coulomb_4c_hessian) it replaces AA + 2 AB + BB, whose O(mu) terms (mu = ab/p) cancel only in exact
+  /// arithmetic (relative rounding ~ eps x the largest exponent, W52 Q36).
+  kHessNeedR2 = 256u
 };
 
 /// Second-derivative pair: ordinary pair data (with E) and the requested derivative views (Eu / wc / E1 null).
@@ -59,6 +65,7 @@ struct HessPair {
   ShellPairData base{};
   ShellPairData da{}, db{}, daa{}, dab{}, dbb{};
   ShellPairData d1{}, d2{};
+  ShellPairData r2{};  ///< kHessNeedR2
   ShellView a{}, b{};
   bool comp_minor = false;  ///< derivative views built with kHessCompMinor (rows [row][comp])
 };
