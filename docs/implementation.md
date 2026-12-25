@@ -1337,7 +1337,9 @@ Before the main loop the constructor of `Contract3` drops whole pairs: with $x_{
 
 $$ w = \max\big(D^{\max}_{ab}, D^{\max}_{cd}\ [J];\ D^{\max}_{ac}, D^{\max}_{ad}, D^{\max}_{bc}, D^{\max}_{bd}\ [K]\big), \qquad \text{skip if } Q_{ab}Q_{cd}\min(1, w) < \tau. $$
 
-**Code.** The struct `Bra` and the lambdas `bra` and `skip` in `jk_direct.cpp` (lines 120–133) implement this formula. The test runs twice per quartet (cost model and chunk loop, about $1.5\times10^8$ times each for 430 functions), so the bra part ($Q_{ab}$, $D^{\max}_{ab}$, the two rows of $D^{\max}$ of the bra shells) is formed once per bra row and the per-pair data are kept in contiguous arrays; the maxima are exact, so the decisions are those of the plain formula. Pairs are pre-filtered: a pair $p$ is kept only if $Q_p \max_q Q_q \min(1, \max D^{\max}) \ge \tau$ (line 103). All $Q$ values here are exact (`PairTable` with `want_q`).
+**Code.** The struct `Bra` and the lambdas `bra` and `path` in `jk_direct.cpp` implement this formula. The test runs twice per quartet (cost model and chunk loop, about $1.5\times10^8$ times each for 430 functions), so the bra part ($Q_{ab}$, $D^{\max}_{ab}$, the two rows of $D^{\max}$ of the bra shells) is formed once per bra row and the per-pair data are kept in contiguous arrays; the maxima are exact, so the decisions are those of the plain formula. Pairs are pre-filtered: a pair $p$ is kept only if $Q_p \max_q Q_q \min(1, \max D^{\max}) \ge \tau$ (line 103). All $Q$ values here are exact (`PairTable` with `want_q`).
+
+**Paths (W52 Q27, 2026-12-25).** `path` also decides how a computed quartet is formed: the full path (integral block, $J$ and $K$ update) if $K$ is requested and $Q_{ab}Q_{cd}\min(1, w_K) \ge \tau$ (or without screening), else the J-engine path (section 10, $J$ only). Rounding is monotone, so $Q_{ab}Q_{cd}\min(1, \max(w_J, w_K)) \ge \tau$ holds exactly when one of the two separate tests holds: the computed quartets are those of the single test. With $J$ and $K$ requested, $K$ now receives only the quartets whose $K$ test passes (before, also those kept only for $J$); each omitted one is inside the per-quartet bound below.
 
 **Error.** `fock.hpp` states that each skipped quartet changes an element of $J$ or $K$ by at most $n_{\mathrm{func}}^2\,\tau\max(1,\max|D|)$, and gives the measured deviation from the unscreened build: $\le 10^{-15}$ relative to $\max|J|$, $\max|K|$ at the default threshold; at 1e-12 / 1e-9 the absolute error is $\le 8\times10^{-13}$ / $8\times10^{-10}$ (`tests/ref/test_contracted_jk.cpp`, water dimer 10 Å apart).
 
@@ -1866,7 +1868,7 @@ Check for a quartet with four different shells ($f = 8$): the true contribution 
 
 **Code.** The update of one quartet:
 
-Source: `src/drivers/jk_direct.cpp` lines 417–432
+Source: `src/drivers/jk_direct.cpp` lines 545–560
 ```cpp
         const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
         if (deg != 1.0)
@@ -1919,11 +1921,17 @@ void quartet_update(const UpdateArgs& u) {
 
 Each quartet block comes from `kernel::coulomb_4c` on pair data built once per call (`PairTable`). The innermost loop runs along rows of length $n$ of $D$ and of the accumulator, so loads and stores are contiguous. The $K$ part (lines 52–72) does the same with the four cross terms. `update_for` picks an instantiation with fixed ket dims (s, p, spherical and cartesian d; any other dims take the run-time form `quartet_update<0, 0>`): with run-time trip counts the loops of one to six iterations were dominated by loop overhead and mispredicted loop exits. All instantiations perform the same operations in the same order, so the results are bit-identical to the run-time form (`docs/benchmarks.md`, 2026-12-10). With `ExecOptions::nonsymmetric_k` the antisymmetric parts $D^a = (D - D^T)/2$ are appended as $n_d$ further densities that only the $K$ part sees (`ndk` $= 2 n_d$), and the result is $K = 	frac18(K^{\mathrm{acc}}[D^s] + K^{\mathrm{acc}}[D^s]^T) + 	frac18(K^{\mathrm{acc}}[D^a] - K^{\mathrm{acc}}[D^a]^T)$: the four mirror images of a quartet contribute $K^{\mathrm{acc}}[D^T]^T$, which is $+K^{\mathrm{acc}}[D^s]^T$ for the symmetric and $-K^{\mathrm{acc}}[D^a]^T$ for the antisymmetric part.
 
-**Quartet loop and chunking.** The kept pairs (section 5.2) are in natural order; quartets are numbered linearly $L = p(p+1)/2 + q$, $q \le p$. The number of chunks is $\mathrm{clamp}(N_Q/64, 1, 512)$; chunk boundaries are placed where the accumulated quartet cost reaches total$/n_{\mathrm{chunk}}$ (cost $w_p w_q$, $\times 0.01$ for screened quartets). The boundaries do not depend on $n_t$. Inside a chunk, quartets are visited in tiles of `kTile` = 32 ket pairs: for each tile all bra rows of the chunk pass over it, so the ket pair data stay in cache. The order depends only on the chunk.
+**Quartet loop and chunking.** The kept pairs (section 5.2) are in natural order; quartets are numbered linearly $L = p(p+1)/2 + q$, $q \le p$. The number of chunks is $\mathrm{clamp}(N_Q/64, 1, 512)$; chunk boundaries are placed where the accumulated quartet cost reaches total$/n_{\mathrm{chunk}}$ (cost $w_p w_q$, $\times 0.01$ for screened quartets). The boundaries do not depend on $n_t$. Inside a chunk, quartets are visited in tiles of `kTile` = 32 ket pairs: for each tile all bra rows of the chunk pass over it, so the ket pair data stay in cache. The tiles are grouped in blocks of `kJBlock` = 256 ket pairs; after the full-path quartets of a block come its J-engine quartets (below). The order depends only on the chunk. In the cost model a J-engine quartet counts $0.25\,w_p w_q$ (a `shortcut:` estimate; it moves only chunk boundaries).
+
+**J-engine (W52 Q27, 2026-12-25).** A quartet that only $J$ needs (section 5.2) does not form its AO block. With the McMurchie-Davidson pair expansion $\phi_a\phi_b = \sum_{k,h} E^{ab}_{k,h}\,\Lambda_h(P_k)$ (contraction and cart-to-sph folded into $E$, `ShellPairData`), the Hermite density of a pair is $\tilde D^{ab}_{k,h} = \sum_{r} E^{ab}_{k,h,r} D^s_r$ ($r$ the rows of the pair block; `hermite_density`, built once per call for every kept pair: $8 n_d \sum_p n^{\mathrm{prim}}_p n^{\mathrm{herm}}_p$ bytes). With $G_{kl}[h][h'] = \frac{2\pi^{5/2}}{p_k q_l\sqrt{p_k+q_l}}(-1)^{|h'|}R_{h+h'}(\alpha_{kl}, P_k - Q_l)$, the formula of `coulomb_4c`,
+
+$$ (ab|cd)\,D^s_{cd}\ \text{summed over } cd = \sum_{k,h} E^{ab}_{k,h}\,V^{ab}_{k,h}, \qquad V^{ab}_{k,h} = \sum_{l,h'} G_{kl}[h][h']\,\tilde D^{cd}_{l,h'}, $$
+
+and symmetrically $V^{cd}_{l,h'} = \sum_{k,h} G_{kl}[h][h']\,\tilde D^{ab}_{k,h}$. `kernel::coulomb_4c_jengine` takes one bra pair and its J-engine kets of one block with equal $L$ (degeneracy $f$ as the scale), forms the lanes $(k, l)$ of all kets in batches of up to 256 (one `lane_r` call per batch: the same primitive screening, Boys / R code and $\omega$ handling as `coulomb_4c`), and per density contracts $R$ with the ket densities ($V^{ab}$, summed over the lanes of one bra primitive) and with the bra density ($V^{cd}$, per lane), vectorised over lanes. `hermite_apply` turns $V^{ab}$ into $J^{\mathrm{acc}}$ rows after the bra row and every $V^{cd}$ after the block. Per primitive quartet this costs the $R$ table plus $2 n_d n^{\mathrm{herm}}_{ab} n^{\mathrm{herm}}_{cd}$ multiply-adds, against the full path's AO transformation and the $J$/$K$ update of $n_{ab} n_{cd}$ elements. $J$ equals the full path's to rounding (bench `build_jk conv`: $\le 6\times10^{-15}$ relative to $\max|J|$); the batches never depend on $n_d$, so $n_d$ copies of one density give the single call's bits, and $J$ is bit-identical for every thread count.
 
 **Ordered fold and the memory cap (defect D8).** Every chunk has a buffer of $n_d n^2$ doubles per requested matrix, folded in chunk order by `SlicedFold` (`jk_direct.cpp`; the order of `OrderedFold`, section 6.3, see "Many densities" below). Before defect D8 was fixed, the number of buffers was unbounded (one per chunk in flight, up to 512). Now a chunk may start only when the chunk `window` places earlier has been folded:
 
-Source: `src/drivers/jk_direct.cpp` lines 386–391
+Source: `src/drivers/jk_direct.cpp` lines 441–446
 ```cpp
   // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
   // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
@@ -1933,7 +1941,7 @@ Source: `src/drivers/jk_direct.cpp` lines 386–391
   const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
 ```
 
-Source: `src/drivers/jk_direct.cpp` lines 451–459
+Source: `src/drivers/jk_direct.cpp` lines 600–608
 ```cpp
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
     // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);

@@ -3,7 +3,9 @@
 // apart; 1/r, erf, erfc), random and core-Hamiltonian densities; screening on/off errors (1e-14 default,
 // 1e-12, 1e-9); several densities at once (from 14 planes the interleaved update: bit-identical per density to single calls
 // where the screening weights agree, capped or not); J-only / K-only; non-symmetric D; thread-count independence
-// (bit-identical); J against RI-J (benzene def2-SVP + jkfit) within the fitting error.
+// (bit-identical); J against RI-J (benzene def2-SVP + jkfit) within the fitting error. The J-engine path (J-only calls:
+// every quartet; J + K with screening: the quartets whose K test fails): equal to the full path to rounding, the
+// screening contract, thread counts, many densities, non-symmetric D.
 #include <doctest.h>
 
 #include <cmath>
@@ -59,17 +61,23 @@ void run(const std::string& label, const std::vector<Atom>& atoms, const char* b
         ej = std::max(ej, std::fabs(t.J[i] - x.J[i]));
         ek = std::max(ek, std::fabs(t.K[i] - x.K[i]));
       }
+      const JKResult tj = build_jk(orb, D, true, false, opts(tau, omega));  // J only: the J-engine for every quartet
+      double ejo = 0.0;
+      for (std::size_t i = 0; i < t.J.size(); ++i) ejo = std::max(ejo, std::fabs(tj.J[i] - x.J[i]));
       MESSAGE(tag << ": tau=" << tau << " max abs error J " << ej << " (max " << max_abs(x.J) << "), K " << ek
-                  << " (max " << max_abs(x.K) << ")");
+                  << " (max " << max_abs(x.K) << "), J only " << ejo);
       CHECK(ej <= 100 * tau);
       CHECK(ek <= 100 * tau);
+      CHECK(ejo <= 100 * tau);
     }
-  // J only / K only give the same matrices (with screening off: bit-identical)
+  // J only / K only give the same matrices (with screening off: K bit-identical; J only forms J with the J-engine
+  // (Hermite densities, no AO block) for every quartet, the J + K call through the full blocks: equal to rounding)
   const JKResult jo = build_jk(orb, D, true, false, opts(0.0, omega));
   const JKResult ko = build_jk(orb, D, false, true, opts(0.0, omega));
   CHECK(jo.K.empty());
   CHECK(ko.J.empty());
-  CHECK(bit_equal(jo.J, x.J));
+  MESSAGE(tag << ": J only (J-engine) vs J + K, screening off: rel. difference " << rel_err(jo.J, x.J));
+  CHECK(rel_err(jo.J, x.J) <= 1e-13);
   CHECK(bit_equal(ko.K, x.K));
 }
 
@@ -194,4 +202,59 @@ TEST_CASE("build_jk: J against RI-J (benzene def2-SVP + def2-universal-jkfit)") 
   // Coulomb-metric RI underestimates the Coulomb energy (variational) by a small relative amount
   CHECK(Eri <= E);
   CHECK((E - Eri) / E <= 1e-4);
+}
+
+TEST_CASE("build_jk J-engine: J + K split, threads, many densities, non-symmetric D (water dimer 10 A, decane)") {
+  for (const bool dimer : {true, false}) {
+    const auto at = dimer ? water_dimer_far() : decane();
+    const Basis orb = load_basis(at, "def2-svp");
+    const std::size_t n = orb.nbf(), n2 = n * n;
+    const Vec D = core_density(orb, at);
+    const std::string tag = dimer ? "water dimer 10 A" : "decane";
+    for (double omega : {0.0, 0.3, -0.3}) {
+      const JKResult off = build_jk(orb, D, true, true, opts(0.0, omega));
+      for (double tau : {1e-12, 1e-10}) {
+        // J + K with screening: quartets whose K bound is below tau take the J-engine path
+        const JKResult t = build_jk(orb, D, true, true, opts(tau, omega, 1));
+        const JKResult tj = build_jk(orb, D, true, false, opts(tau, omega, 1));
+        double ej = 0.0, ejo = 0.0;
+        for (std::size_t i = 0; i < n2; ++i) {
+          ej = std::max(ej, std::fabs(t.J[i] - off.J[i]));
+          ejo = std::max(ejo, std::fabs(tj.J[i] - off.J[i]));
+        }
+        MESSAGE(tag << " omega " << omega << " tau " << tau << ": max|J - J_off| J+K " << ej << ", J only " << ejo
+                    << " (max|J| " << max_abs(off.J) << ")");
+        // the screening contract: each skipped block changes an element by at most (functions)^2 tau max(1, w)
+        const double bnd = static_cast<double>(n2) * tau * std::max(1.0, max_abs(D));
+        CHECK(ej <= bnd);
+        CHECK(ejo <= bnd);
+        for (int nt : {3, 8}) {  // fixed chunks, fixed order: bit-identical for every thread count
+          INFO(tag << " omega " << omega << " tau " << tau << " nthreads " << nt);
+          const JKResult a = build_jk(orb, D, true, true, opts(tau, omega, nt));
+          const JKResult b = build_jk(orb, D, true, false, opts(tau, omega, nt));
+          CHECK(bit_equal(a.J, t.J));
+          CHECK(bit_equal(a.K, t.K));
+          CHECK(bit_equal(b.J, tj.J));
+        }
+      }
+    }
+    // 16 copies of one density (interleaved layout for J + K): the same screening weights, so per copy the J-engine
+    // arithmetic of the single call; non-symmetric D: J of its symmetric part, which the call forms exactly
+    Vec D16;
+    for (int c = 0; c < 16; ++c) D16.insert(D16.end(), D.begin(), D.end());
+    const JKResult one = build_jk(orb, D, true, false, opts(1e-12));
+    const JKResult onejk = build_jk(orb, D, true, true, opts(1e-12));
+    const JKResult many = build_jk(orb, D16, true, false, opts(1e-12));
+    const JKResult manyjk = build_jk(orb, D16, true, true, opts(1e-12));
+    for (int c = 0; c < 16; ++c) {
+      INFO(tag << " copy " << c);
+      CHECK(bit_equal(std::span<const double>(many.J.data() + c * n2, n2), one.J));
+      CHECK(bit_equal(std::span<const double>(manyjk.J.data() + c * n2, n2), onejk.J));
+    }
+    const Vec Dn = random_density(orb, 78, false);
+    Vec Dsym(n2);
+    for (std::size_t a = 0; a < n; ++a)
+      for (std::size_t b = 0; b < n; ++b) Dsym[a * n + b] = 0.5 * (Dn[a * n + b] + Dn[b * n + a]);
+    CHECK(bit_equal(build_jk(orb, Dn, true, false, opts(1e-12)).J, build_jk(orb, Dsym, true, false, opts(1e-12)).J));
+  }
 }

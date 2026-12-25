@@ -206,6 +206,32 @@ void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd
 /// quartet screening). Equal to the diagonal of coulomb_4c(ab, ab, omega, ws, out, 0.0) up to rounding.
 void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag);
 BITE_ISA_END
+/// J-engine form of (ab|cd) for one bra pair and a list of ket pairs (build_jk's J-only quartets; coulomb_4c.cpp): the
+/// Coulomb interaction of the pairs' Hermite densities, without any AO block. Hermite densities in the hermite_density
+/// layout, Dab[d*ldab + k*nherm_ab + h] = sum_row E_ab[k][h][row] D_ab[d][row] (ldab >= nprim*nherm; kets likewise in
+/// JEngineKet::D, ld). For every ket j (all of the same L) it ADDS
+///   Vab[d*ldab + k*nherm_ab + h]        += s_j sum_{l,h'} G_kl[h][h'] Dcd_j[d][l][h'],
+///   V_j[d*ld_j + l*nherm_cd + h']       += s_j sum_{k,h}  G_kl[h][h'] Dab[d][k][h],
+///   G_kl[h][h'] = 2 pi^(5/2) / (p_k q_l sqrt(p_k + q_l)) (-1)^{|h'|} R_{h+h'}(alpha_kl, P_k - Q_l)
+/// (coulomb_4c's formula; s_j = JEngineKet::scale), so that with s_j = 1
+///   sum_{r_cd} (ab|cd_j)[r_ab][r_cd] D_cd[d][r_cd] = sum_{k,h} E_ab[k][h][r_ab] Vab[d][k][h]   (hermite_apply)
+/// and likewise for each ket. Same primitive quartets (screening threshold), R tables and omega handling as coulomb_4c
+/// (equal up to rounding). Vab and the kets' V must not overlap (a ket that is ab itself needs its own V). Results
+/// depend on the list (the lanes of all kets share R batches; fixed summation order), deterministically, and are the
+/// same bits for every nd (density d of a call with nd densities = the call with that density alone).
+/// Arithmetic: the R tables plus 2 nd nherm_ab nherm_cd per primitive quartet.
+struct JEngineKet {
+  const ShellPairData* cd;  ///< two-centre pair data
+  const double* D;          ///< Hermite density [d*ld + l*nherm + h']
+  double* V;                ///< Hermite potential, same layout (ADDED to)
+  std::size_t ld;           ///< >= nprim*nherm
+  double scale;
+};
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
+void coulomb_4c_jengine(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, Workspace& ws,
+                        std::size_t nd, const double* Dab, std::size_t ldab, double* Vab,
+                        double threshold = kQuartetThreshold);
+BITE_ISA_END
 
 /// Number of multipole components of a given order: (order+1)(order+2)/2.
 constexpr int multipole_ncomp(int order) noexcept { return (order + 1) * (order + 2) / 2; }

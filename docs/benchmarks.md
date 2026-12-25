@@ -3244,3 +3244,40 @@ n = 252, eigenvalue pairs split by 1e-14 relative) gave 5.7e-10, which exceeds t
 <= 9e-11). Near-degenerate pairs determine the eigenvectors only to that level, MKL is not better defined there.
 Workspace: the peak RSS at n = 3000 (input matrix 72 MB) is 253 MB (1 thread; 316 MB with 16 threads) against 141 MB for the
 old code (tred2 / tql2), about 1.8 times.
+
+## AKL002G / AKL005 / AKL006, 2026-12-25: `build_jk` J-engine for J-only quartets (W52 Q27, backlog row 41)
+
+Question (W52 Q25): in gly15's J + K build 38 % of the thread time went to quartets that only `J` needs (K bound below
+the threshold), formed as full AO blocks; a J-only build does that for every quartet. Change: such quartets take the
+J-engine path (implementation.md section 10, "J-engine"): Hermite densities of every kept pair built once per call,
+`kernel::coulomb_4c_jengine` contracts the R tables of one bra pair with the Hermite densities of its kets (per bra row
+and ket L, blocks of 256 ket pairs, lanes of all kets in one R batch), `hermite_apply` gives the J rows. Quartets that
+`K` needs keep the full path. Bench cases `build_jk conv @<nt>t <system> <mode>` (bench/scf_cases_buildjk.hpp, modes
+J, J+K, dJ+dK and the new K; converged RHF densities, threshold 1e-12, DUSK's buffers).
+
+`ab.sh` n = 10, new / old with 95 % interval, old = 4176e83 (`wt/w52-q27-base`: the w8 head f8ef1a8 plus the bench
+commits), medians of the minimum time old -> new:
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15 def2-SVP (1089 bf), 16 t, exclusive AKL005 | 0.593 [0.566, 0.620], 10.84 -> 6.61 s | 0.845 [0.812, 0.881], 12.40 -> 10.48 s | 0.761 [0.734, 0.790] | 0.952 [0.916, 0.989] |
+| C33H68 def2-SVP (802 bf), 16 t, shared AKL002G | 0.615 [0.604, 0.627], 7.12 -> 4.32 s | 0.928 [0.905, 0.950], 8.07 -> 7.39 s | 0.858 [0.834, 0.883] | 0.934 [0.903, 0.966] |
+| sucrose def2-SVP, 16 t, exclusive AKL006 | 0.616 [0.602, 0.632], 3.33 -> 2.08 s | 0.994 [0.964, 1.025] | 1.011 [0.981, 1.043] | 0.968 [0.941, 0.997] |
+| decane def2-SVP (250 bf), 1 t, shared AKL002G | 0.707 [0.690, 0.725], 7.57 -> 5.32 s | 1.031 [1.006, 1.057] | 1.034 [1.025, 1.042] | 0.996 [0.980, 1.011] |
+
+Directories `bench/20261225-062419-q27b-gly15-16t`, `-062427-q27b-c33-16t`, `-062427-q27b-sucrose-16t`,
+`-062428-q27b-decane-1t`. K alone runs the unchanged full path (the faster ratios are the cheaper split test; inside
+noise on shared nodes). The small 1-thread J + K regression (decane +3 %) is the J-engine's overhead where few quartets
+are J-only: there the J-only quartets are cheap on the full path (profile with the J-engine switched off for J + K,
+`scratch/w52-q27/p6`: the J-engine took 1.9 % / 4.3 % of the samples of J + K / dJ + dK, the full-path samples fell by
+0 / 4 %), and the per-call Hermite densities and the second split test add about 1 %. Larger systems gain because the
+share of J-only quartets grows with size (gly15 J + K -15 %).
+
+Accuracy: J against the old build (`BITE_BENCH_DUMP`, every case above): max |J_new - J_old| <= 2.6e-13 (gly15),
+relative to max |J| <= 5.7e-15; K alone bit-identical; K of J + K differs by <= 7.7e-12 (quartets whose K bound is below
+the threshold are no longer added to K; inside the per-quartet bound). Error against `Screening::off()` (bench
+`build_jk conv accuracy`): the J errors of the new build equal the old ones in every printed digit (decane / sucrose, tau 1e-10 and 1e-12, J
+alone, J + K and dJ + dK: 23-115 tau, `scratch/w52-q27/acc2`); K of J + K 8.3 -> 10.1 tau (decane, 1e-12), 26.0 -> 23.8 tau
+(sucrose, 1e-10), all far inside nfunc^2 tau. Peak RSS (gly15, 16 t): J 857 against 875 MiB, J + K 1171 / 1165 MiB,
+dJ + dK 1296 / 1234 MiB (+5 %); the Hermite densities are at most 8 nd sum_pairs nprim nherm bytes (gly15: <= 16 MiB per
+density).

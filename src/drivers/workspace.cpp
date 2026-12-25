@@ -304,7 +304,13 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
         const std::size_t nd = std::max<std::size_t>(a.ndens, 1);
         const std::vector<double> D(nd * ne * ne, 1.0);
         std::vector<double> J(D.size()), K(D.size());
-        return probe([&] { build_jk(env, nd, D.data(), J.data(), K.data(), o); });
+        // J + K (every quartet on the full path; the J-engine buffers are allocated too) and J alone (every quartet
+        // on the J-engine path). A real J + K call can use both kernels on one thread: the vectors of the first plus
+        // the larger arena peak.
+        const ThreadNeed full = probe([&] { build_jk(env, nd, D.data(), J.data(), K.data(), o); });
+        const ThreadNeed jeng = probe([&] { build_jk(env, nd, D.data(), J.data(), nullptr, o); });
+        const std::size_t arena = std::max(full.arena, jeng.arena);
+        return ThreadNeed{std::max(full.total - full.arena + arena, jeng.total), arena};
       });
     case Workload::ThreeCenter: {
       require_aux(a, "ThreeCenter");

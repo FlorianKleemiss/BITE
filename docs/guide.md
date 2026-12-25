@@ -378,7 +378,11 @@ unscreened ones. One-electron drivers never screen. The 3c/4c derivative drivers
 element by at most `nfunc * threshold * max(1, w)`. Measured deviations at the default threshold relative
 to `max|result|` (water, benzene, decane, Fe(CO)5, water dimer at 10 A, SVP/TZVP + jkfit): Coulomb
 contraction <= 3e-15, three-centre overlap <= 2.2e-14, `J`/`K` <= 1e-15; at `1e-12` / `1e-9` the absolute
-error stays below 5e-12 / 6e-9 (`gamma`) and 8e-13 / 8e-10 (`J`, `K`).
+error stays below 5e-12 / 6e-9 (`gamma`) and 8e-13 / 8e-10 (`J`, `K`). In `build_jk` the weight of `J` and that of `K` are tested
+separately: a quartet only `J` needs (`J` alone, or a `K` weight below the threshold) goes through the J-engine
+(Hermite densities, no AO integral block; `J` equal to rounding, 1.4-1.7 times faster `J`-only builds), and with both
+requested `K` receives only the quartets whose `K` weight passes, so it equals a `K`-only call up to rounding (since
+2026-12-25; before, `K` also took the quartets kept only for `J`, a difference inside the bound above).
 
 **Switching off:** `opt.screening = bite::Screening::off();` (or `enabled = false` or `threshold = 0`;
 C: `screening = BITE_SCREEN_OFF`). Every unique shell tuple is then computed. On the water example the

@@ -18,6 +18,7 @@
 #include <random>
 #include "common/portable_random.hpp"
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -507,5 +508,114 @@ TEST_CASE("J-engine gamma screening: sorted prefix scan == full scan, NaN / inf 
         INFO("trial " << trial << " qab " << qab << " w " << w);
         CHECK(prefix == full);
       }
+  }
+}
+
+// Four-centre J-engine (kernel::coulomb_4c_jengine, build_jk's J-only quartets) against the AO block of coulomb_4c
+// contracted explicitly on both sides:
+//   Jab[d][r_ab] = sum_rcd (ab|cd)[r_ab][r_cd] Dcd[d][r_cd],   Jcd[d][r_cd] = sum_rab (ab|cd)[r_ab][r_cd] Dab[d][r_ab]
+// (J-engine: hermite_density of both pairs, coulomb_4c_jengine, hermite_apply). Pairs of the make_setup bra shells
+// (l <= 4, general contractions, coincident centres), spherical and cartesian, omega 0 / erf / erfc, two densities;
+// the scale argument; ab = cd (both sides). Criterion <= 5e-12 of max|J|
+// (measured <= 1.8e-12: the sums over the 81 or more rows of an l = 4 pair with random densities cancel, and the
+// reference carries the rounding of the AO block).
+// Several kets in one call (lanes of consecutive kets share R batches) == one call per ket to rounding; kets of
+// different L in one call are refused.
+TEST_CASE("J-engine four-centre: coulomb_4c_jengine == contracted coulomb_4c blocks, l <= 4, sph/cart, omega 0/+-") {
+  for (Angular ang : {Angular::Spherical, Angular::Cartesian}) {
+    const double kTol = 5e-12;
+    const Setup su = make_setup(ang, ang == Angular::Spherical ? 31 : 32);
+    kernel::Workspace ws;
+    std::vector<ShellPairData> pr;
+    for (std::size_t i = 0; i < su.bra.nshell(); ++i)
+      for (std::size_t j = 0; j <= i; ++j) pr.push_back(kernel::make_shell_pair_data(su.bra.shell(i), su.bra.shell(j), ang, ws));
+    std::mt19937_64 rng(7);
+    bite::testing::uniform_real_distribution<double> u(-1.0, 1.0);
+    const std::size_t nd = 2;
+    std::vector<Vec> Dp(pr.size()), Dh(pr.size());
+    for (std::size_t p = 0; p < pr.size(); ++p) {
+      const std::size_t nr = static_cast<std::size_t>(pr[p].nrows);
+      const std::size_t lh = static_cast<std::size_t>(pr[p].nprim) * static_cast<std::size_t>(pr[p].nherm);
+      Dp[p].resize(nd * nr);
+      for (double& v : Dp[p]) v = u(rng);
+      Dh[p].assign(nd * lh + 1, 0.0);
+      kernel::hermite_density(pr[p], nd, Dp[p].data(), lh, Dh[p].data());
+    }
+    for (double omega : {0.0, 0.4, -0.4}) {
+      double worst = 0.0;
+      for (std::size_t p = 0; p < pr.size(); ++p)
+        for (std::size_t q = 0; q <= p; ++q) {
+          const ShellPairData &ab = pr[p], &cd = pr[q];
+          const std::size_t na = static_cast<std::size_t>(ab.nrows), nc = static_cast<std::size_t>(cd.nrows);
+          const std::size_t la = static_cast<std::size_t>(ab.nprim) * static_cast<std::size_t>(ab.nherm);
+          const std::size_t lc = static_cast<std::size_t>(cd.nprim) * static_cast<std::size_t>(cd.nherm);
+          Vec blk(na * nc);
+          kernel::coulomb_4c(ab, cd, omega, ws, blk.data());
+          Vec ra(nd * na, 0.0), rc(nd * nc, 0.0);
+          for (std::size_t d = 0; d < nd; ++d)
+            for (std::size_t r = 0; r < na; ++r)
+              for (std::size_t s = 0; s < nc; ++s) {
+                ra[d * na + r] += 0.5 * blk[r * nc + s] * Dp[q][d * nc + s];
+                rc[d * nc + s] += 0.5 * blk[r * nc + s] * Dp[p][d * na + r];
+              }
+          Vec Va(nd * la + 1, 0.0), Vc(nd * lc + 1, 0.0), ja(nd * na, 0.0), jc(nd * nc, 0.0);
+          const kernel::JEngineKet kt{&cd, Dh[q].data(), Vc.data(), lc, 0.5};
+          kernel::coulomb_4c_jengine(ab, std::span<const kernel::JEngineKet>(&kt, 1), omega, ws, nd, Dh[p].data(), la, Va.data());
+          kernel::hermite_apply(ab, nd, Va.data(), la, ja.data());
+          kernel::hermite_apply(cd, nd, Vc.data(), lc, jc.data());
+          for (std::size_t d = 0; d < nd; ++d) {
+            const std::span<const double> xa(ja.data() + d * na, na), ya(ra.data() + d * na, na);
+            const std::span<const double> xc(jc.data() + d * nc, nc), yc(rc.data() + d * nc, nc);
+            const double ea = maxdiff(xa, ya) / std::max(maxabs(ya), 1e-300), ec = maxdiff(xc, yc) / std::max(maxabs(yc), 1e-300);
+            INFO("ang " << static_cast<int>(ang) << " omega " << omega << " pairs " << p << " " << q << " d " << d);
+            CHECK(ea <= kTol);
+            CHECK(ec <= kTol);
+            worst = std::max({worst, ea, ec});
+          }
+        }
+      MESSAGE("coulomb_4c_jengine ang " << static_cast<int>(ang) << " omega " << omega << ": worst rel. error " << worst);
+      // every bra pair against all ket pairs of one L in one call vs one call per ket
+      double worst_b = 0.0;
+      for (std::size_t p = 0; p < pr.size(); ++p)
+        for (int lk = 0; lk <= 8; ++lk) {
+          const std::size_t la = static_cast<std::size_t>(pr[p].nprim) * static_cast<std::size_t>(pr[p].nherm);
+          std::vector<kernel::JEngineKet> kets, one;
+          std::vector<Vec> Vb, V1;
+          for (std::size_t q = 0; q < pr.size(); ++q)
+            if (pr[q].L == lk) {
+              const std::size_t lc = static_cast<std::size_t>(pr[q].nprim) * static_cast<std::size_t>(pr[q].nherm);
+              Vb.emplace_back(nd * lc + 1, 0.0);
+              V1.emplace_back(nd * lc + 1, 0.0);
+            }
+          if (Vb.empty()) continue;
+          std::size_t i = 0;
+          for (std::size_t q = 0; q < pr.size(); ++q)
+            if (pr[q].L == lk) {
+              const std::size_t lc = static_cast<std::size_t>(pr[q].nprim) * static_cast<std::size_t>(pr[q].nherm);
+              kets.push_back({&pr[q], Dh[q].data(), Vb[i].data(), lc, q == p ? 1.0 : 2.0});
+              one.push_back({&pr[q], Dh[q].data(), V1[i].data(), lc, q == p ? 1.0 : 2.0});
+              ++i;
+            }
+          Vec Va(nd * la + 1, 0.0), Va1(nd * la + 1, 0.0);
+          kernel::coulomb_4c_jengine(pr[p], kets, omega, ws, nd, Dh[p].data(), la, Va.data());
+          for (const kernel::JEngineKet& k1 : one)
+            kernel::coulomb_4c_jengine(pr[p], std::span<const kernel::JEngineKet>(&k1, 1), omega, ws, nd, Dh[p].data(), la,
+                                       Va1.data());
+          const double ea = maxdiff(Va, Va1) / std::max(maxabs(Va1), 1e-300);
+          CHECK(ea <= 1e-13);
+          worst_b = std::max(worst_b, ea);
+          for (std::size_t j = 0; j < Vb.size(); ++j) {
+            const double ej = maxdiff(Vb[j], V1[j]) / std::max(maxabs(V1[j]), 1e-300);
+            CHECK(ej <= 1e-13);
+            worst_b = std::max(worst_b, ej);
+          }
+          if (lk != pr[p].L && !kets.empty()) {  // two different L in one list: refused
+            std::vector<kernel::JEngineKet> mixed{kets[0], {&pr[p], Dh[p].data(), Va.data(), la, 1.0}};
+            CHECK_THROWS_AS(kernel::coulomb_4c_jengine(pr[p], mixed, omega, ws, nd, Dh[p].data(), la, Va1.data()),
+                            std::invalid_argument);
+          }
+        }
+      MESSAGE("coulomb_4c_jengine batched kets vs one at a time: worst rel. difference " << worst_b);
+    }
   }
 }
