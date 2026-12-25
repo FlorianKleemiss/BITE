@@ -26,8 +26,13 @@ job's allowed set):
 Summarise either kind of run with `py -3 tools/overnight_summary.py <out dir> --md <file.md>` (needs scipy).
 
 - Suites: `1e`, `2c`, `3c`, `4c`, `micro` (single shell block), `batch` (SIMD helpers vs their scalar
-  versions); `--suite all` runs these. `mt` (thread scaling of the tensor drivers), `deriv`, `contracted` and
-  `scf` run only when named.
+  versions); `--suite all` runs these. `mt` (thread scaling of the tensor drivers), `deriv`, `contracted`,
+  `scf` and `eri4c` run only when named. `eri4c` (pinned, one thread) profiles `kernel::coulomb_4c` per class
+  (la lb|lc ld): `eri4c classes <system>` samples the Schwarz-surviving quartets of decane, sucrose or gly15
+  (def2-SVP / def2-TZVP) and prints per class the share, primitive quartets, ns per quartet and the share of the
+  kernel time; `eri4c highl` times random contracted classes up to l = 5 and some l = 6 ones. With
+  `BITE_BENCH_ERI4C_DUMP=<prefix>` every case writes its blocks, and `bench/eri4c_compare.py` compares the dumps of
+  two builds (memcmp count, largest deviation relative to the block maximum).
 - Pinning: the single-thread suites are pinned to one logical CPU. `mt`, `contracted`, `scf` and the driver
   cases of `deriv` release the pin and set the thread count with `num_threads` only.
 
