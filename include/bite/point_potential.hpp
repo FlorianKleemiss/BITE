@@ -42,8 +42,8 @@
 // depends on the data shape only: contracted values below 48 blocks of 128 points whose second segments' G rows fit
 // 64 MiB, every gradient call); each G row (A slice) is accumulated over the pairs of a task in a fixed order and the
 // segments' partial sums are added in segment order: results are BIT-IDENTICAL for every thread count. Since W52 Q24
-// (segments; for s-s pairs one fused multiply-add chain per element for the Hermite-to-AO product instead of the
-// BLAS) results differ from earlier versions by rounding only (about 1e-15 of the largest element; gradient up to
+// (segments; for small products one fused multiply-add chain per element for the Hermite-to-AO product instead of
+// the BLAS) results differ from earlier versions by rounding only (about 1e-15 of the largest element; gradient up to
 // 1e-14). The baseline kernels (BITE_ISA=baseline) differ from the default AVX2 ones by rounding only: potentials up
 // to 7e-15, gradients up to 6e-14 of the largest element (review R29 of b5e16ce, shells up to l = 9).
 // MEMORY: contracted values with two segments hold the second segments' G rows in a per-call buffer (blocks x ndens

@@ -3301,24 +3301,39 @@ convergence 4e-11), gradient by 4.1e-14 (max 2.6e-2); every run of one build giv
 3.6e7 values memcmp-equal to old.
 
 Follow-up (review R29 D1, same day): one FMA chain per element is less accurate than MKL beyond K = nprim nherm =
-256, and the unpacked kernel is slow for large shells. `$B/scratch/w52-q24/r29d1` (R29's reproducer `r29.cpp`, mode
-k: two shells of one l, 640 points, unscreened, G against a long-double contraction of the dense A; mode t: the
-same shells, 2560 points, `contract_point_potential` at 1 thread, best of 7; portable builds, AKL006).
-Columns: old = w8 (MKL for every shape), Q24 = b5e16ce (`tgemm` for every shape), now = `tgemm` for nrows = 1 and
-K <= 256 only, MKL otherwise:
+256, and the unpacked AVX2 kernel is slow for large products. `$B/scratch/w52-q24/r29d1` (R29's reproducer
+`r29.cpp`, mode k: two shells of one l, 640 points, unscreened, G against a long-double contraction of the dense A;
+mode t added: the same shells, 2560 points, `contract_point_potential` at 1 thread, best of 7; portable builds,
+shared nodes with 2 cpus). Columns: old = w8 (MKL for every shape), Q24 = b5e16ce (`tgemm` for every shape), now =
+`tgemm` for K <= 256 and nrows K <= 1024 only (every def2-SVP pair of H to Ne), MKL otherwise:
 
-| l, nprim (K) | max err / max: old / Q24 / now | time Q24 / old (job 1) | time now / old (job 2, 2 rounds) |
+| l, nprim (K) | max err / max: old / Q24 / now | time Q24 / old (one job) | time now / old (one job, min of 2 rounds) |
 |---|---|---|---|
-| 2, 1 (35) | 3.1e-16 / 3.1e-16 / 3.1e-16 | 1.78 (0.56 -> 0.99 ms) | 1.15 / 1.17 (0.48 -> 0.55 ms) |
-| 2, 5 (875) | 2.6e-16 / 5.1e-16 / 2.6e-16 | 3.12 | 1.02 / 1.00 |
-| 4, 1 (165) | 4.0e-16 / 4.0e-16 / 4.0e-16 | 2.54 | 1.03 / 1.04 |
-| 4, 5 (4125) | 2.5e-16 / 7.8e-16 / 2.5e-16 | 4.79 | 1.00 / 1.01 |
-| 6, 3 (4095) | 8.2e-16 / 2.2e-15 / 8.3e-16 | 4.90 | 0.97 / 1.01 |
-| 6, 5 (11375) | 3.5e-16 / 3.2e-15 / 3.5e-16 | 4.03 | 1.00 / 1.00 |
-| 8, 5 (24225) | 2.0e-15 / 3.1e-15 / 2.0e-15 | 5.17 (3.9 -> 20.3 s) | 1.01 / 1.00 |
+| 2, 1 (35) | 3.1e-16 / 3.1e-16 / 3.1e-16 | 1.78 | 1.37 (0.53 -> 0.72 ms; tgemm, 25 x 35) |
+| 2, 5 (875) | 2.6e-16 / 5.1e-16 / 2.6e-16 | 3.12 | 0.99 |
+| 4, 1 (165) | 4.0e-16 / 4.0e-16 / 4.0e-16 | 2.54 | 1.05 |
+| 4, 5 (4125) | 2.5e-16 / 7.8e-16 / 2.5e-16 | 4.79 | 0.95 |
+| 6, 3 (4095) | 8.2e-16 / 2.2e-15 / 8.3e-16 | 4.90 | 0.98 |
+| 6, 5 (11375) | 3.5e-16 / 3.2e-15 / 3.5e-16 | 4.03 | 1.00 |
+| 8, 5 (24225) | 2.0e-15 / 3.1e-15 / 2.0e-15 | 5.17 (3.9 -> 20.3 s) | 0.99 |
 
-The remaining 15 % at l = 2, K = 35 is probably the two-segment split of a 20-block call with 3 pairs (not
-measured separately). A variant with K
-blocks of 256 (partials added in block order) halved the error but stayed up to 2x above MKL at K = 4125 .. 11375
-and as slow as Q24. DUSK and the bench (def2-SVP, K <= 256): the shapes with nrows >= 2 are back on MKL; checker 47
-records memcmp-identical at 1 / 4 / 16 threads, 44 memcmp-equal to b5e16ce and 3 within 1.2e-16 of max.
+Every K: the error is w8's (16 shapes, within 4 %). Variants tried on the way: K blocks of 256 with the partials
+added in block order (error halved but up to 2x MKL at K = 4125 .. 11375; time as Q24); MKL above K = 256 only
+(error = w8; 1.4-1.7x for K <= 256 with 25 or 81 rows); `tgemm` for s-s pairs only (commit e838401: error = w8,
+time 1.00-1.04x except 1.15x at K = 35, but DUSK lost most of the gain, below). The 25 x 35 case stays 1.37x at 1
+thread: MKL's AVX-512 kernel beats the AVX2 tile there, while with 16 threads `tgemm` wins (DUSK, sucrose).
+
+Speed after the fixes (D1 rule above, seg_buf bound of D2), old = 765eca4, new = 662d1ad + the small-product rule:
+`ab.sh` n = 10, exclusive AKL002G, `bench/20261225-085457-q24-r29sm`: 27 faster / 2 slower / 3 no difference; COSX K
+sucrose 0.812 .. 0.830 (b5e16ce: 0.811 .. 0.826), contract decane 4000 points 1 / 8 threads 0.945 [0.941, 0.949] /
+0.921 [0.911, 0.932], eicosane gradient 24000 points 0.990 [0.977, 1.003]; slower: small gradient calls of 8 and 64
+points at 1 thread, 1.013 / 1.023 (gradient path unchanged since b5e16ce, which measured 1.010 / 0.991 there). DUSK
+decane / def2-SVP B3LYP COSX, 16 threads, n = 10 interleaved against 765eca4 (one job each, AKL005 / AKL006):
+
+| new build | energy | energy + gradient |
+|---|---|---|
+| `tgemm` for s-s pairs only (e838401) | 0.913 [0.911, 0.916] (16.91 -> 15.43 s) | 0.881 [0.878, 0.884] (27.43 -> 24.12 s) |
+| small-product rule (final) | 0.794 [0.791, 0.798] (15.63 -> 12.41 s) | 0.791 [0.787, 0.795] (25.23 -> 19.95 s) |
+
+Peak RSS unchanged (3354 / 3545 MB). Checker: 47 records memcmp-identical at 1 / 4 / 16 threads and memcmp-equal to
+b5e16ce (every product of these H / C / N / O systems takes the same path), so the DUSK energies and gradients are b5e16ce's.
