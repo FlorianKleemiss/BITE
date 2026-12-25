@@ -1,0 +1,15 @@
+{
+  "text": {
+    "scf/vecfill coulomb_4c vector alanine/def2-SVP @1t": 1.6859,
+    "scf/vecfill coulomb_4c vector alanine/def2-SVP @16t": 0.4404,
+    "micro/(pp|d) K=1": 4e-07,
+    "4c/water/def2-SVP (ab|cd)": 0.001866,
+    "mt/eri_3c_tensor @8t": 0.125,
+    "ctr/decane/def2-SVP+jkfit B tensor @16t": 2.5
+  },
+  "json": {
+    "scf/vecfill coulomb_4c vector alanine/def2-SVP @1t": 1.685913101,
+    "scf/vecfill coulomb_4c vector alanine/def2-SVP @16t": 0.4403619799,
+    "micro/(pp|d) K=1": 4.2e-07
+  }
+}

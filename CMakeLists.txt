@@ -398,6 +398,10 @@ if(BITE_BUILD_TESTS)
       COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_rng_order.py"
               "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     set_tests_properties(tools.rng_order_selftest tools.rng_order PROPERTIES LABELS tools TIMEOUT 120)
+    add_test(NAME tools.bench_ab_selftest
+      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_ab.py"
+              --self-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/bench_ab_sample")
+    set_tests_properties(tools.bench_ab_selftest PROPERTIES LABELS tools TIMEOUT 60)
   endif()
 endif()
 
