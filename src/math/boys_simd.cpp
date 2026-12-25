@@ -101,6 +101,23 @@ BITE_SIMD_INLINE vd exp_neg(vd x) noexcept {
   return simd::select(zero, set1(0.0), simd::select(big, set1(2.2250738585072014e-308), r));
 }
 
+// e^{-T} of the large-T recursion below, x = fl((2m+1) F_m - e) (one rounding, fused). The exact product
+// p = (2m+1) F_m is a multiple of ulp(F_m), so unless p is itself a midpoint between doubles (then every positive e
+// rounds the same way), its distance to the nearest midpoint is at least ulp(F_m) / 4 >= 2^-55 F_m >= 2^-60 p
+// (2m+1 < 2^5); every 0 < e below that distance gives x = fl(p). Without FMA, p is rounded first and the same holds.
+// For T >= kFarT and m < kFarMaxM, e^{-T} lies far below that bound: F_m(T) = (2m-1)!! / (2T)^m sqrt(pi / 4T) to
+// 1e-40 there, the worst case m = 11, T = 100 gives 2^-60 * 23 F_11 = 1.2e-33 against e^-100 = 3.7e-44, and the
+// ratio only grows with T. So when every lane has T > kFarT, DBL_MIN (the value exp_neg itself returns for
+// 700 < T <= 745.13; 0 above, as exp_neg) gives the bits of exp_neg. Common in the point potentials: tight
+// primitive pairs far from the points.
+constexpr double kFarT = 100.0;
+constexpr int kFarMaxM = 12;
+BITE_SIMD_INLINE vd exp_neg_far(vd x, int mmax) noexcept {
+  if (simd::all(simd::gt(x, set1(mmax <= kFarMaxM ? kFarT : 700.0))))
+    return simd::select(simd::gt(x, set1(745.13321910194110842)), set1(0.0), set1(2.2250738585072014e-308));
+  return exp_neg(x);
+}
+
 // Taylor coefficients p_k = (-d)^k / k! and the W table-row pointers for grid lanes T < T_sw.
 struct GridPoint {
   vd p[kTerms];  // p[0] unused (= 1)
@@ -267,7 +284,7 @@ BITE_BOYS_NOINLINE void asym_vec(int mmin, int mmax, const vd* T, double* F, std
   }
   if (mmax == 0) return;
   for (int j = 0; j < NV; ++j) {
-    e[j] = exp_neg(T[j]);
+    e[j] = exp_neg_far(T[j], mmax);
     if constexpr (Fast) {
       rhi[j] = set1(0.5) * inv[j];
       rlo[j] = simd::fma_exact(set1(0.0) - rhi[j], T[j], set1(0.5)) * inv[j];

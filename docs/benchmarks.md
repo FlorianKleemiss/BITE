@@ -3336,3 +3336,95 @@ scratch 90 -> 16 MB; the others are dominated by their output.
 node (indicative only; `ab.sh` builds x86-64-v3 and cannot compare portable builds): portable at f8ef1a8 0.240 s, portable
 with this fix 0.195 s, x86-64-v3 0.183 s. The portable result is now memcmp-equal to x86-64-v3 (before: 102484 of 272322
 elements differed, by up to 4.4e-16).
+## AKL007, 2026-12-25: COSX point potentials: load balance, FMA-chain product, Boys far shortcut (W52 Q24, backlog row 41)
+
+Question: DUSK's COSX (decane / def2-SVP B3LYP, `cosx_grid=2`, 16 threads) spends half of its samples in the point
+potentials, and the calls waited on few, unequal tasks (busy / (16 x call time): 8192-point energy calls 0.90,
+3072-point potential 0.75, 3072-point gradient 0.70). Change (`src/drivers/point_potential.cpp`,
+`src/math/boys_simd.cpp`): (block, pair segment) tasks in an estimated-cost order (values below 48 blocks: 2
+segments; gradient: ceil(96 / blocks), at most 4, segment-major order); `tgemm` (one FMA chain per element)
+replaces MKL dgemm for the contracted Hermite-to-AO product; `exp_neg_far` drops the e^-T polynomial for T > 100
+without changing a bit. Old = 765eca4 (`claude/w52-integration-w8`), new = `claude/w52-q24-cosx`.
+
+`ab.sh` n = 10, exclusive AKL002G, `bench/20261225-044759-q24-pp-final2`, new / old (geometric mean of the
+paired min-time ratios, 95 % t interval), suite scf, filter `pointpot` (each case at its own thread count):
+
+| case | new / old | old -> new |
+|---|---|---|
+| COSX K sucrose / def2-SVP, 97830 points, D, 1e-11, 16 threads | 0.811 [0.763, 0.862] | 2.85 -> 2.24 s |
+| same, dD 1e-5 | 0.826 [0.792, 0.863] | 1.31 -> 1.06 s |
+| same, UHF nd 2 | 0.816 [0.762, 0.875] | 3.31 -> 2.61 s |
+| same, non-symmetric UHF nd 4 | 0.814 [0.765, 0.867] | 4.26 -> 3.41 s |
+| COSX gradient eicosane / def2-SVP, 24000 points, 1e-12, 16 threads | 0.976 [0.953, 0.999] | 1.445 -> 1.409 s |
+| same, 4000 points unscreened | 0.988 [0.943, 1.035] | 0.808 -> 0.796 s |
+| contract decane 4000 points, 1 / 8 threads | 0.957 [0.943, 0.971] / 0.889 [0.871, 0.907] | |
+| contract benzene 4000 points, 1 / 8 threads | 0.998 [0.979, 1.017] / 0.936 [0.913, 0.960] | |
+| small calls contract benzene, 512 points in 1 / 8 / 64 / 512, 1 thread | 0.762 / 0.730 / 0.941 / 0.983 | |
+| same, 8 threads | 0.761 / 0.729 / 0.935 / 0.541 | |
+| small calls gradient benzene, 512 points in 8 / 64, 1 thread | 1.010 [1.000, 1.020] / 0.991 [0.982, 1.000] | |
+| same, 8 threads | 0.298 [0.292, 0.305] / 0.278 [0.275, 0.281] | 0.126 -> 0.038 s / 0.076 -> 0.021 s |
+| plan budget contract, 8 / 64 points, unlimited and half budget, 1 and 8 threads | 0.726 .. 0.991 | |
+| dense benzene 100 points, 1 / 8 threads | 0.990 / 0.993 | |
+
+RESULT: 26 faster, 1 slower (small gradient calls of 8 points at 1 thread, +1.0 %: one block in 4 segments),
+5 no difference. An earlier order of the gradient tasks by estimated cost was 1.100 [1.081, 1.119] on the eicosane
+case (16 equal blocks of scattered points on 16 threads: the per-segment estimates miss by about 20 %); the
+segment-major order fixed it (`bench/20261225-031933-q24-pp16`).
+
+DUSK end to end (unmodified DUSK built against each tree, decane / def2-SVP B3LYP COSX, 16 threads, n = 10 rounds,
+interleaved, order alternating per round; geometric mean of the paired ratios, 95 % t interval):
+
+| workload | old (median) | new (median) | new / old |
+|---|---|---|---|
+| energy (`gradient=0`) | 15.47 s | 12.55 s | 0.810 [0.807, 0.813] |
+| energy + gradient (`gradient=1`) | 25.21 s | 20.38 s | 0.807 [0.801, 0.813] |
+
+Peak RSS 3361 / 3557 MB (old) and 3359 / 3558 MB (new). Where it comes from (instrumented copy, one run each):
+energy calls 10.9 -> 7.6 s, 3072-point potentials 2.6 -> 1.7 s, gradient calls 4.5 -> 3.4 s (sum of call times);
+the MKL nrows = 1 products alone were worth 22.9 -> 20.4 s of the whole run.
+
+Accuracy: scratch checker (decane / def2-SVP, 700 points per atom, 47 output records: potentials 1 to 8192 points
+screened and unscreened, nd = 2, gradients 100 to 8192 points, no plan, a NaN factor, dense) memcmp-identical at 1,
+4 and 16 threads; against old: dense identical, potentials 2.0e-16 .. 1.0e-15 of max |G|, gradients up to 1.0e-14
+of the largest element (basis gradient: atom sums that cancel). DUSK: SCF energy differs by 3.5e-12 Eh (SCF
+convergence 4e-11), gradient by 4.1e-14 (max 2.6e-2); every run of one build gives the same bits. Boys:
+`boys_batch_simd_range` / `_exact`, 131072 arguments (T 40 .. 2200, all-large and mixed vectors), mmax 0 .. 15:
+3.6e7 values memcmp-equal to old.
+
+Follow-up (review R29 D1, same day): one FMA chain per element is less accurate than MKL beyond K = nprim nherm =
+256, and the unpacked AVX2 kernel is slow for large products. `$B/scratch/w52-q24/r29d1` (R29's reproducer
+`r29.cpp`, mode k: two shells of one l, 640 points, unscreened, G against a long-double contraction of the dense A;
+mode t added: the same shells, 2560 points, `contract_point_potential` at 1 thread, best of 7; portable builds,
+shared nodes with 2 cpus). Columns: old = w8 (MKL for every shape), Q24 = b5e16ce (`tgemm` for every shape), now =
+`tgemm` for K <= 256 and nrows K <= 1024 only (every def2-SVP pair of H to Ne), MKL otherwise:
+
+| l, nprim (K) | max err / max: old / Q24 / now | time Q24 / old (one job) | time now / old (one job, min of 2 rounds) |
+|---|---|---|---|
+| 2, 1 (35) | 3.1e-16 / 3.1e-16 / 3.1e-16 | 1.78 | 1.37 (0.53 -> 0.72 ms; tgemm, 25 x 35) |
+| 2, 5 (875) | 2.6e-16 / 5.1e-16 / 2.6e-16 | 3.12 | 0.99 |
+| 4, 1 (165) | 4.0e-16 / 4.0e-16 / 4.0e-16 | 2.54 | 1.05 |
+| 4, 5 (4125) | 2.5e-16 / 7.8e-16 / 2.5e-16 | 4.79 | 0.95 |
+| 6, 3 (4095) | 8.2e-16 / 2.2e-15 / 8.3e-16 | 4.90 | 0.98 |
+| 6, 5 (11375) | 3.5e-16 / 3.2e-15 / 3.5e-16 | 4.03 | 1.00 |
+| 8, 5 (24225) | 2.0e-15 / 3.1e-15 / 2.0e-15 | 5.17 (3.9 -> 20.3 s) | 0.99 |
+
+Every K: the error is w8's (16 shapes, within 4 %). Variants tried on the way: K blocks of 256 with the partials
+added in block order (error halved but up to 2x MKL at K = 4125 .. 11375; time as Q24); MKL above K = 256 only
+(error = w8; 1.4-1.7x for K <= 256 with 25 or 81 rows); `tgemm` for s-s pairs only (commit e838401: error = w8,
+time 1.00-1.04x except 1.15x at K = 35, but DUSK lost most of the gain, below). The 25 x 35 case stays 1.37x at 1
+thread: MKL's AVX-512 kernel beats the AVX2 tile there, while with 16 threads `tgemm` wins (DUSK, sucrose).
+
+Speed after the fixes (D1 rule above, seg_buf bound of D2), old = 765eca4, new = 662d1ad + the small-product rule:
+`ab.sh` n = 10, exclusive AKL002G, `bench/20261225-085457-q24-r29sm`: 27 faster / 2 slower / 3 no difference; COSX K
+sucrose 0.812 .. 0.830 (b5e16ce: 0.811 .. 0.826), contract decane 4000 points 1 / 8 threads 0.945 [0.941, 0.949] /
+0.921 [0.911, 0.932], eicosane gradient 24000 points 0.990 [0.977, 1.003]; slower: small gradient calls of 8 and 64
+points at 1 thread, 1.013 / 1.023 (gradient path unchanged since b5e16ce, which measured 1.010 / 0.991 there). DUSK
+decane / def2-SVP B3LYP COSX, 16 threads, n = 10 interleaved against 765eca4 (one job each, AKL005 / AKL006):
+
+| new build | energy | energy + gradient |
+|---|---|---|
+| `tgemm` for s-s pairs only (e838401) | 0.913 [0.911, 0.916] (16.91 -> 15.43 s) | 0.881 [0.878, 0.884] (27.43 -> 24.12 s) |
+| small-product rule (final) | 0.794 [0.791, 0.798] (15.63 -> 12.41 s) | 0.791 [0.787, 0.795] (25.23 -> 19.95 s) |
+
+Peak RSS unchanged (3354 / 3545 MB). Checker: 47 records memcmp-identical at 1 / 4 / 16 threads and memcmp-equal to
+b5e16ce (every product of these H / C / N / O systems takes the same path), so the DUSK energies and gradients are b5e16ce's.

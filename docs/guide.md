@@ -875,7 +875,7 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 
 Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
-(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffer of `contract_point_potential` with fewer than 48 point blocks (the second pair segments' G rows, blocks x `ndens` x nbf x 128 doubles), which is used only when it fits 64 MiB (larger calls run with one segment, so it never exceeds that). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
 
 Drivers that honour `workspace_bytes_max` (`Workload` is the value for `bite::workspace_bytes` / `args`; `shared` is
 counted once in the estimate and taken off the cap before the threads, the rest is per thread):

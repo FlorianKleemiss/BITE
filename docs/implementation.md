@@ -196,7 +196,7 @@ The division by $2T$ uses a double-double reciprocal $1/(2T) = r_\mathrm{hi} + r
 
 **Mathematics.** The same two branches. In addition, the default variant `boys_batch_simd` uses Taylor steps only at "anchor" orders $m = m_\mathrm{max}$ and the multiples of 8 below it, and fills the orders in between by the downward recursion $F_m = (2T F_{m+1} + e^{-T})/(2m+1)$. Between anchors there are at most 7 steps, so errors cannot accumulate. For $m_\mathrm{max} < 6$ it uses Taylor at every order. The variant `boys_batch_simd_exact` uses Taylor at every order in the scalar operation sequence and is bit-identical to `boys()` on the grid branch.
 
-Source: `src/math/boys_simd.cpp` lines 300–316
+Source: `src/math/boys_simd.cpp` lines 318–334
 ```cpp
   if (all_grid) {
     grid_vec<Fast, NV>(tab, mmin, mmax, T, F, ldf);
@@ -217,9 +217,9 @@ Source: `src/math/boys_simd.cpp` lines 300–316
   }
 ```
 
-The batch is processed in groups of 4 vectors (`kGroup`; independent dependency chains are interleaved). A group whose lanes are all on one side of $T_\mathrm{sw}$ evaluates only that branch. A mixed group evaluates both on all lanes: grid lanes get $T_\mathrm{sw}$ as a stand-in for the large-$T$ pass, large-$T$ lanes get $T = 0$ for the grid pass, and the grid pass keeps (blends) the stored large-$T$ values in the lanes where `a[j]` is set. There is no per-lane branch. Table rows are read with two-column 16-byte loads and an in-register transpose (`simd::load2_transpose`), not a gather instruction. For $m_\mathrm{max} + 10 \le 16$ a copy of the first 16 columns with 64-byte aligned rows is used. The anchor variant (`grid_anchors`) needs $e^{-T}$; it and the large-$T$ branch use a vector `exp_neg` (Cody–Waite reduction, degree-13 polynomial) with the same stand-in for $T > 700$.
+The batch is processed in groups of 4 vectors (`kGroup`; independent dependency chains are interleaved). A group whose lanes are all on one side of $T_\mathrm{sw}$ evaluates only that branch. A mixed group evaluates both on all lanes: grid lanes get $T_\mathrm{sw}$ as a stand-in for the large-$T$ pass, large-$T$ lanes get $T = 0$ for the grid pass, and the grid pass keeps (blends) the stored large-$T$ values in the lanes where `a[j]` is set. There is no per-lane branch. Table rows are read with two-column 16-byte loads and an in-register transpose (`simd::load2_transpose`), not a gather instruction. For $m_\mathrm{max} + 10 \le 16$ a copy of the first 16 columns with 64-byte aligned rows is used. The anchor variant (`grid_anchors`) needs $e^{-T}$; it and the large-$T$ branch use a vector `exp_neg` (Cody–Waite reduction, degree-13 polynomial) with the same stand-in for $T > 700$. When every lane of a large-$T$ vector has $T > 100$ and $m_\mathrm{max} \le 12$, `exp_neg_far` returns that stand-in without the polynomial: $e^{-T}$ then lies more than $10^9$ times below the distance of every recursion product $(2m+1) F_m$ to the nearest rounding boundary, so the bits are those of `exp_neg` (proof at the code; W52 Q24).
 
-**Layout and padding.** Input `T[0..n)` has no alignment requirement. The output is structure of arrays (SoA), `F[m*ldf + i]`; the 4-argument form uses `ldf` = $n$ rounded up to a multiple of 8 (one 64-byte line). A final partial vector is padded with $T = 0$ internally and only its valid lanes are copied out (lines 331–340). No heap allocation.
+**Layout and padding.** Input `T[0..n)` has no alignment requirement. The output is structure of arrays (SoA), `F[m*ldf + i]`; the 4-argument form uses `ldf` = $n$ rounded up to a multiple of 8 (one 64-byte line). A final partial vector is padded with $T = 0$ internally and only its valid lanes are copied out (lines 348–357). No heap allocation.
 
 **Error.** `boys_simd.hpp` states a maximum relative error of 1.43e-15 for both variants against a 30-digit reference ($T \in [0, 10^4]$ shuffled so that every vector mixes branches, every $m \le m_\mathrm{max} \le 40$). The exact variant was bit-identical to `boys()` in all tested cases. Above $T_\mathrm{sw}$ a 1-ulp difference of the vector `exp` from `std::exp` could change one rounding of the recursion.
 

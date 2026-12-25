@@ -266,6 +266,34 @@ std::vector<drv::hbound::PointGradEnvelope> pair_grad_envelopes(const Basis& b) 
 
 }  // namespace
 
+// W52 Q24 load balance: blocks split into pair segments (contracted values below 48 blocks: 2 segments; gradient:
+// ceil(96 / blocks), at most 4), tasks in order of estimated cost. The segment count depends on the block count only:
+// every thread count gives the same bits, screened or not, at each segment regime (1 block, 5 blocks, 50 blocks).
+TEST_CASE("point potentials with pair segments (W52 Q24): bit-identical for 1, 2, 5 and 16 threads, 1 to 50 blocks") {
+  const Basis b = load_basis(ammonia(), "def2-svp");
+  const std::size_t n = b.nbf(), natom = ammonia().size();
+  std::mt19937_64 rng(24);
+  bite::testing::uniform_real_distribution<double> u(-3.0, 3.0);
+  for (std::size_t np : {std::size_t{100}, std::size_t{600}, std::size_t{6400}}) {
+    Vec pts(3 * np);
+    for (double& x : pts) x = u(rng);
+    const Vec F = random_f(np, n, 11), L = random_f(np, n, 12);
+    for (bool screen : {false, true}) {
+      INFO("points " << np << " screened " << screen);
+      ExecOptions o1 = with(0.0, screen, 1);
+      if (screen) o1.screening.threshold = 1e-10;
+      const Vec G1 = contract_point_potential(b, pts, F, o1);
+      const Vec D1 = grad_call(b, pts, L, F, natom, o1);
+      for (int nt : {2, 5, 16}) {
+        ExecOptions o = o1;
+        o.nthreads = nt;
+        CHECK(bit_equal(G1, contract_point_potential(b, pts, F, o)));
+        CHECK(bit_equal(D1, grad_call(b, pts, L, F, natom, o)));
+      }
+    }
+  }
+}
+
 // ---- block tests of the value screening (issue #47) --------------------------------------------------------------
 
 TEST_CASE("point potential block tests (issue #47): bit-identical to the per-point rule; skip, keep, per point taken") {
