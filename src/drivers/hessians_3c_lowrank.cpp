@@ -336,7 +336,7 @@ void coulomb_3c_hessian_lowrank_route(const Basis& orb, const Basis& aux, const 
                                       const double* C, size_t rank, int natom, double* out, const ExecOptions& opt,
                                       LowRankRoute route) {
   const char* what = "coulomb_3c_hessian_lowrank";
-  drv::check_omega(opt.omega, "bite::coulomb_3c_hessian_lowrank");
+  drv::check_exec(opt, "bite::coulomb_3c_hessian_lowrank");
   if (orb.angular() != aux.angular()) drv::hessian_arg_error(what, "orb and aux must have the same Angular type");
   drv::check_hessian_shells(orb, natom, what, "orbital ");
   drv::check_hessian_shells(aux, natom, what, "auxiliary ");
@@ -356,6 +356,13 @@ void coulomb_3c_hessian_lowrank_route(const Basis& orb, const Basis& aux, const 
     std::fill(out, out + n3 * n3, 0.0);
     return;
   }
+  // A NaN or inf in a factor switches the value screening off for this call, as in the other drivers (Q14 / Q16): the
+  // pair bound of the general route is built from per-shell factor maxima with std::max, which ignores a NaN, so the
+  // value was screened away (rank >= 10: finite output with screening, NaN with Screening::off(); XREV_W8 F3).
+  // Finite factors: unchanged bit for bit.
+  ExecOptions o = opt;
+  if (!(drv::all_finite(A, n * rank) && drv::all_finite(Bf, n * rank) && drv::all_finite(C, m * rank)))
+    o.screening = Screening::off();
   // c transposed to [t][P] (contiguous per rank for the kernels)
   std::vector<double> Ct(rank * m);
   for (size_t P = 0; P < m; ++P)
@@ -372,14 +379,14 @@ void coulomb_3c_hessian_lowrank_route(const Basis& orb, const Basis& aux, const 
     for (size_t t = 0; t < rank; ++t) {
       for (size_t mu = 0; mu < n; ++mu)
         for (size_t nu = 0; nu < n; ++nu) D[mu * n + nu] = A[mu * rank + t] * Bf[nu * rank + t];
-      coulomb_3c_hessian(orb, aux, D.data(), Ct.data() + t * m, natom, rank == 1 ? out : h.data(), opt);
+      coulomb_3c_hessian(orb, aux, D.data(), Ct.data() + t * m, natom, rank == 1 ? out : h.data(), o);
       if (rank > 1)
         for (size_t e = 0; e < n3 * n3; ++e) out[e] += h[e];
     }
   } else if (route == LowRankRoute::Fused)
-    lowrank_fused(orb, aux, A, Bf, Ct.data(), rank, natom, out, opt);
+    lowrank_fused(orb, aux, A, Bf, Ct.data(), rank, natom, out, o);
   else
-    lowrank_general(orb, aux, A, Bf, Ct.data(), rank, natom, out, opt);
+    lowrank_general(orb, aux, A, Bf, Ct.data(), rank, natom, out, o);
 }
 
 }  // namespace detail

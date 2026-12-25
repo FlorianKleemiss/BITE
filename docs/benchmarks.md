@@ -3329,3 +3329,10 @@ def2-SVP + jkfit at 16 threads (peak RSS of the call, outputs included): `coulom
 estimate (4.2 -> 30.6 s, results identical), `coulomb_3c_deriv_atoms_mo` 8 atoms x 20 x 20 MOs 1917 -> 103 MB at the
 estimate (0.70 -> 11.4 s, rounding-level deviation), `_half` 2824 -> 1073 MB, `coulomb_3c_deriv_atoms_density` retained
 scratch 90 -> 16 MB; the others are dominated by their output.
+## Head node, 2026-12-25: #51 kernels dispatched in portable builds (W52 q29, XREV_W8 F2)
+
+`coulomb_3c_deriv_atoms_coefficients` (two coefficient vectors, C6H5F def2-SVP / def2-universal-jkfit, 1 thread), harness
+`scratch-w52-q29/h/xr.cpp` (case `d3cA_coef`), static IOMP + MKL builds, minimum of 7 interleaved runs on the loaded head
+node (indicative only; `ab.sh` builds x86-64-v3 and cannot compare portable builds): portable at f8ef1a8 0.240 s, portable
+with this fix 0.195 s, x86-64-v3 0.183 s. The portable result is now memcmp-equal to x86-64-v3 (before: 102484 of 272322
+elements differed, by up to 4.4e-16).

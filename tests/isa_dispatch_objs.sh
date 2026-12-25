@@ -10,6 +10,13 @@
 #     The copies together must contain FMA instructions (they really are the AVX2 + FMA code).
 #     Also, independent of VEX content (a newer compiler may vectorise what is scalar today): every weak / global /
 #     unique DEFINED symbol of a copy outside the namespace avx2 must match the allow-list below, else FAIL.
+#     OpenMP regions of the copy's own functions (clang outlines them into functions named "... .omp_outlined", which
+#     do not get the target of the wrapper's pragma region): no SSE (non-VEX) instruction on an xmm register; such a
+#     region must only call a function (lambda) of the copy, which has the target (XREV_W8 F1).
+#   * Every global function of a copy in the namespace avx2 is referenced (undefined symbol) by another object, i.e.
+#     its baseline starts with BITE_ISA_TRY_AVX2 (or another copy calls it); an unreferenced one is a dead copy and the
+#     baseline runs the SSE2 code on AVX2 CPUs (XREV_W8 F2: a definition inside BITE_ISA_BEGIN / END whose header
+#     declaration is outside).
 #   * Dispatch on: exactly the expected copies exist (one <name>_avx2.cpp.o per source of BITE_AVX2_DISPATCH_SOURCES).
 # Usage: isa_dispatch_objs.sh <objdump> <0 | comma-separated source names of the copies> '<obj>|<obj>|...'
 set -u
@@ -36,7 +43,9 @@ IFS="|"
 set -- $3
 IFS=$OLDIFS
 tmp=${TMPDIR:-/tmp}/bite_isa_objs.$$
-trap 'rm -f "$tmp".sym "$tmp".dis' EXIT INT TERM
+trap 'rm -f "$tmp".sym "$tmp".dis "$tmp".def "$tmp".und' EXIT INT TERM
+: > "$tmp".def
+: > "$tmp".und
 bad=0
 navx2=0
 nfma=0
@@ -47,6 +56,11 @@ for o in "$@"; do
   esac
   "$OBJDUMP" -t -C "$o" > "$tmp".sym || { echo "objdump -t failed on $o"; exit 1; }
   "$OBJDUMP" -d -C --no-show-raw-insn "$o" > "$tmp".dis || { echo "objdump -d failed on $o"; exit 1; }
+  # global functions of the copies in the namespace avx2 (defined) and every object's undefined symbols
+  [ $kind = avx2 ] && awk -v obj="$o" -F '\t' '$1 ~ /^[0-9a-f]+ g +F / && $1 !~ /\*UND\*/ {
+      name = substr($2, index($2, " ") + 1); sub(/^\.(hidden|protected|internal) /, "", name)
+      if (index(name, "::avx2::") > 0) print obj "\t" name }' "$tmp".sym >> "$tmp".def
+  awk -F '\t' '$1 ~ /\*UND\*/ { name = substr($2, index($2, " ") + 1); print name }' "$tmp".sym >> "$tmp".und
   if [ $kind = avx2 ] && "$OBJDUMP" -h "$o" | grep -Eq '\.(init_array|ctors|preinit_array)'; then
     echo "FAIL $o: static initialiser section in an AVX2 copy"
     bad=1
@@ -67,6 +81,7 @@ for o in "$@"; do
     /^ *[0-9a-f]+:\t/ {
       split($0, f, "\t"); m = f[2]; sub(/ .*/, "", m)
       vex = (m ~ /^v[a-z0-9]+$/) || ($0 ~ /%[yz]mm[0-9]|%k[0-7]/)
+      if (!vex && $0 ~ /%xmm[0-9]/ && index(fn, ".omp_outlined") > 0) sse[fn]++
       if (vex) {
         nv[fn]++
         if (m ~ /^vfn?m(add|sub)/) fma++
@@ -82,6 +97,14 @@ for o in "$@"; do
         }
       }
       if (kind == "avx2")
+        for (fn in sse) {  # qualified name of the outlined function: without template arguments and parameters
+          q = fn; gsub(/\(anonymous namespace\)/, "anon", q)
+          while (gsub(/<[^<>]*>/, "", q) > 0) {}
+          sub(/\(.*/, "", q)
+          if (index(q, "::avx2::") > 0)
+            printf "FAIL %s: %d SSE (non-VEX) instructions in an OpenMP region of the copy (no AVX2 target): %s\n", obj, sse[fn], substr(fn, 1, 160)
+        }
+      if (kind == "avx2")
         for (nm in def) {
           if (index(nm, "::avx2::") > 0 || bind[nm] == "l") continue
           if ((nm ~ aabi || nm ~ abite || nm ~ astd) && index(nm, deny) == 0) continue
@@ -92,6 +115,9 @@ for o in "$@"; do
   echo "$out" | grep '^FAIL' && bad=1
   [ $kind = avx2 ] && nfma=$((nfma + $(echo "$out" | sed -n 's/^FMA //p')))
 done
+# dead copies: a global avx2:: function of a copy that no object references
+dead=$(awk -F '\t' 'FNR == NR { und[$0] = 1; next } !($2 in und) { print "FAIL " $1 ": AVX2 copy never called (no object references it; does its baseline start with BITE_ISA_TRY_AVX2?): " substr($2, 1, 160) }' "$tmp".und "$tmp".def)
+[ -n "$dead" ] && { echo "$dead"; bad=1; }
 if [ "$DISPATCH" != 0 ]; then
   [ $navx2 -gt 0 ] || { echo "FAIL: dispatch on but no *_avx2.cpp.o object"; bad=1; }
   [ $nfma -gt 0 ] || { echo "FAIL: the AVX2 copies contain no FMA instruction"; bad=1; }

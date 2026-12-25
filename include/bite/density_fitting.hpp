@@ -254,6 +254,7 @@ std::vector<double> coulomb_matrix_ri(const Basis& orb, const Basis& aux, std::s
 // Gamma_mnP = sum ck s_i s_j C_mi C_nj Z_ij,P formed per shell pair and one two-index pass with
 // G = sum ck s_i s_j Z_ij Z_ij^T. Memory: R nbf naux + 2 max r_t^2 naux + naux^2 doubles (R = sum of r_t).
 // Screening (opt.screening) as coulomb_3c_gradient for the three-index pass; the two-index pass is exact.
+// A NaN or inf in D_t of a term with ck[t] != 0 gives an all-NaN result without an error (no eigen-decomposition).
 void ri_jk_gradient(const Basis& orb, const DensityFitter& fit, std::size_t nterm, const double* D, const double* cj,
                     const double* ck, int natom, double* out, const ExecOptions& opt = {});
 /// nterm = D.size() / nbf^2; cj, ck empty (all zero) or nterm entries; natom = 1 + max atom index of both bases.

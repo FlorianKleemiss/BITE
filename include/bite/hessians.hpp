@@ -119,7 +119,8 @@ std::vector<double> coulomb_2c_hessian_general(const Basis& aux, std::span<const
 /// Measured at the default 1e-14 (core-Hamiltonian density, fitted c): 19.8 % of the triples skipped on decane,
 /// 49.5 % on eicosane def2-SVP / def2-universal-jkfit, max|H - H_unscreened| 1.4e-14 / 4.1e-13 (max|H| 73 / 97;
 /// for eicosane the changed summation order alone gives 4.2e-13).
-/// Screening::off(), enabled = false or a threshold <= 0 (or not finite) computes every triple.
+/// Screening::off(), enabled = false or a threshold <= 0 or infinite computes every triple; a NaN threshold (screening
+/// enabled) throws std::invalid_argument.
 void coulomb_3c_hessian(const Basis& orb, const Basis& aux, const double* D, const double* c, int natom, double* out,
                         const ExecOptions& opt = {});
 std::vector<double> coulomb_3c_hessian(const Basis& orb, const Basis& aux, std::span<const double> D,
@@ -145,8 +146,8 @@ std::vector<double> coulomb_3c_hessian(const Basis& orb, const Basis& aux, std::
 /// Screening (opt.screening; Estimate is treated as Rigorous; docs/implementation.md part 2, section 5.5): the
 /// bound of coulomb_3c_hessian with sum_r |w_r| sum_f |c_f| replaced by sum_{r, f} |W_rf| over the symmetrised
 /// weight block of the triple, computed from the block itself, so each skipped triple changes each element by less
-/// than the threshold for any Gamma. Screening::off(), enabled = false or a threshold <= 0 (or not finite) computes
-/// every triple.
+/// than the threshold for any Gamma. Screening::off(), enabled = false or a threshold <= 0 or infinite computes
+/// every triple; a NaN threshold (screening enabled) throws std::invalid_argument.
 void coulomb_3c_hessian_general(const Basis& orb, const Basis& aux, const double* Gamma, int natom, double* out,
                                 const ExecOptions& opt = {});
 /// Gamma: orb.nbf()^2 aux.nbf() doubles; natom as the other vector overloads.
@@ -201,7 +202,9 @@ std::vector<double> coulomb_3c_hessian_general(const Basis& orb, const Basis& au
 /// Screening (opt.screening; Estimate is treated as Rigorous): a triple is skipped when a rigorous bound of its
 /// contribution, below the threshold, so each skipped triple changes each element by less than the threshold
 /// (rank <= 9: the sum over t of the coulomb_3c_hessian bound; larger rank: that of coulomb_3c_hessian_general).
-/// Screening::off(), enabled = false or a threshold <= 0 (or not finite) computes every triple.
+/// Screening::off(), enabled = false or a threshold <= 0 or infinite computes every triple; a NaN threshold (screening
+/// enabled) throws std::invalid_argument. A NaN or inf in a, b or c switches the screening off for the call (it
+/// reaches the result as with Screening::off()).
 void coulomb_3c_hessian_lowrank(const Basis& orb, const Basis& aux, const double* a, const double* b, const double* c,
                                 std::size_t rank, int natom, double* out, const ExecOptions& opt = {});
 /// a, b: orb.nbf() rank doubles, c: aux.nbf() rank doubles; natom as the other vector overloads.
