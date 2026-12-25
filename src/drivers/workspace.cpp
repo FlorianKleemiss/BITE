@@ -38,6 +38,7 @@
 #include "bite/grid.hpp"
 #include "bite/hessians.hpp"
 #include "bite/point_potential.hpp"
+#include "drivers/jk_rule.hpp"
 #include "drivers/mo_eri_plan.hpp"
 #include "drivers/parallel.hpp"
 
@@ -299,19 +300,25 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
       });
       return e;
     }
-    case Workload::BuildJK:
-      return cached(h.h, [&] {
-        const std::size_t nd = std::max<std::size_t>(a.ndens, 1);
+    case Workload::BuildJK: {
+      const std::size_t nd = std::max<std::size_t>(a.ndens, 1);
+      const bool je = nd <= kJEngineMaxDensities;  // the J-engine is possible (jk_rule.hpp)
+      ThreadNeed t = cached(h.h, [&] {
         const std::vector<double> D(nd * ne * ne, 1.0);
         std::vector<double> J(D.size()), K(D.size());
-        // J + K (every quartet on the full path: with D = 1 no quartet is J-only) and J alone (every quartet on the
-        // J-engine path). A real J + K call can use both paths on one thread: the vectors of both plus the larger
-        // arena peak.
+        // J + K (every quartet on the full path: with D = 1 no quartet is J-only) and, if the J-engine is possible,
+        // J alone (every quartet on the J-engine path). A real J + K call can use both paths on one thread: the
+        // vectors of both plus the larger arena peak.
         const ThreadNeed full = probe([&] { build_jk(env, nd, D.data(), J.data(), K.data(), o); });
+        if (!je) return full;
         const ThreadNeed jeng = probe([&] { build_jk(env, nd, D.data(), J.data(), nullptr, o); });
         const std::size_t arena = std::max(full.arena, jeng.arena);
         return ThreadNeed{(full.total - full.arena) + (jeng.total - jeng.arena) + arena, arena};
       });
+      // the Hermite densities of the J-engine, held once for the call (at most kJEngineMaxHermite, else not used)
+      if (je) t.shared = nd * std::min(jengine_hermite_bound(orb), kJEngineMaxHermite / nd);
+      return t;
+    }
     case Workload::ThreeCenter: {
       require_aux(a, "ThreeCenter");
       ThreadNeed t = cached(h.h, [&] { return probe([&] { (void)coulomb_3c_packed(env, *a.aux, o); }); });
@@ -413,7 +420,12 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
 
 std::size_t workspace_bytes(Workload what, const Basis& orb, const ExecOptions& opt, const WorkspaceArgs& args) {
   const drv::ThreadNeed n = drv::thread_need(what, orb, opt, args);
-  return n.total * sizeof(double) * static_cast<std::size_t>(drv::resolve_threads(opt.nthreads));
+  const std::size_t kMax = std::numeric_limits<std::size_t>::max();
+  const std::size_t nt = static_cast<std::size_t>(drv::resolve_threads(opt.nthreads));
+  if (n.shared > kMax / sizeof(double) || (nt != 0 && n.total > (kMax / sizeof(double)) / nt) ||
+      n.shared + n.total * nt > kMax / sizeof(double))
+    throw std::length_error("bite::workspace_bytes: the estimate does not fit in size_t (natoms / ndens too large)");
+  return (n.shared + n.total * nt) * sizeof(double);
 }
 
 }  // namespace bite

@@ -415,6 +415,10 @@ inline int resolve_threads(int nthreads) {
 struct ThreadNeed {
   std::size_t total = 0;
   std::size_t arena = 0;
+  /// Doubles the call holds once, whatever the number of threads (fixed buffers of a deterministic plan: the Hessian
+  /// chunk accumulators, the multipole_hessian slots; part of the smallest working set). workspace_bytes adds them
+  /// once; the budget takes them off the cap before it divides the rest over the threads.
+  std::size_t shared = 0;
 };
 
 [[noreturn]] void throw_budget_too_small(const char* where, std::size_t cap_bytes, std::size_t need_bytes);

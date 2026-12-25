@@ -15,11 +15,12 @@
 // by the four-centre kernel from shell-pair data built once per call; every quartet updates the J/K
 // blocks of all of its symmetric images with the degeneracy factor. A quartet that only J needs (J alone; with
 // J and K and screening on: Q_ab Q_cd min(1, max(|D_ac|,|D_ad|,|D_bc|,|D_bd|)) < threshold) takes the J-engine
-// path (always for J alone; for J and K only if such quartets carry at least 30 % of the estimated work, a
-// decision from the basis, densities and threshold alone, never from the thread count): no AO integral block, only
-// the Coulomb interaction of the pairs' Hermite densities (McMurchie-Davidson;
-// per pair and density built once per call, at most 8 nd sum_pairs nprim_pair nherm bytes, e.g. <= 16 MiB per density for
-// polyglycine-15 def2-SVP, 1089 functions). J equals the full path's to rounding (measured <= 6e-15 relative).
+// path only for a single density (ndens = 1; with more densities the AO path is faster) whose Hermite densities
+// fit in 512 MiB, and with J and K only if such quartets carry at least 30 % of the estimated work: a decision from
+// the basis, densities and threshold alone, never from the thread count. The J-engine forms no AO integral block,
+// only the Coulomb interaction of the pairs' Hermite densities (McMurchie-Davidson; per pair built once per call,
+// 8 sum_pairs nprim_pair nherm bytes, e.g. <= 16 MiB for polyglycine-15 def2-SVP, 1089 functions; counted in
+// workspace_bytes(Workload::BuildJK) once, not per thread). J equals the full path's to rounding (measured <= 6e-15 relative).
 //
 // SCREENING (ExecOptions::screening; Estimate treated as Rigorous). A quartet is skipped if
 //     Q_ab Q_cd < threshold                          (rigorous Schwarz, as coulomb_4c)

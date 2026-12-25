@@ -1339,7 +1339,7 @@ $$ w = \max\big(D^{\max}_{ab}, D^{\max}_{cd}\ [J];\ D^{\max}_{ac}, D^{\max}_{ad}
 
 **Code.** The struct `Bra` and the lambdas `bra` and `path` in `jk_direct.cpp` implement this formula. The test runs twice per quartet (cost model and chunk loop, about $1.5\times10^8$ times each for 430 functions), so the bra part ($Q_{ab}$, $D^{\max}_{ab}$, the two rows of $D^{\max}$ of the bra shells) is formed once per bra row and the per-pair data are kept in contiguous arrays; the maxima are exact, so the decisions are those of the plain formula. Pairs are pre-filtered: a pair $p$ is kept only if $Q_p \max_q Q_q \min(1, \max D^{\max}) \ge \tau$ (line 103). All $Q$ values here are exact (`PairTable` with `want_q`).
 
-**Paths (W52 Q27, 2026-12-25).** `path` also decides how a computed quartet is formed: the full path (integral block, $J$ and $K$ update) if $K$ is requested and $Q_{ab}Q_{cd}\min(1, w_K) \ge \tau$ (or without screening), else the J-engine path (section 10, $J$ only). Rounding is monotone, so $Q_{ab}Q_{cd}\min(1, \max(w_J, w_K)) \ge \tau$ holds exactly when one of the two separate tests holds: the computed quartets are those of the single test. With $J$ and $K$ requested the J-engine is used only if the J-only quartets carry at least `kJengMinShare` = 0.3 of the cost model's work ($\sum w_p w_q$ over J-only against all computed quartets, taken over the quartets with $(p+q) \bmod 32 = 0$ from 1024 kept pairs on (per row in $q$ order, then in row order; within 0.001 of the full sum on the systems below, about 0.1 % of a J+K call), so the decision depends on the basis, densities and threshold only, never on $n_t$); below it every quartet takes the full path, bit for bit as before. Measured shares (def2-SVP, converged densities, $\tau = 10^{-12}$, J+K / dJ+dK): decane 0.023 / 0.062, sucrose 0.036 / 0.099, C$_{33}$H$_{68}$ 0.193 / 0.428, polyglycine-15 0.407 / 0.640; up to about 0.2 (C$_{33}$H$_{68}$ J+K: no gain at 16 threads, not reliably faster at 1 thread; decane and sucrose 1–3 % slower) the J-engine's fixed costs (Hermite densities, the second split test, short ket lists) outweighed the few, cheap J-only quartets (`docs/benchmarks.md`, 2026-12-25). When the J-engine is used, $K$ receives only the quartets whose $K$ test passes (before, also those kept only for $J$); each omitted one is inside the per-quartet bound below.
+**Paths (W52 Q27, 2026-12-25).** `path` also decides how a computed quartet is formed: the full path (integral block, $J$ and $K$ update) if $K$ is requested and $Q_{ab}Q_{cd}\min(1, w_K) \ge \tau$ (or without screening), else the J-engine path (section 10, $J$ only). Rounding is monotone, so $Q_{ab}Q_{cd}\min(1, \max(w_J, w_K)) \ge \tau$ holds exactly when one of the two separate tests holds: the computed quartets are those of the single test. The J-engine is used only for a single density ($n_d = 1$, `kJEngineMaxDensities` in `src/drivers/jk_rule.hpp`) whose Hermite densities fit in `kJEngineMaxHermite` = $2^{26}$ doubles: its contraction costs $2 n_d n_{herm,ab} n_{herm,cd}$ per primitive quartet (the R tables are shared by all densities), while the full path forms a block once and digests every density per contracted quartet; review R30 measured $J$ alone 0.6–0.8 at $n_d = 1$ but 0.9–1.2 at $n_d = 2$, 1.7 at 4, 3.1 at 12 and 9.7 at 69 (new / old, 8–12 threads), $J$+$K$ alike. With $J$ and $K$ requested the J-engine is moreover used only if the J-only quartets carry at least `kJengMinShare` = 0.3 of the cost model's work ($\sum w_p w_q$ over J-only against all computed quartets, taken over the quartets with $(p+q) \bmod 32 = 0$ from 1024 kept pairs on (per row in $q$ order, then in row order; within 0.001 of the full sum on the systems below, about 0.1 % of a J+K call), so the decision depends on the basis, densities and threshold only, never on $n_t$); below it every quartet takes the full path, bit for bit as before. Measured shares (def2-SVP, converged densities, $\tau = 10^{-12}$, J+K / dJ+dK): decane 0.023 / 0.062, sucrose 0.036 / 0.099, C$_{33}$H$_{68}$ 0.193 / 0.428, polyglycine-15 0.407 / 0.640; up to about 0.2 (C$_{33}$H$_{68}$ J+K: no gain at 16 threads, not reliably faster at 1 thread; decane and sucrose 1–3 % slower) the J-engine's fixed costs (Hermite densities, the second split test, short ket lists) outweighed the few, cheap J-only quartets (`docs/benchmarks.md`, 2026-12-25). When the J-engine is used, $K$ receives only the quartets whose $K$ test passes (before, also those kept only for $J$); each omitted one is inside the per-quartet bound below.
 
 **Error.** `fock.hpp` states that each skipped quartet changes an element of $J$ or $K$ by at most $n_{\mathrm{func}}^2\,\tau\max(1,\max|D|)$, and gives the measured deviation from the unscreened build: $\le 10^{-15}$ relative to $\max|J|$, $\max|K|$ at the default threshold; at 1e-12 / 1e-9 the absolute error is $\le 8\times10^{-13}$ / $8\times10^{-10}$ (`tests/ref/test_contracted_jk.cpp`, water dimer 10 Å apart).
 
@@ -1868,7 +1868,7 @@ Check for a quartet with four different shells ($f = 8$): the true contribution 
 
 **Code.** The update of one quartet:
 
-Source: `src/drivers/jk_direct.cpp` lines 593–608
+Source: `src/drivers/jk_direct.cpp` lines 602–617
 ```cpp
         const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
         if (deg != 1.0)
@@ -1931,7 +1931,7 @@ and symmetrically $V^{cd}_{l,h'} = \sum_{k,h} G_{kl}[h][h']\,\tilde D^{ab}_{k,h}
 
 **Ordered fold and the memory cap (defect D8).** Every chunk has a buffer of $n_d n^2$ doubles per requested matrix, folded in chunk order by `SlicedFold` (`jk_direct.cpp`; the order of `OrderedFold`, section 6.3, see "Many densities" below). Before defect D8 was fixed, the number of buffers was unbounded (one per chunk in flight, up to 512). Now a chunk may start only when the chunk `window` places earlier has been folded:
 
-Source: `src/drivers/jk_direct.cpp` lines 489–494
+Source: `src/drivers/jk_direct.cpp` lines 498–503
 ```cpp
   // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
   // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
@@ -1941,7 +1941,7 @@ Source: `src/drivers/jk_direct.cpp` lines 489–494
   const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
 ```
 
-Source: `src/drivers/jk_direct.cpp` lines 648–656
+Source: `src/drivers/jk_direct.cpp` lines 657–665
 ```cpp
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
     // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);

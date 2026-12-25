@@ -24,9 +24,11 @@
 // Hermite potentials V_p, and hermite_apply turns them into J rows: Jacc[ab] += E_ab^T V_ab, the same f-weighted
 // sums as the full update (J only depends on D^s). Quartets that K needs keep the full path, which also gives their J;
 // every computed quartet takes exactly one of the two paths, decided per quartet by the screening test alone.
-// J + K uses the J-engine only if the J-only quartets carry at least kJengMinShare of the cost model's work (sampled,
-// summed in row order: a property of the problem, the same for every thread count); otherwise every quartet takes
-// the full path, as before Q27.
+// The J-engine is used only for a single density with bounded Hermite densities (drivers/jk_rule.hpp: its contraction
+// is per primitive quartet and density, so from 2 densities on the AO path wins), and in J + K only if the J-only
+// quartets carry at least kJengMinShare of the cost model's work (sampled, summed in row order). All of it is a
+// property of the problem, the same for every thread count; otherwise every quartet takes the full path, as before
+// Q27.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -42,6 +44,7 @@
 
 #include "core/result_buffer.hpp"
 #include "drivers/contracted_detail.hpp"
+#include "drivers/jk_rule.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
 #include "drivers/jk_update.hpp"
@@ -333,9 +336,15 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   };
   enum Path : int { kSkip = 0, kFull = 1, kJeng = 2 };
   // J-only quartets exist whenever J is wanted and K is not, or with screening on; use_je (the J-engine path for them)
-  // is decided below from the cost model's sums (J + K) and is true for J alone. Without the J-engine the single test
-  // (as before Q27) decides; split selects the two-test form.
-  bool use_je = wantJ && (!wantK || scr);
+  // is decided below from the cost model's sums (J + K) and is true for J alone, in both cases only for a single
+  // density with bounded Hermite densities (jk_rule.hpp; problem data only). Without the J-engine the single test (as
+  // before Q27) decides; split selects the two-test form.
+  size_t herm = 0;  // Hermite-density doubles of one density (nprim nherm summed over the kept pairs)
+  if (wantJ && ndens <= drv::kJEngineMaxDensities)
+    for (size_t p = 0; p < K_; ++p)
+      herm += static_cast<size_t>(tab.d[kept[p]].nprim) * static_cast<size_t>(tab.d[kept[p]].nherm);
+  bool use_je = wantJ && ndens <= drv::kJEngineMaxDensities && ndens * herm <= drv::kJEngineMaxHermite &&
+                (!wantK || scr);
   bool split = use_je;
   auto bra = [&](size_t p) { return Bra{kq[p], kd[p], Dmax.data() + ki[p] * ns, Dmax.data() + kj[p] * ns}; };
   auto path = [&](const Bra& b, size_t q) -> int {

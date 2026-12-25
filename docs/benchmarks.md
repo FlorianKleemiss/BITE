@@ -3334,3 +3334,19 @@ final rule takes the same path for them (C33H68 J + K now the old one) with a ch
 1 t: gly15 and C33H68 (1 t calls of 2 min). DUSK D6 sucrose exact-K SCF + gradient (16 t, 5 interleaved rounds,
 `scratch/w52-q27/e2e3`): f8ef1a8 59.2 s, 554162e 59.4 s (medians; paired ratios 0.982-1.008, median 1.002, i.e.
 no difference; 7f39c6c was 60.3 -> 61.1 s), energy 6.9e-11 Eh and gradient 2.9e-12 from the base.
+
+### Follow-up (W52 Q27, review R30): the J-engine only for a single density
+
+R30 found the J-engine slower than the AO path from two densities on (reviewer harness `scratch/w52-r30/r30.cpp`,
+random def2-SVP-like 30-atom chain, 285 functions, tau 1e-9, 12 threads, new / old): J alone nd 1 0.78, nd 4 1.68,
+nd 12 3.1, nd 69 9.7; J + K with the J-engine chosen 0.92, 1.09, 1.32, 2.4; peak RSS J + K nd 12 471 -> 826 MiB.
+The R tables were already built once per batch for all densities; what grows is the Hermite contraction,
+2 nd nherm_ab nherm_cd per primitive quartet, against one AO block per contracted quartet that the AO path digests
+per density. A contraction over the densities as a small GEMM would at best halve that part, while nd 4 needs 2.3
+times and nd 69 11 times less to break even, so the rule now takes nd: the J-engine only for ndens = 1
+(`kJEngineMaxDensities`, `src/drivers/jk_rule.hpp`). At nd 2 the head node (8 threads, best of 3, new / old) gave
+0.91 for the chain (J), 1.00 (J + K), 1.2 for a compact 14-atom molecule (J, 0.5 -> 0.6 s) and above 1.33 for a
+heavily contracted basis (J, 75 s -> over 100 s), against 0.81, 0.97, 0.6 and 0.67 at nd 1. The Hermite densities
+(8 sum nprim nherm bytes) are bounded by 512 MiB (`kJEngineMaxHermite`, else no J-engine) and counted once in
+workspace_bytes(BuildJK) (ThreadNeed::shared, the field of Q22; on this branch the budget does not yet take it off
+the cap, Q22 does); with ndens > 1 the estimate no longer probes the J-engine path, as in w8.
