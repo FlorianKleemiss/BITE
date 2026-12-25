@@ -421,7 +421,8 @@ Library threads are OpenMP threads (`BITE_OPENMP` != `OFF`).
   tile, the tiles depend on naux only), so the B tensor and the fit coefficients are bit-identical for every
   thread count on the Cholesky path; so are the condition estimate and with it the Auto choice of the
   solver. The eigen path of an ill-conditioned metric uses MKL `dsyevd`, which
-  may vary in the last bits when the MKL thread count changes. Use `DensityFitter(aux, opts, 1)` or
+  may vary in the last bits when the MKL thread count changes (without BLAS the built-in eigen-decomposition
+  is bit-identical for every thread count). Use `DensityFitter(aux, opts, 1)` or
   `bite_fitter_create_with_metric_threads(&fitter, aux, &opts, 1)` to run it on one MKL thread while the
   integrals and B-tensor transforms use `opts.exec.nthreads`. Solves
   run one vector at a time, so batching densities gives the same coefficients. These bit-identities hold within

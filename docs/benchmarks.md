@@ -3172,3 +3172,68 @@ temporary switch): interleaved slower for 2-12 planes (heptane 16 threads: 2 pla
 1.10x the planar time), faster from 16 (heptane 0.80, decane 0.93) and at 24 (0.63 / 0.66) and 69 (0.50); hence
 `kInterleaveMin` = 14. The sliced fold alone (planar update) took nd 69 from 3.71 to 2.41 s at 16 threads and from 3.55
 to 1.27 s at 48; the interleaved update then to 1.21 / 0.71 s.
+
+## AKL002G / AKL005, 2026-12-24: built-in eigen-decomposition without BLAS (W52 q15, backlog F9)
+
+Open point of the i41b audit (R11): without BLAS `la::eigh` was `fallback::eigh` (EISPACK tred2 + tql2, unblocked, one
+thread). Where it runs: the `DensityFitter` eigen path (`Solver::Eigen`, or Auto when the Cholesky factorisation fails
+or the condition estimate exceeds `max_condition`; n = naux, `metric_threads`) and the K part of `ri_jk_gradient` (one
+call per density, n = nbf, one thread). The Auto path of a well-conditioned metric never calls it (sucrose def2-SVP +
+def2-universal-jkfit: condition 9.8e9 < 1e12, share 0 %). On the eigen path it was nearly everything: sucrose, naux
+2143, 16 threads, set-up + three-index integrals + transformation 39.9 s, of it 38.4 s eigen-decomposition (96 %; own
+harness `scratch-w52-q15/eh.cpp`, AKL002G exclusive). Against MKL `dsyevd` (config A, same node, 1 thread): n = 500 /
+1000 / 1500 / 3000 took 0.273 / 2.41 / 8.15 / 94.0 s against 0.021 / 0.142 / 0.447 / 3.89 s (13 / 17 / 18 / 24 times).
+
+Now (n > 64) the scheme of `dsyevd` with BITE's own kernels: blocked Householder reduction (32-column panels as
+`dlatrd`, one OpenMP team per panel, the symmetric product in fixed 64-row blocks, the rank-2k update through the packed
+tile product), Cuppen divide and conquer with `dlaed2` deflation, `dlaed4`-style secular roots and Gu-Eisenstat
+eigenvectors, compact-WY back-transformation in blocks of 128 reflectors (`docs/implementation.md`, BLAS/LAPACK use).
+Every partition depends on n alone: eigenvalues and eigenvectors are bit-identical for every thread count (memcmp at
+1 / 2 / 3 / 16 threads on all matrices below, unit test at 1 / 2 / 3 / 8). `fallback::eigh` (n <= 64 and the tests)
+keeps its bits (hash of V and w at n = 50 / 200 equal before and after its QL loop moved into `tridiagonal_ql`).
+
+`ab.sh` (no-BLAS bench build, `AB_BLAS=NONE`; old = base f6b1451 = ab8d7bd + the bench cases, new = this change), scf
+cases `eigh n=...` (random symmetric, `la::eigh`) and `eigen fit` (`Solver::Eigen` set-up + `b_tensor_packed`),
+n = 10 rounds, AKL002G exclusive; median times of the rounds, ratio new / old with 95 % interval
+(`bench/20261224-202242-q15-eigh-noblas`):
+
+| Case | Threads | old | new | new / old |
+|---|---|---|---|---|
+| random n = 500 | 1 | 0.251 s | 0.0355 s | 0.138 [0.134, 0.142] |
+| random n = 500 | 16 | 0.251 s | 0.0244 s | 0.0956 [0.0932, 0.098] |
+| random n = 1500 | 1 | 8.4 s | 0.668 s | 0.0777 [0.0752, 0.0803] |
+| random n = 1500 | 16 | 8.4 s | 0.201 s | 0.0234 [0.0226, 0.0243] |
+| random n = 3000 | 1 | 94.5 s | 5.4 s | 0.0569 [0.0567, 0.0571] |
+| random n = 3000 | 16 | 94.6 s | 0.784 s | 0.00828 [0.00824, 0.00833] |
+| eigen-path fit, sucrose (naux 2143) | 1 | 55.7 s | 18.7 s | 0.334 [0.33, 0.338] |
+| eigen-path fit, sucrose (naux 2143) | 16 | 40.6 s | 2.0 s | 0.0487 [0.0482, 0.0493] |
+
+The old eigen-decomposition ran on one thread whatever the thread count. Against MKL `dsyevd` (own harness, AKL005
+exclusive, best of 3; MKL / new): 1 thread n = 500 0.023 / 0.039 s (1.73), 1000 0.139 / 0.222 s (1.60), 1500 0.436 /
+0.676 s (1.55), 3000 3.45 / 4.86 s (1.41); 16 threads 0.017 / 0.026 s (1.58), 0.047 / 0.087 s (1.88), 0.114 / 0.195 s
+(1.70), 0.543 / 0.725 s (1.33). Eigen-path fit on sucrose (set-up / total of set-up, integrals and transformation):
+16 threads MKL 0.261 / 1.23 s, new 0.425 / 2.00 s; 1 thread MKL 1.30 / 13.5 s, new 1.82 / 18.8 s (the rest of the gap
+is the no-BLAS general product of the eigen-path transformation). Parts at n = 3000 (AKL005): reduction 2.64 s,
+divide and conquer 0.98 s, back-transformation 1.41 s at 1 thread; 0.31 / 0.15 / 0.13 s at 16 threads. The reduction
+is bound by the symmetric products (one pass over the trailing lower triangle per column, as in `dsytrd`). Tried and
+not kept: panels of 48 / 64 columns and 128-row product blocks (within 5 % of 32 / 64 at 1 and 16 threads).
+
+Accuracy against MKL `dsyevd` (own harness `scratch-w52-q15/acc.cpp`; residual max\|AV - V diag(w)\| / max\|w\|,
+orthogonality max\|V^T V - I\|, eigenvalues max\|w - w_MKL\| / max\|w\|; projectors: sqrt(2) \|V_c - U_c U_c^T V_c\|_F per
+cluster of eigenvalues closer than 1e-6 max\|w\|, largest over the clusters, with the cluster's relative gap to the
+rest). Matrices: random symmetric; Q diag(w) Q^T with a geometric spectrum 1 .. 1e-12 (condition 1e12), clusters of 10
+within 1e-13, three values of multiplicity n/3, half the spectrum at 1 + i 1e-14; the sucrose def2-universal-jkfit
+Coulomb metric (condition 1.6e9) and overlap metric (1.8e7):
+
+| Matrix | n | residual new / MKL | orthogonality new / MKL | eigenvalues | projectors (cluster, gap) |
+|---|---|---|---|---|---|
+| random | 500 / 1500 / 3000 | 8.3e-16 / 3.2e-16, 6.2e-16 / 2.7e-16, 7.7e-16 / 3.2e-16 | 4.0e-15 / 2.4e-15, 9.8e-15 / 3.9e-15, 2.2e-14 / 6.2e-15 | 7.0e-16, 6.4e-16, 7.9e-16 | 4.0e-13, 3.3e-12, 8.0e-12 (single, 1.7e-5) |
+| condition 1e12 | 500 / 1500 / 3000 | 4.1e-16 / 6.5e-16, 3.6e-16 / 4.2e-16, 4.1e-16 / 5.6e-16 | 4.8e-15 / 2.7e-15, 5.3e-15 / 4.0e-15, 6.9e-15 / 4.5e-15 | 6.7e-16, 6.7e-16, 3.3e-16 | 1.5e-11, 1.2e-11, 1.0e-11 (2009, 1e-6) |
+| clusters 1e-13 | 500 / 1500 / 3000 | 3.7e-16 / 6.0e-16, 4.2e-16 / 3.6e-16, 9.9e-16 / 6.1e-16 | 4.7e-15 / 2.0e-15, 3.8e-15 / 3.9e-15, 8.2e-15 / 4.5e-15 | 1.9e-15, 2.1e-15, 1.1e-14 | 3.8e-13, 8.6e-13, 1.0e-12 (10, 2.5e-3) |
+| multiplicity n/3 | 500 / 1500 / 3000 | 9.8e-16 / 1.2e-15, 1.0e-15 / 1.2e-15, 1.2e-15 / 1.7e-15 | 5.3e-15 / 3.3e-15, 4.0e-15 / 3.1e-15, 6.2e-15 / 3.3e-15 | 5.9e-16, 8.9e-16, 1.0e-15 | 7.6e-14, 1.3e-13, 2.0e-13 (1000, 0.33) |
+| 1 + i 1e-14 | 500 / 1500 / 3000 | 4.1e-16 / 6.2e-16, 3.3e-16 / 2.7e-16, 3.5e-16 / 2.6e-16 | 3.8e-15 / 2.2e-15, 7.6e-15 / 6.3e-15, 1.5e-14 / 1.2e-14 | 1.4e-15, 1.0e-15, 8.0e-16 | 1.3e-12, 1.5e-12, 2.3e-12 (1500, 4e-4) |
+| Coulomb metric | 2143 | 3.4e-16 / 2.2e-16 | 7.8e-15 / 6.6e-15 | 1.8e-16 | 2.0e-12 (1023, 1.1e-6) |
+| overlap metric | 2143 | 7.5e-16 / 3.8e-16 | 1.2e-14 / 5.4e-15 | 5.4e-16 | 3.1e-11 (10, 1e-6) |
+
+Residual and orthogonality stay within a factor of about 3.5 of MKL's (n eps = 6.7e-13 at n = 3000); the projectors
+differ by about eps max\|w\| / gap, as expected for eigenvectors that are determined only to that level.

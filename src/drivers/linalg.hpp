@@ -136,6 +136,9 @@ int inverse_transpose_lower_fixed(int n, const double* L, double* X, int nthread
 /// Eigen-decomposition of a symmetric n x n matrix (row-major, both triangles valid on input).
 /// On return w[0..n) holds the eigenvalues in ascending order and A the orthonormal eigenvectors as
 /// COLUMNS: A[i*n + k] = component i of eigenvector k. Returns 0, or > 0 if the iteration failed.
+/// Without BLAS (n > 64): dsyevd's scheme with BITE's own kernels (blocked Householder reduction, divide and
+/// conquer with Gu-Eisenstat eigenvectors, blocked back-transformation); every partition depends on n only, so
+/// the bits do not depend on nthreads. NaN or Inf in the lower triangle: returns > 0. n <= 64: fallback::eigh.
 int eigh(int n, double* A, double* w, int nthreads = 0);
 
 /// 1-norm condition estimate ||A||_1 ||A^-1||_1 of the SPD matrix whose Cholesky factor is L
@@ -157,7 +160,8 @@ void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const dou
 void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y);
 void trmm_right_upper(int m, int n, const double* U, double* B);
 int invert_lower(int n, double* A);
-/// Householder tridiagonalisation + implicit QL with Wilkinson shifts (EISPACK tred2/tql2 lineage).
+/// Householder tridiagonalisation + implicit QL with Wilkinson shifts (EISPACK tred2/tql2 lineage), unblocked
+/// and single-threaded (the reference of the tests; the no-BLAS la::eigh for n <= 64).
 int eigh(int n, double* A, double* w);
 double cholesky_condition(int n, const double* L, double anorm1);
 BITE_LA_ISA_END

@@ -136,7 +136,8 @@ struct FitResult {
 /// B tensor are bit-identical for every thread count and every metric_threads, and so is the condition
 /// estimate (BITE's own blocked solves, also with MKL). The eigen path (LAPACK dsyevd) may still differ in
 /// the last bits between MKL thread counts; setting metric_threads to 1 fixes it to one thread while
-/// leaving the integrals and tensor transforms free to use exec.nthreads.
+/// leaving the integrals and tensor transforms free to use exec.nthreads. Without BLAS the built-in
+/// eigen-decomposition is bit-identical for every thread count.
 /// Robustness: Cholesky failure or a condition estimate above max_condition switches (Solver::Auto) to
 /// the eigen-decomposition pseudo-inverse; info() reports method, condition, dropped eigenvectors, reason.
 class DensityFitter {
