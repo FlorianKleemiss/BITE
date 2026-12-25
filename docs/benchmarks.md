@@ -31,6 +31,47 @@ Summarise either kind of run with `py -3 tools/overnight_summary.py <out dir> --
 - Pinning: the single-thread suites are pinned to one logical CPU. `mt`, `contracted`, `scf` and the driver
   cases of `deriv` release the pin and set the thread count with `num_threads` only.
 
+## Comparing two builds (`tools/bench_ab.py`)
+
+Every claim "A is faster than B" needs an interleaved comparison; one run of each build says nothing about drift,
+neighbours or the frequency governor. `tools/bench_ab.py` (Python >= 3.8, standard library only) does it on any
+machine, with no cluster scripts:
+
+    # 1. two trees, two build directories, bench on
+    git worktree add ../bite-old <old commit>
+    cmake -S ../bite-old -B ../bite-old/build -DCMAKE_BUILD_TYPE=Release -DBITE_BUILD_BENCH=ON && cmake --build ../bite-old/build -j8 --target bite_bench
+    (same for the tree under test, `../bite-new`)
+    # 2. compare: OLD NEW are bench executables or build directories; the bench options are the bite_bench ones
+    tools/bench_ab.py ../bite-old/build ../bite-new/build --suite scf --filter vecfill --n 15 --threads 16 --pin 0 --json ab.json
+
+Rounds run `old new old new ...` with the order swapped every round. Per case the tool takes the bench's own minimum time
+of each run, forms the ratio new/old inside each round (paired), and reports the median of the two builds, the median
+ratio and a 95 % interval of it. `--ci exact` (default) is the distribution-free order-statistic interval of the median
+(needs n >= 6; n = 10 gives the 2nd to the 9th ratio, n = 15 the 4th to the 12th); `--ci bootstrap` resamples the
+rounds 10000 times. `--summarize DIR` analyses the `old-rNN.*` / `new-rNN.*` files of a cluster `ab.sh` directory the
+same way. Exit status 0: no case slower; 1: at least one case slower; 2: error or no usable data.
+
+Reading the result: the ratio is new/old, **below 1 means the new build is faster**. The verdict is "faster" or "slower"
+only when the whole interval lies on one side of 1; an interval that contains 1 is "no difference", and that is the
+statement to publish (together with the interval, which says how small a difference could still hide in it). Use
+n >= 10 for any claim in the repository; with n < 6 there is no interval. Cases that one build lacks (new cases, a filter
+that matches nothing in the old tree) or that failed in some rounds are dropped for those rounds and listed as notes.
+
+Pitfalls
+- Turbo and frequency: a single pinned thread on an otherwise idle package boosts higher than 16 busy cores. Compare only
+  runs with the same `--threads` and pinning, and never a 1-thread number with a 16-thread number. A warm-up round
+  (`--warmup 1`) takes the first-run cold-cache and page-fault cost out of the data; interleaving takes care of slow drift,
+  not of a governor that changes its mind inside a run.
+- Shared nodes: other jobs move the timings in bursts. On a shared node, pin (`--pin`, single-thread suites) and check the load (uptime, top) before and after;
+  an interval much wider than the run-to-run spread of one build means that someone else was on the node.
+  Claims about thread scaling need an exclusive node (Slurm `--exclusive`).
+- Both builds must be the same kind: Release, same compiler, same architecture option, same BLAS. A pair built
+  differently measures the build, not the change. The old tree is rebuilt, not reused from an unknown state.
+- Memory-bound and allocation-heavy cases move with the first touch of fresh pages and with the allocator state;
+  keep the rounds in separate processes (the tool does) and do not compare a case against itself within one process.
+- Do not mine many cases for the one that "wins": with 12 cases an interval of 95 % misses about one in twenty by
+  chance. State the number of cases next to the result.
+
 ## Method
 - Same shell tuples, same order, both sides spherical. bite calls `bite::kernel::*` with one warm
   `Workspace`; libcint 6.1.3 calls the `*_sph` function with its optimizer (`CINTOpt`) and a preallocated
