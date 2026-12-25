@@ -9,6 +9,8 @@
 // the number of surviving quartets.
 // "eri4c highl": random contracted quartets of every class (la lb | lc ld) with l <= 5 (pairs (la >= lb), 1-3
 // primitives) plus l = 6 classes, single and general contraction, timed the same way.
+// BITE_BENCH_ERI4C_WARM=1: the quartets run in groups of 16, each group 8 times in a row, so the pair data come from
+// cache as in build_jk's ket tiles (default: one pass over all quartets, pair data mostly from L3 / memory).
 // BITE_BENCH_ERI4C_DUMP=<prefix>: every case writes the blocks of its timed quartets to <prefix>.<case slug>.bin
 // (per quartet: int32 nab, int32 ncd, nab*ncd doubles), so two builds can be compared block by block
 // (bench/eri4c_compare.py: memcmp count and max |a - b| / max |a| per block).
@@ -82,12 +84,23 @@ inline double time_quartets(const Pairs& P, const std::vector<Quartet>& qs, doub
                                 static_cast<std::size_t>(P.d[static_cast<std::size_t>(t.q)].nrows));
   out.assign(maxel, 0.0);
   double sink = 0.0;
+  // BITE_BENCH_ERI4C_WARM=1: groups of 16 quartets, each group run 8 times in a row (pair data in cache, as for
+  // build_jk's ket tiles); default: one pass over all quartets (pair data mostly from L3 / memory)
+  static const bool warm = [] {
+    const char* w = std::getenv("BITE_BENCH_ERI4C_WARM");
+    return w && *w && *w != '0';
+  }();
   auto pass = [&] {
-    for (const Quartet& t : qs) {
-      kernel::coulomb_4c(P.d[static_cast<std::size_t>(t.p)], P.d[static_cast<std::size_t>(t.q)], 0.0, ws, out.data());
-      sink += out[0];
-    }
+    const std::size_t g = warm ? 16 : qs.size(), rep = warm ? 8 : 1;
+    for (std::size_t i0 = 0; i0 < qs.size(); i0 += g)
+      for (std::size_t r = 0; r < rep; ++r)
+        for (std::size_t i = i0; i < std::min(qs.size(), i0 + g); ++i) {
+          const Quartet& t = qs[i];
+          kernel::coulomb_4c(P.d[static_cast<std::size_t>(t.p)], P.d[static_cast<std::size_t>(t.q)], 0.0, ws, out.data());
+          sink += out[0];
+        }
   };
+  const double per = static_cast<double>(warm ? 8 : 1);
   pass();  // warm-up
   if (dump) {
     for (const Quartet& t : qs) {
@@ -112,7 +125,7 @@ inline double time_quartets(const Pairs& P, const std::vector<Quartet>& qs, doub
     best = std::min(best, (t1 - t0) / static_cast<double>(reps));
   }
   if (sink == 12345.678) std::printf(" ");
-  return best * 1e9 / static_cast<double>(std::max<std::size_t>(1, qs.size()));
+  return best * 1e9 / (per * static_cast<double>(std::max<std::size_t>(1, qs.size())));
 }
 
 inline std::FILE* open_dump(const std::string& name) {
