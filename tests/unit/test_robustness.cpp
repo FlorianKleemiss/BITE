@@ -2038,7 +2038,7 @@ TEST_CASE("robustness: remaining C functions") {
     const int st = bite_workspace_bytes(BITE_WORKLOAD_MO_ERI, orb, aux, &o, 1, 0, 0, nmo, &bytes);
     if (st < 0 || st > 5) fail_row("workspace_bytes: nmo bad, invalid status");
   }
-  for (int d : {-1, 4, INT_MAX, INT_MIN})
+  for (int d : {-1, 5, INT_MAX, INT_MIN})  // 4 is valid since Q22 (AOValues deriv-4 estimate)
     if (bite_workspace_bytes(BITE_WORKLOAD_AO_VALUES, orb, aux, &o, 1, d, 0, nullptr, &bytes) == 0)
       fail_row("workspace_bytes: AO deriv " + std::to_string(d) + " accepted");
   if (bite_set_workspace_bytes_max(-1) != BITE_ERR_INVALID_ARGUMENT) fail_row("set_workspace_bytes_max(-1) accepted");
