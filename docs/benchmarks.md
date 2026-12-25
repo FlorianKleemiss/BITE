@@ -3281,3 +3281,12 @@ alone, J + K and dJ + dK: 23-115 tau, `scratch/w52-q27/acc2`); K of J + K 8.3 ->
 (sucrose, 1e-10), all far inside nfunc^2 tau. Peak RSS (gly15, 16 t): J 857 against 875 MiB, J + K 1171 / 1165 MiB,
 dJ + dK 1296 / 1234 MiB (+5 %); the Hermite densities are at most 8 nd sum_pairs nprim nherm bytes (gly15: <= 16 MiB per
 density).
+
+Follow-up runs (the code of 7f39c6c, same old tree): many densities (`build_jk multi @16t decane/def2-SVP nd=<k>`, J + K, `ab.sh`
+n = 10, exclusive AKL005, `bench/20261225-072209-q27b-multi-16t`): nd 1, 2, 3, 9, 24 no difference (0.989-1.014),
+nd 69 1.024 [1.016, 1.031] (2.945 -> 3.017 s), the small-system J + K overhead above. Sucrose J + K at 1 thread (`ab.sh` n = 10,
+shared AKL006, `bench/20261225-074303-q27c-sucrose-1t`): 0.994 [0.921, 1.072], no difference (medians 54.5 -> 56.0 s; two
+rounds under node load widen the interval).
+DUSK end to end (`scripts/e2e_run.py` workload D6, sucrose B3LYP/def2-SVP exact-K SCF + gradient, 16 threads, shared
+AKL006, 2 rounds alternating, DUSK 8ea8a18 against f8ef1a8 and 7f39c6c, `scratch/w52-q27/e2e`): 60.3 -> 61.1 s (no gain,
+as the sucrose J + K bench case); energy deviation 2.1e-11 Eh, gradient 2.6e-11 relative to its largest element.
