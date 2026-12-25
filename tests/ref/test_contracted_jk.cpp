@@ -140,7 +140,8 @@ TEST_CASE("build_jk: several densities, non-symmetric D, exact symmetry, threads
 TEST_CASE("build_jk: many densities in one call are bit-identical per density to single calls") {
   // From 14 density planes on build_jk uses the density-interleaved update; it must do exactly the planar update's
   // arithmetic per density. Copies of one density have the screening weights and chunk cuts of that density alone,
-  // so every copy equals the single call bit for bit (screening on); with screening off any densities do.
+  // so every copy equals the single call bit for bit (screening on; J alone to rounding, see below); with screening
+  // off any densities do.
   const auto at = benzene();
   const Basis orb = load_basis(at, "def2-svp");
   const std::size_t n = orb.nbf(), n2 = n * n;
@@ -157,8 +158,14 @@ TEST_CASE("build_jk: many densities in one call are bit-identical per density to
         const bool wj = which != 2, wk = which != 1;
         const JKResult one = build_jk(orb, D1, wj, wk, o), many = build_jk(orb, Dk, wj, wk, o);
         INFO("nonsymmetric " << nonsym << " tau " << tau << " which " << which);
+        // J of the single call comes from the J-engine (ndens = 1, J only), that of the 16-density call from the AO
+        // path (the J-engine is used only for one density): equal to rounding; the copies among themselves bit for bit
         for (int s = 0; s < nc; ++s) {
-          if (wj) CHECK(bit_equal(std::span<const double>(many.J.data() + s * n2, n2), one.J));
+          if (wj) {
+            const std::span<const double> js(many.J.data() + s * n2, n2);
+            CHECK(rel_err(js, one.J) <= 1e-14);
+            CHECK(bit_equal(js, std::span<const double>(many.J.data(), n2)));
+          }
           if (wk) CHECK(bit_equal(std::span<const double>(many.K.data() + s * n2, n2), one.K));
         }
       }
@@ -238,8 +245,9 @@ TEST_CASE("build_jk J-engine: J + K split, threads, many densities, non-symmetri
         }
       }
     }
-    // 16 copies of one density (interleaved layout for J + K): the same screening weights, so per copy the J-engine
-    // arithmetic of the single call; non-symmetric D: J of its symmetric part, which the call forms exactly
+    // 16 copies of one density (interleaved layout for J + K): the J-engine is used only for a single density, so the
+    // copies take the AO path: equal to the single call to rounding, bit-identical among themselves; non-symmetric D:
+    // J of its symmetric part, which the call forms exactly
     Vec D16;
     for (int c = 0; c < 16; ++c) D16.insert(D16.end(), D.begin(), D.end());
     const JKResult one = build_jk(orb, D, true, false, opts(1e-12));
@@ -248,8 +256,11 @@ TEST_CASE("build_jk J-engine: J + K split, threads, many densities, non-symmetri
     const JKResult manyjk = build_jk(orb, D16, true, true, opts(1e-12));
     for (int c = 0; c < 16; ++c) {
       INFO(tag << " copy " << c);
-      CHECK(bit_equal(std::span<const double>(many.J.data() + c * n2, n2), one.J));
-      CHECK(bit_equal(std::span<const double>(manyjk.J.data() + c * n2, n2), onejk.J));
+      const std::span<const double> jc(many.J.data() + c * n2, n2), jkc(manyjk.J.data() + c * n2, n2);
+      CHECK(rel_err(jc, one.J) <= 1e-14);
+      CHECK(rel_err(jkc, onejk.J) <= 1e-14);
+      CHECK(bit_equal(jc, std::span<const double>(many.J.data(), n2)));
+      CHECK(bit_equal(jkc, std::span<const double>(manyjk.J.data(), n2)));
     }
     const Vec Dn = random_density(orb, 78, false);
     Vec Dsym(n2);

@@ -182,7 +182,12 @@ TEST_CASE("workspace_bytes: options default, argument checks, scaling with threa
   o4.nthreads = 4;
   const std::size_t e1 = workspace_bytes(Workload::BuildJK, s.orb, o1);
   CHECK(e1 > 0);
-  CHECK(workspace_bytes(Workload::BuildJK, s.orb, o4) == static_cast<std::size_t>(drv::resolve_threads(4)) * e1);
+  // the per-thread part scales with the threads, the call's fixed buffers (the J-engine's Hermite densities) not
+  const drv::ThreadNeed n1 = drv::thread_need(Workload::BuildJK, s.orb, o1, {});
+  CHECK(n1.shared > 0);
+  CHECK(e1 == (n1.shared + n1.total) * sizeof(double));
+  CHECK(workspace_bytes(Workload::BuildJK, s.orb, o4) ==
+        (n1.shared + static_cast<std::size_t>(drv::resolve_threads(4)) * n1.total) * sizeof(double));
   CHECK_THROWS_AS(workspace_bytes(Workload::ThreeCenter, s.orb, o1), std::invalid_argument);  // aux required
   WorkspaceArgs a;
   a.deriv = 4;

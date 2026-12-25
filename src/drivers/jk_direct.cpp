@@ -257,11 +257,23 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   require_ptr(D, ndens * n2, "density");
   const bool wantJ = J != nullptr, wantK = K != nullptr;
   if (ndens == 0 || n == 0 || (!wantJ && !wantK)) return;
-  const drv::WorkspaceBudget budget(opt, "bite::build_jk", [&] {
+  // Under ExecOptions::workspace_bytes_max the J-engine's Hermite densities (ThreadNeed::shared, held once) come off
+  // the cap first and the rest is divided over the threads (Q22's rule, applied here so that this branch needs no
+  // change of WorkspaceBudget; the budget then sees shared = 0).
+  ExecOptions ob = opt;
+  drv::ThreadNeed need;
+  const bool capped = opt.workspace_bytes_max != 0 && drv::detail::current_probe() == nullptr &&
+                      drv::detail::current_budget() == nullptr;
+  if (capped) {
     WorkspaceArgs a;
     a.ndens = ndens;
-    return drv::thread_need(Workload::BuildJK, orb, opt, a);
-  });
+    need = drv::thread_need(Workload::BuildJK, orb, opt, a);
+    const std::size_t sh = need.shared * sizeof(double), one = sh + need.total * sizeof(double);
+    if (opt.workspace_bytes_max < one) drv::throw_budget_too_small("bite::build_jk", opt.workspace_bytes_max, one);
+    ob.workspace_bytes_max = opt.workspace_bytes_max - sh;
+    need.shared = 0;
+  }
+  const drv::WorkspaceBudget budget(ob, "bite::build_jk", [&] { return need; });
   const int nt = opt.nthreads;
   const double tau = screen_threshold_finite(opt, D, ndens * n * n);
   const bool scr = tau > 0.0;
@@ -348,7 +360,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   bool split = use_je;
   auto bra = [&](size_t p) { return Bra{kq[p], kd[p], Dmax.data() + ki[p] * ns, Dmax.data() + kj[p] * ns}; };
   auto path = [&](const Bra& b, size_t q) -> int {
-    if (!scr) return wantK ? kFull : kJeng;
+    if (!scr) return wantK || !use_je ? kFull : kJeng;
     if (!split) {
       double w = wantJ ? std::max(b.d, kd[q]) : 0.0;
       if (wantK) {
