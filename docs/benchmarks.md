@@ -3620,3 +3620,15 @@ K sucrose at 16 threads), shared node AKL006 (FALLBACK, load about 70: intervals
 RESULT 0 faster / 0 slower / 32 no difference, geometric mean 0.983; COSX gradient eicosane 24000 points 1.005
 [0.928, 1.089], 4000 points unscreened 0.988 [0.947, 1.030]; COSX K sucrose 0.996 .. 1.016; contract decane 4000 points
 1 / 8 threads 0.986 [0.960, 1.012] / 0.975 [0.934, 1.019]. The COSX gradient case exists at 16 threads only.
+
+## AKL018 / AKL028 / AKL050, 2026-12-26: one-body accuracy fix (W52 Q34, backlog row 44)
+
+`ab.sh` 1e,deriv, n = 10, 1 thread (deriv drivers 8 threads), shared node, ratio new/old of the minimum time with 95 % interval,
+old 5bcdf1e (w52-integration-w9), new claude/w52-q34-accuracy (paired Gauss-Hermite nodes, all side-dependent factors on the
+more diffuse function, kinetic_deriv / multipole_deriv one GH pass, pairs ordered by side). Final run (AKL018, 72 cases):
+geometric mean 0.990; faster `int1e_ipkin` 0.628 [0.596, 0.662], `kinetic_deriv` @8t 0.602 [0.479, 0.757]; slower `1e` kinetic
+benzene/def2-TZVP 1.097 [1.029, 1.170] and `int1e_kin` def2-SVP 1.108 [1.051, 1.168]; overlap, dipole, second moment,
+`int1e_ipovlp` and the other one-body cases inside the interval (three unchanged Coulomb cases moved by 4-9 % either way: node
+noise). Earlier states of the same change: before the pair ordering and the fixed-size kinetic derivative, `int1e_ipkin` 2.31
+and `1e` kinetic 1.10 (AKL028); with run-time side extents (not kept) `1e` kinetic 1.21 (AKL050). Nuclear attraction and all
+Coulomb / erf / erfc kernels are unchanged (no source change; nuclear and 2c sweep blocks bit-identical).

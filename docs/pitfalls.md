@@ -504,7 +504,9 @@ Test: two d shells, a = 1e6, 5e-4 bohr apart: the same overlap matrix computed a
 shells l ≤ 9 (an exception, not silent).
 - erfc with $\omega^2$ far above the exponents and high total l ("delta-like" regime): cancellation up to
   $(\omega^2/\rho)^{L/2}$; e.g. 1.4e-9 of the block scale for a 4c block with L = 10, ρ ≈ 0.16, ω = −5; no digit is
-  guaranteed in extreme cases. Typical |ω| ≤ 1 with valence exponents is outside this regime.
+  guaranteed in extreme cases. Typical |ω| ≤ 1 with valence exponents is outside this regime, but a diffuse
+  pair (ρ ≲ 0.1 ω²) against a ~100x tighter partner at L ≥ 8 is not: 4e-5 (c2, l = 9 / 4) and 3e-4 (c4) of the block at
+  ω = −1 (W52 Q33/Q34; inherent in the Hermite expansion, `docs/verification.md` limitations).
 - Elements far below their block's natural (Schwarz) scale have absolute, not relative, accuracy: nearly coincident
   centres, derivatives from translational invariance, near-linearly-dependent contractions (example in
   `docs/verification.md`: an (ss|f) derivative at 1e-6 bohr is 8 % off relative to itself, 3e-21 of the scale).

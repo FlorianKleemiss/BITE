@@ -761,35 +761,69 @@ Source: `src/integrals/coulomb_4c.cpp` lines 819–842
 
 $$D^e_{ij} = \int x_A^i x_B^j x_O^e\,e^{-ax_A^2-bx_B^2}dx = e^{-\mu X_{AB}^2}\sqrt{\pi/p}\sum_{n=1}^{N}w_n(X_{PA}+u_n)^i(X_{PB}+u_n)^j(X_{PO}+u_n)^e, \qquad u_n = r_n/\sqrt p .$$
 
-The $N$-node rule is exact for polynomial degree $\le 2N-1$; the code uses $N = \lfloor(i+j+e)/2\rfloor + 1$, so the result is exact, not approximate. $X_{PA}$, $X_{PB}$ come from centre differences and $X_{PO} = X_{PA} + (A - O)$. Overlap is $D^0D^0D^0$, a multipole $x_O^{e_x}y_O^{e_y}z_O^{e_z}$ is $D^{e_x}D^{e_y}D^{e_z}$. Kinetic energy uses the symmetric form $\tfrac12\int\nabla a\cdot\nabla b$:
+The $N$-node rule is exact for polynomial degree $\le 2N-1$; the code uses $N = \lfloor(i+j+e)/2\rfloor + 1$, so the result is exact, not approximate. $X_{PA}$, $X_{PB}$ come from centre differences and $X_{PO} = X_{PA} + (A - O)$. Overlap is $D^0D^0D^0$, a multipole $x_O^{e_x}y_O^{e_y}z_O^{e_z}$ is $D^{e_x}D^{e_y}D^{e_z}$.
 
-$$T^x_{ij} = \tfrac12\int g^A_i g^B_j\,e^{(\ldots)}dx, \quad g^A_i = i\,x_A^{i-1} - 2a\,x_A^{i+1}, \qquad T = T^xS^yS^z + S^xT^yS^z + S^xS^yT^z .$$
+**Paired nodes.** The rule is symmetric ($r_{N-1-n} = -r_n$, equal weights) and every factor is a polynomial $q(u) = E(u^2) + u\,O(u^2)$, so a node pair contributes $w\,q_1(u)q_2(u) + w\,q_1(-u)q_2(-u) = 2w\,(E_1E_2 + \tilde O_1\tilde O_2)$ with $\tilde O = uO$. The code sums over the non-negative nodes only (weight $2w$; $w$ for the node $r = 0$ of an odd rule, where $\tilde O = 0$) and forms the parts of $(X+u)^k$ by $E' = XE + u\tilde O$, $\tilde O' = X\tilde O + uE$, whose two terms always have the same sign. Summing the plain products over all nodes cancels the odd-$u$ terms numerically: for an odd total power with $\sqrt p\,|X_{PA}|, \sqrt p\,|X_{PB}| \ll 1$ (near-coincident centres, or a tight / diffuse pair with $X_{PA} = -(b/p)X_{AB}$) the exact value is $\sim\sqrt p\,X$ times the terms, and before W52 Q34 the error relative to the block maximum grew like $10^{-16}/(\sqrt p\,X)$ (audit Q33, finding F1: 1e-6 at $X = 10^{-10}$; relative to the natural scale $\sqrt{S_{aa}S_{bb}}$ it stayed $\le 2\cdot10^{-16}$). The paired parts carry the odd powers of $X$ explicitly. The three-centre overlap uses the same parts (three factors).
 
-The `one_body_gh.cpp` header explains why: in the ket-only form $b(2j+1)S_{ij} - 2b^2S_{i,j+2} - \ldots$ the terms are of size $bS$ and cancel down to about $(ab/p)S$ for a tight ket, losing $\log_{10}(p/a)$ digits. The symmetric form has no artificial cancellation, and $T(a,b) = T(b,a)^T$ by construction.
-
-Source: `src/integrals/one_body_gh.cpp` lines 128–145
+Source: `src/integrals/one_body_gh.cpp` lines 118–130
 ```cpp
-      for (int n = 0; n < N; ++n) {
-        const vd u = sig * simd::set1(r[n]);
-        const vd xa = xpa + u, xb = xpb + u;
-        vd qa[MA], qb[MB], qo[NE];
-        qa[0] = d == 0 ? simd::set1(wq[n]) * scale : simd::set1(wq[n]);
-        for (int i = 1; i < MA; ++i) qa[i] = qa[i - 1] * xa;
-        qb[0] = simd::set1(1.0);
-        for (int j = 1; j < MB; ++j) qb[j] = qb[j - 1] * xb;
-        qo[0] = simd::set1(1.0);
-        if constexpr (NE > 1) {
-          const vd xo = simd::load(R + (fPO + d) * x.stride) + u;
-          for (int e = 1; e < NE; ++e) qo[e] = qo[e - 1] * xo;
-        }
-        for (int e = 0; e < NE; ++e)
-          for (int i = 0; i < NA; ++i) {
-            const vd oa = qo[e] * qa[i];
-            for (int j = 0; j < NB; ++j) tt[(e * NA + i) * NB + j] = tt[(e * NA + i) * NB + j] + oa * qb[j];
-          }
+template <bool Z>
+inline void eo_powers(vd X, vd u, vd w, int M, vd* E, vd* Ou) noexcept {
+  E[0] = w;
+  if constexpr (Z) {
+    for (int k = 1; k < M; ++k) E[k] = E[k - 1] * X;
+  } else {
+    Ou[0] = simd::set1(0.0);
+    for (int k = 1; k < M; ++k) {
+      E[k] = X * E[k - 1] + u * Ou[k - 1];
+      Ou[k] = X * Ou[k - 1] + u * E[k - 1];
+    }
+  }
+}
 ```
 
-Lanes are primitive pairs. Pass 1 computes the SoA geometry with a vector `exp`: scale $= w\,K\,\pi^{3/2}p^{-3/2}$ (the segmented coefficient product and, for $l \le 1$ spherical indices, the cart→sph factor folded in), $p^{-1/2}$, $X_{PA}$, $X_{PB}$, $X_{PO}$. Pass 2 builds the three 1-D tables at the nodes; the node weight and the scale enter through `qa[0]` of the $x$ direction only. The products are accumulated per lane, with one horizontal sum per element at the end (fixed order, deterministic). The kinetic tables (lines 146–159) use the node powers already in `qa`/`qb`: `ga` holds half of $g^A$ ($\tfrac12 i\,x^{i-1} - a\,x^{i+1}$), `gb` the full $g^B$, so `ga*gb` accumulates $\tfrac12 g^Ag^B$; the node count includes the two extra powers. General contractions are accumulated with per-lane weights.
+**Kinetic energy.** $T = T^xS^yS^z + S^xT^yS^z + S^xS^yT^z$ with the 1-D factor $T^x_{ij} = -\tfrac12\int f_i\,g_j''$ taken with the second derivative on the *more diffuse* function of each primitive pair (lane select):
+
+$$a \ge b:\ T^x_{ij} = b(2j+1)S_{ij} - 2b^2S_{i,j+2} - \tfrac{j(j-1)}2S_{i,j-2}, \qquad a < b:\ T^x_{ij} = a(2i+1)S_{ij} - 2a^2S_{i+2,j} - \tfrac{i(i-1)}2S_{i-2,j},$$
+
+from one extended overlap table ($S_{ij}$ with $i \le l_a+2, j \le l_b$ or $i \le l_a, j \le l_b+2$: degree $\le l_a+l_b+2$, exact with the kinetic node count). The terms are of size $\min(a,b)\,S$ and the result $\sim(ab/p)S \ge \min(a,b)S/2$: no cancellation. Differentiating the tight function cancels by $\sim\max(a,b)/\min(a,b)$ — the ket form for a tight ket, and also the symmetric gradient form $\tfrac12\int\nabla a\cdot\nabla b$ used before W52 Q34 (e.g. $\tfrac12\int(1 - 2bx^2)e^{-px^2} \propto a/p$ for a tight $b$; audit Q33 cases 742 / 751: 5e-10 / 8e-10 of the block for $p/a \approx 10^7$).
+
+Pass 1 orders the primitive pairs of the kinds with a side choice (kinetic energy, centre derivatives) by side so nearly every vector of $W$ pairs lies on one side: pass 2 then forms only that side's powers and table entries and one form of the factor (`side`; mixed vectors build both and select per lane). The order depends only on the two shells, not on which is the bra: the pairs whose more diffuse function belongs to the lower-ranked shell (key $(l, K, \alpha_1, \mathbf{C})$) come first, with that shell's primitive as the outer index. Because the Laplacian acts on the more diffuse function of each pair, $T(a,b)$ and $T(b,a)^{\mathsf T}$ (and $T_{ij}$, $T_{ji}$ in the block of a shell with itself) still round differently, by up to $10^{-14}\max|T|$ for $l = 8$ with general contractions; `one_body_gh` therefore computes the kinetic block for one fixed order of the two shells (`shell_order`) and transposes it for the other, and symmetrises the block of a shell with itself, so the kinetic matrix is exactly symmetric (unit test "Gauss-Hermite kinetic energy is exactly symmetric ...").
+
+Source: `src/integrals/one_body_gh.cpp` lines 244–272
+```cpp
+      for_node_pairs(N, [&](auto ztag, int n) {
+        constexpr bool Z = decltype(ztag)::value;
+        const vd u = sig * simd::set1(r[n]);
+        const vd wn = simd::set1(Z ? wq[n] : 2.0 * wq[n]);
+        vd ea[MA], oa[MA], eb[MB], ob[MB], eo[NE], oo[NE];
+        if constexpr (SD) {
+          // only the powers and table entries the side(s) of this vector read (compile-time extents per side)
+          auto acc = [&](auto stag) {
+            constexpr int SV = decltype(stag)::value;
+            constexpr int ma = SV == 2 ? NA : MA, mb = SV == 1 ? NB : MB;
+            eo_powers<Z>(xpa, u, d == 0 ? wn * scale : wn, ma, ea, oa);
+            eo_powers<Z>(xpb, u, simd::set1(1.0), mb, eb, ob);
+            for (int i = 0; i < ma; ++i)
+              for (int j = 0; j < (i < NA ? mb : NB); ++j) {
+                vd& t = tx[i * XB + j];
+                if constexpr (Z)
+                  t = t + ea[i] * eb[j];
+                else
+                  t = t + (ea[i] * eb[j] + oa[i] * ob[j]);
+              }
+          };
+          if (side == 1)
+            acc(std::integral_constant<int, 1>{});
+          else if (side == 2)
+            acc(std::integral_constant<int, 2>{});
+          else
+            acc(std::integral_constant<int, 0>{});
+          return;
+        }
+```
+
+Lanes are primitive pairs. Pass 1 computes the SoA geometry with a vector `exp`: scale $= w\,K\,\pi^{3/2}p^{-3/2}$ (the segmented coefficient product and, for $l \le 1$ spherical indices, the cart→sph factor folded in), $p^{-1/2}$, $X_{PA}$, $X_{PB}$, $X_{PO}$. Pass 2 builds the three 1-D tables at the node pairs; the node weight and the scale enter through `ea[0]` of the $x$ direction only. The products are accumulated per lane, with one horizontal sum per element at the end (fixed order, deterministic). The kinetic factor is formed from the extended table after the node loop (`kin_factor`, the side chosen per lane by `simd::lt(a, b)`). General contractions are accumulated with per-lane weights. The derivative kinds use the same paired-node table with the derivatives on the diffuse side (section 11, "One-body centre derivatives on the diffuse side").
 
 **Error.** Exact quadrature; rounding only. `verification.md` table: overlap at most 7e-12, kinetic at most 1e-11, multipoles (order $\le 4$, far origins) at most 6e-13 relative to the natural scale.
 
@@ -806,7 +840,7 @@ $$W-A = \tfrac{p(P-A) + c(C-A)}{s},\quad W-B = \tfrac{p(P-B)+c(C-B)}{s},\quad W-
 The polynomial $(x-A)^i(x-B)^j(x-C)^k$ has degree $\le L = l_a+l_b+l_c$, so the $\lfloor L/2\rfloor+1$-node GH rule about $W$ is exact:
 $S_{ijk} = \sqrt{\pi/s}\sum_n w_n(d_A+u_n)^i(d_B+u_n)^j(d_C+u_n)^k$, $u_n = r_n/\sqrt s$, and $\langle abc\rangle = K_{ab}e^{-\alpha|PC|^2}(\pi/s)^{3/2}\prod_d S^d$. Every term is a product of directly evaluated factors. The only cancellation left is the sign change of the integrand itself.
 
-Source: `src/integrals/overlap_3c.cpp` lines 253–260
+Source: `src/integrals/overlap_3c.cpp` lines 297–304
 ```cpp
       for (int d = 0; d < 3; ++d) {
         const vd pa_ = simd::load(ab.PA + sz(d) * st + sz(k0));
@@ -916,25 +950,35 @@ The recipe of the derivative block (`DerivPlan`) is cached per (Angular, side, $
 #### Block build order and the single-use pair
 `build_block` of `deriv_fast_bra.cpp` writes the derivative block one Hermite row $h'$ at a time: the plan stores its points and updates sorted (stably) by $h'$, with the update range of every row, so all updates of a row hit the row just zeroed in L1. In cartesian-pair order every update landed in another row of the whole block (nherm$(L+1)\times 3n_\mathrm{rows}$ doubles, 142 KB for $(ff)$) and missed L1. The per-destination summation order is unchanged, so the blocks are bit-identical to the old order. The single-use entry `coulomb_3c_deriv(a, b, c, ...)` with only A or only B selected passes `kPairNoBaseE`: `core3` then reads just the derivative view (no Hermite shift for C, no translational invariance), so the plain Hermite $\to$ AO block of the base pair is not built (`make_shell_pair_data(..., with_e = false)`).
 
-#### Overlap derivative as one quadrature pass
+#### One-body centre derivatives on the diffuse side
 
-$\partial_{A}\langle a|b\rangle$ is computed by GH quadrature of the differentiated 1-D factor $2a\,x_A^{i+1} - i\,x_A^{i-1}$ (kind `kOverlapDeriv` of `one_body_gh`), with no $l\pm1$ shells. $\partial_B = -\partial_A$.
+$\partial_A\langle a|b\rangle$ (kind `kOverlapDeriv`), $\partial_A\langle a|T|b\rangle$ (`kKineticDeriv`), $\partial_A$ and $\partial_B$ of the multipoles (`kMultipoleDeriv`), and the second derivatives of the overlap, kinetic energy and multipoles (`kOverlapHess`, `kKineticHess`, `kMultipoleHess`) are computed by GH quadrature in one pass, with no $l\pm1$ shells; $\partial_B = -\partial_A$ for overlap and kinetic energy. Every 1-D factor is a mixed derivative $Q^{(p,q)} = \partial_A^p\partial_B^q\int f_i\,g_j\,x_O^e$, formed per primitive pair with *all* derivatives on the more diffuse function: with $\partial_A + \partial_B + \partial_O = 0$ ($\partial_O$ only for multipoles) and $\partial_O x_O^e = -e\,x_O^{e-1}$,
 
-Source: `src/integrals/one_body_gh.cpp` lines 160–167
+$$a \ge b:\quad Q^{(p,q)} = (-1)^q\sum_r \binom{p}{r}\frac{e!}{(e-r)!}\sum_m c^{(p+q-r)}_{jm}(b)\,D^{e-r}_{im},$$
+
+and the mirror form in $i$ for $a < b$, where $\partial_x^s(x^je^{-bx^2}) = \sum_m c^{(s)}_{jm}x^me^{-bx^2}$ and $D^e_{ij}$ is the extended table of $\int f_i g_j x_O^e$ (up to $K$ extra powers on either side, $K$ the derivative order of the kind; the 1-D kinetic factor is $-\tfrac12 Q^{(2,0)}$ of the overlap). Differentiating the tight function instead cancels by about $\sqrt{\max/\min}$ to $\max/\min$ of the exponents: before W52 Q34 the balanced forms ($-\int f_1g_1$ etc.) and the auxiliary-shell kinetic and multipole first derivatives reached 3e-9 of the block (audit Q35, finding G1). For $l_a, l_b \le 3$ the overlap derivative stays in the compile-time pass (`der_factor`, the same choice with one extra power).
+
+Source: `src/integrals/one_body_gh.cpp` lines 622–635
 ```cpp
-        if constexpr (DER) {
-          // d/dA_x of x_A^i e^{-a x_A^2}: g_i = 2a x^(i+1) - i x^(i-1) (weights inside qa)
-          for (int i = 0; i < NA; ++i) {
-            vd g = a1 * qa[i + 1];
-            if (i > 0) g = g - simd::set1(1.0 * i) * qa[i - 1];
-            for (int j = 0; j < NB; ++j) tk[i * NB + j] = tk[i * NB + j] + g * qb[j];
-          }
-        }
+            for (int k = 0; k < nq; ++k) {
+              const int p = qs[k].p, q = qs[k].q;
+              vd va = simd::set1(0.0), vb = va;
+              double ff = 1.0;  // e! / (e - r)!
+              for (int rr = 0; rr <= std::max(p, q) && rr <= e; ++rr) {
+                if (rr <= q) va = va + simd::set1(kBin[q][rr] * ff) * FA(p + q - rr, e - rr);
+                if (rr <= p) vb = vb + simd::set1(kBin[p][rr] * ff) * FB(p + q - rr, e - rr);
+                ff *= e - rr;
+              }
+              if (p & 1) va = -va;
+              if (q & 1) vb = -vb;
+              simd::store(Q + ((sz(d) * sz(nq) + sz(k)) * sz(NT) + sz((e * NA + i) * NB + j)) * W,
+                          simd::select(sideA, va, vb));
+            }
 ```
 
 **Error.** All formulas are exact. A centre obtained by translational invariance carries the absolute rounding of the computed centres (about $10^{-16}(|\partial_A| + |\partial_C|)$ elementwise, never amplified); elements far below the natural scale have no relative accuracy (`verification.md`, limitations). Measured: first derivatives, one-electron at most 2e-11; Coulomb and int abc at most 1e-11 (`verification.md` table).
 
-**Effect.** `benchmarks.md` "d/E" (derivative time over energy time, same library): bite 1.7 (`int1e_ipovlp`), 2.0 (`int2e_ip1` water/cc-pVTZ), 1.8–1.9 (`int3c2e_ip1`/`ip2`), against libcint 1.7, 2.2, 2.2. bite's d/E is higher than libcint's for `ipkin` (3.8 vs 1.9) and `ipnuc` (3.9 vs 2.2), which use the auxiliary-shell method.
+**Effect.** `benchmarks.md` "d/E" (derivative time over energy time, same library): bite 1.7 (`int1e_ipovlp`), 2.0 (`int2e_ip1` water/cc-pVTZ), 1.8–1.9 (`int3c2e_ip1`/`ip2`), against libcint 1.7, 2.2, 2.2. bite's d/E is higher than libcint's for `ipkin` (3.8 vs 1.9; measured with the auxiliary-shell method that kinetic_deriv used before W52 Q34) and `ipnuc` (3.9 vs 2.2, auxiliary-shell method).
 
 ### 12. Workspaces and memory layout inside the kernels
 

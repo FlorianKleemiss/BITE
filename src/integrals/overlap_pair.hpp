@@ -57,7 +57,9 @@ OverlapPairData make_overlap_pair_data(const ShellView& a, const ShellView& b, A
 /// kernel::overlap_deriv). Kinds 4 / 5: d2/dA_u dA_v of the overlap / kinetic energy, out[6][a][b] with
 /// (u, v) = xx, xy, xz, yy, yz, zz (kernel::overlap_hess / kinetic_hess). Kind 6: second derivatives of the
 /// multipoles (order 0..4, origin), out[21][ncomp][a][b]: AA (6, as kind 4), BB (6), AB (9, 3 u + v with u on A,
-/// v on B) (kernel::multipole_hess).
+/// v on B) (kernel::multipole_hess). Kind 7: d/dA of the kinetic energy, out[3][a][b] (kernel::kinetic_deriv). Kind 8:
+/// d/dA and d/dB of the multipoles, out[2][3][ncomp][a][b] (kernel::multipole_deriv). All derivative kinds put the
+/// derivatives on the more diffuse function of each primitive pair (translational invariance).
 BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void one_body_gh(int kind, const ShellView& a, const ShellView& b, const double* origin, int order, Angular ang,
                  Workspace& ws, double* out);
