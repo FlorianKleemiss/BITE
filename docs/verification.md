@@ -13,6 +13,10 @@ RELATIVE TO ITS OWN VALUE (std::erfc; exponentially small integrals included); `
 triage. `lmax`: one l = 10 block per class (overlap, kinetic, nuclear, (10|10), (10 10|10), (10 10|10 0) with
 1/r, erf, erfc, int abc) against the oracle. The erfc Boys function itself is checked in unit.test_boys_erfc
 against `erfc_boys_ref.py` (>= 40 digits, 1618 points, m <= 40, T in [0, 1e9], u from 1e-300 to 1 - 2^-52).
+unit.test_erfc_accuracy (W52 Q39) pins erfc 2c/3c/4c blocks against mpmath: the worst blocks of a scan over
+real basis sets (def2, aug-cc-pVTZ, cc-pVQZ/6Z with JKFIT/RIFIT, |omega| 0.1 .. 1) at <= 1e-12 of the block maximum, and
+the known limit of the Hermite route (diffuse pair against a much tighter partner, omega^2 >> pair exponent, high L)
+as LIMIT_ cases at ~30x the measured error (audit/w52/Q39_ERFC.md).
 - **Routes**: ShellView kernel, pair-data kernel (with/without primitive screening, one-centre data with and
   without Hermite tables), batched `(ab|c_i)` list (random partner shells, list lengths 1-9, 15, 16, 17, 33,
   random column offsets / row stride, untouched gaps checked, single-entry list bit-identical), three-centre

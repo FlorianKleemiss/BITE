@@ -990,6 +990,15 @@ If you compare with libcint, remember that the two programs differ in primitive 
 (libcint: `PTR_EXPCUTOFF`, default 60) and that for cartesian shells with `l >= 2` the *normalisation* differs
 unless you convert the coefficients (migration guide).
 
+**Known accuracy limitations.**
+
+* erfc (omega-attenuated, negative omega) 2c / 3c / 4c integrals lose accuracy for a diffuse function against a tight
+  one at total angular momentum ltot >= 8 (up to 3e-4 relative to the block maximum in synthetic worst cases). Real
+  def2 / aug-cc / cc-pVnZ and fitting bases are not affected (<= 1.1e-13 at |omega| <= 0.5, <= 8e-13 at omega = 1).
+  Design notes: audit Q39_ERFC.md; pinned by the LIMIT_ cases in the accuracy tests, which must keep passing.
+* coulomb_4c_hessian, quartets (ab|ab) on two atoms: the J contribution deviates by about 7.6e-13 on elements of size
+  about 2e-15 (absolute about 1.5e-27); no effect on any Hessian element of relevant size (audit Q36_HESS4C_FIX.md).
+
 ## 13. How it works
 
 (Short version; design rationale and references: [literature.md](literature.md).)

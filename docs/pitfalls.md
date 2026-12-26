@@ -511,6 +511,11 @@ shells l ≤ 9 (an exception, not silent).
   centres, derivatives from translational invariance, near-linearly-dependent contractions (example in
   `docs/verification.md`: an (ss|f) derivative at 1e-6 bohr is 8 % off relative to itself, 3e-21 of the scale).
   Do not test such elements with a relative tolerance.
+- erfc with a diffuse primitive pair: real basis sets stay accurate. A scan of every most-diffuse / tightest shell
+  combination of def2-SVPD/TZVP/QZVPPD, aug-cc-pVTZ, cc-pVQZ/6Z (with def2-universal-jkfit, def2-TZVP-RIFIT,
+  cc-pV6Z-RIFIT; one centre and bonded pairs) gave <= 7e-14 of the block maximum for |omega| <= 0.5 and <= 8e-13 at
+  |omega| = 1 (W52 Q39): the loss needs high l on the diffuse side, and basis sets put high l on tighter functions.
+  Synthetic shells (z^8, exponent 0.01 against 1.0) reach 1e-11 at omega = -0.4 and 2e-10 at omega = -1.
 
 ## 9. Reproducibility, threads, memory
 
