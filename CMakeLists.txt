@@ -177,8 +177,12 @@ if(BITE_BUILD_TESTS)
       # the guard with the test hook (tests/unit/test_cpu_guard.cpp); it replaces libbite's copy in this executable
       target_sources(${_name} PRIVATE "${BITE_CPU_GUARD_HOOK_SOURCE}")
       target_compile_definitions(${_name} PRIVATE BITE_CPU_GUARD_HOOK_LINKED)
-      if(WIN32 AND BITE_BUILD_SHARED)  # WINDOWS_EXPORT_ALL_SYMBOLS does not export its const table bite_compiled_isa
+      if(BITE_BUILD_SHARED)
+        # libbite.so hides its internal ISA symbols (src/core/cpu_features.h), and WINDOWS_EXPORT_ALL_SYMBOLS does not
+        # export the const table bite_compiled_isa from bite.dll: the guard copy and test_cpu_guard.cpp take the
+        # compiled-for table from a copy of their own, compiled with the library's flags (bite_apply_options)
         target_sources(${_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_features.cpp")
+        target_link_libraries(${_name} PRIVATE ${CMAKE_DL_LIBS})  # dlopen / dlsym of that test
       endif()
     endif()
     target_link_libraries(${_name} PRIVATE bite::bite bite_test_common ${ARGN})

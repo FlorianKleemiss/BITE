@@ -17,6 +17,7 @@
 // Results are cached per workload, options and basis content (the envelope and, where used, the full bases).
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -74,6 +75,11 @@ void drv::detail::throw_thread_over_limit(const Budget& b, std::size_t held) {
   throw workspace_limit_error(std::string(b.where) + ": a thread holds " + mb(8 * held) + ", above its share " +
                               mb(8 * b.per_thread) + " of ExecOptions::workspace_bytes_max = " + mb(b.cap_bytes) +
                               " (the estimate of bite::workspace_bytes was too low for this basis; raise the cap)");
+}
+
+std::uint64_t drv::detail::next_budget_id() noexcept {
+  static std::atomic<std::uint64_t> next{0};
+  return next.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 void drv::throw_budget_too_small(const char* where, std::size_t cap_bytes, std::size_t need_bytes) {

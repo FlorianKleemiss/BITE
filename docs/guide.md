@@ -874,7 +874,8 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
   estimate in one block per thread and keep every thread within `cap / threads`. A cap below one thread's
   estimate throws `bite::workspace_limit_error` (a `std::bad_alloc`; C: `BITE_ERR_OUT_OF_MEMORY` with the
   message) before any work and before the output is touched; so does, after its task, a thread that needed more
-  than its share (the estimate was too low: a bug, raise the cap). It is a total, not a per-thread value, because a memory limit is a total and a total can always be met
+  than its share (the estimate was too low: a bug, raise the cap), but then the output has already been cleared or
+  partly written and is unspecified (docs/robustness.md section 1). It is a total, not a per-thread value, because a memory limit is a total and a total can always be met
   with fewer threads, while one thread's need cannot be cut.
 * `bite::retained_bytes()` (C: `bite_retained_bytes`): what is held between calls now (11.1);
   `Engine::workspace_bytes()` / `workspace_peak_bytes()` and the `DerivEngine` ones (C: `bite_engine_workspace_bytes`,
@@ -882,7 +883,7 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 
 Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
-(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffer of `contract_point_potential` with fewer than 48 point blocks (the second pair segments' G rows, blocks x `ndens` x nbf x 128 doubles), which is used only when it fits 64 MiB (larger calls run with one segment, so it never exceeds that). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffers of `contract_point_potential` with 2 to 47 point blocks, which keep the G rows of a block's second pair segment when it ends before the first (`ndens` x nbf x 128 doubles each, at most 64 MiB at a time; beyond that the second segment waits for the first, so the bytes never exceed that and the results do not change). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
 
 Drivers that honour `workspace_bytes_max` (`Workload` is the value for `bite::workspace_bytes` / `args`; `shared` is
 counted once in the estimate and taken off the cap before the threads, the rest is per thread):
@@ -944,7 +945,9 @@ How tight: estimate per thread / measured high-water mark of the busiest thread 
 
 The estimate was never below these measurements. It is what a capped call needs, and a capped call (fresh
 scratch, the arena reserved in one block, buffers sized exactly) ran within it in every case tried, including a
-cap of exactly the estimate after uncapped calls. An uncapped call grows its arena and vectors by doubling, so its
+cap of exactly the estimate after uncapped calls and after capped calls of other drivers (until W52 q38 the
+budgets of different drivers could share an id, so a capped call kept another driver's thread state and could
+throw at a cap of exactly its estimate: XREV2 F1). An uncapped call grows its arena and vectors by doubling, so its
 high-water mark can pass the estimate slightly (`build_jk`, water cc-pV6Z, 16 threads: ratio 0.98) and what a
 thread holds can reach about twice the high-water mark. With a cap of a quarter of the uncapped estimate every
 covered driver gave memcmp-identical results on a quarter of the threads, each within its share. The table shows that BITE's own

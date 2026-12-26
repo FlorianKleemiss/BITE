@@ -2,11 +2,12 @@
 // (bite/point_potential.hpp: algorithm, screening bound, reproducibility).
 //
 // Structure: shell pairs (a >= b) surviving the point-independent bound are processed in chunks of bounded
-// pair-data memory; per chunk the pair data are built in parallel, then the tasks run in parallel in order of
-// decreasing estimated cost (W52 Q24): a task is a point block, or with few blocks a segment (consecutive pair range)
-// of a block, looping over its pairs in list order. A G row / A slice is touched only by the tasks of its point
-// block; the first segment accumulates in place, later ones in their own buffers added in segment order. The segment
-// count depends on the block count only: bit-identical for any thread count.
+// pair-data memory (chunk boundaries counted over all pairs); per chunk the pair data are built in parallel, then the
+// tasks run in parallel in order of decreasing estimated cost (W52 Q24): a task is a point block, or with few blocks
+// a segment (consecutive pair range) of a block, looping over its pairs in list order. A G row / A slice is touched
+// only by the tasks of its point block; the segments' partial sums are added in segment order. The segment count
+// depends on the block count only, the chunk and segment boundaries on the shell structure only: bit-identical for
+// any thread count, and the same boundaries whatever the screening or the densities keep (#46).
 // Per (pair, block): R tables of every primitive pair, scaled by 2 pi / p_k, in the box layout of the pair data,
 // written by md::hermite_r_point_box (SIMD across the points), then one product per (pair, block) turns the
 // Hermite-space potentials of all points into the contracted (spherical) AO blocks (dense: A[point][row], BLAS gemm;
@@ -28,9 +29,11 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -163,12 +166,14 @@ struct PotTask {
   std::size_t q0 = 0, q1 = 0;  // pairs [q0, q1)
   double cost = 0.0;
 };
-// Contracted potentials with fewer blocks than this split each block into two pair segments (run()) ...
+// Contracted potentials with fewer blocks than this split each block into two pair segments (run()). The segment
+// count depends on the block count only (until W52 q38 also on whether blocks x ndens x nbf x 128 doubles fit 64 MiB,
+// so the number of densities could change every density's bits: XREV2 F2).
 constexpr std::size_t kSegmentBlocks = 48;
-// ... if the second segments' G rows (seg_buf: blocks x ndens x nbf x kBlock doubles, a per-call buffer outside the
-// workspace cap of #44) fit this many bytes; larger calls (ndens 8, nbf 1500: 0.6 GB) run with one segment. Data
-// shape only: the same for every thread count and every ExecOptions (R29 D2).
-constexpr std::size_t kSegmentBufBytes = std::size_t{64} << 20;
+// A second segment that finishes before the first segment of its block keeps its G rows in a buffer of its own until
+// the first has added its rows (run(), SegmentSync); such buffers hold at most this many bytes at a time, beyond that
+// the second segment waits for the first. Memory only: the sums and their order are the same either way.
+constexpr std::size_t kSegmentHoldBytes = std::size_t{64} << 20;
 // The gradient splits each block into ceil(kGradTasks / blocks) pair segments, at most kGradMaxSegments
 // (gradient_run(); each segment boundary reassociates the sums of the basis gradient).
 constexpr std::size_t kGradTasks = 96;
@@ -177,36 +182,73 @@ constexpr std::size_t kGradMaxSegments = 4;
 // (only the ordering of the tasks and the segment boundaries use it; ab.sh-tuned, any positive value is correct).
 constexpr double kCostBoys = 24.0;
 
-/// The nseg tasks t[0..nseg) of block b: consecutive ranges of the pairs [q0, q1) of about equal sum of cut(q) >= 0
-/// (cut where the running sum first reaches s / nseg of the total), cost = their sum of w(q) >= 0 times the block's
-/// points. cut must depend on the pair data only (not on the screening, the densities or the test hooks): the
-/// boundaries decide the rounding, and every result that is bit-identical to another call must keep them.
-/// costs = false: no costs (all 0; nothing to order, e.g. one thread).
-template <class C, class W>
-void segment_block(std::size_t b, std::size_t nseg, std::size_t q0, std::size_t q1, std::size_t npoints, bool costs,
-                   C&& cut, W&& w, PotTask* t) {
+/// Segment boundaries of one pair chunk (the same for every point block). The chunk is the range [u0, u1) of ALL
+/// shell pairs in natural order (packed index, i >= j); those that survive the point-independent screening are the
+/// list positions [q0, q1), with packed indices upk(q) increasing in q. The cuts are taken in the running sum of the
+/// static weight w(i, j) > 0 of EVERY pair of [u0, u1) (shell structure only), where it first reaches s / nseg of the
+/// chunk's total; segment s is the list positions bound[s] .. bound[s + 1]. A pair the screening drops stays a
+/// member without work, so neither the screening nor the densities (whose maxima decide which pairs survive) nor the
+/// pair data move a boundary: the boundaries decide the rounding, and G_s of one density must not depend on the
+/// others beyond the kept (pair, point) set (issue #46; until W52 q38 they were cuts in the surviving list: XREV2 F3).
+template <class W, class U>
+void segment_bounds(std::size_t nseg, std::size_t u0, std::size_t u1, W&& w, std::size_t q0, std::size_t q1, U&& upk,
+                    std::vector<std::size_t>& bound) {
+  bound.assign(nseg + 1, q0);
+  bound[nseg] = q1;
+  if (nseg == 1) return;
+  std::vector<double> wt(u1 - u0);
+  std::size_t i = static_cast<std::size_t>((std::sqrt(8.0 * static_cast<double>(u0) + 1.0) - 1.0) / 2.0);
+  while (i > 0 && packed(i, 0) > u0) --i;
+  while (packed(i + 1, 0) <= u0) ++i;
+  std::size_t j = u0 - packed(i, 0);  // (i, j) of packed index u0
   double total = 0.0;
-  if (nseg > 1)
-    for (std::size_t q = q0; q < q1; ++q) total += cut(q);
-  std::size_t q = q0;
+  for (std::size_t u = u0; u < u1; ++u) {
+    wt[u - u0] = w(i, j);
+    total += wt[u - u0];
+    if (++j > i) {
+      ++i;
+      j = 0;
+    }
+  }
+  std::size_t u = u0, q = q0;
   double acc = 0.0;
+  for (std::size_t s = 1; s < nseg; ++s) {
+    const double target = total * static_cast<double>(s) / static_cast<double>(nseg);
+    while (u < u1 && acc < target) acc += wt[u++ - u0];
+    while (q < q1 && upk(q) < u) ++q;
+    bound[s] = q;
+  }
+}
+
+/// The nseg tasks t[0..nseg) of block b: the pair ranges bound[s] .. bound[s + 1] (segment_bounds), cost = their sum
+/// of w(q) >= 0 times the block's points. costs = false: no costs (all 0; nothing to order, e.g. one thread).
+template <class W>
+void segment_block(std::size_t b, std::size_t nseg, const std::vector<std::size_t>& bound, std::size_t npoints,
+                   bool costs, W&& w, PotTask* t) {
   for (std::size_t s = 0; s < nseg; ++s) {
     t[s].block = static_cast<std::uint32_t>(b);
     t[s].seg = static_cast<std::uint32_t>(s);
-    t[s].q0 = q;
-    if (s + 1 == nseg) {
-      q = q1;
-    } else {
-      const double target = total * static_cast<double>(s + 1) / static_cast<double>(nseg);
-      while (q < q1 && acc < target) acc += cut(q++);
-    }
-    t[s].q1 = q;
+    t[s].q0 = bound[s];
+    t[s].q1 = bound[s + 1];
     double c = 0.0;
     if (costs)
-      for (std::size_t k = t[s].q0; k < q; ++k) c += w(k);
+      for (std::size_t k = t[s].q0; k < t[s].q1; ++k) c += w(k);
     t[s].cost = c * static_cast<double>(npoints);
   }
 }
+
+// run(), two segments: the tasks of a block's segments add their G rows to the output in segment order,
+// out = (out + G_first) + G_second, whichever finishes first. The first segment adds under the lock; a second segment
+// that finishes earlier leaves its rows in `held` (at most kSegmentHoldBytes over all blocks, else it waits on cv),
+// which the first adds after its own. The task order puts every first segment before its second, so a waiting second
+// segment waits for a task that is already running.
+struct SegmentSync {
+  std::mutex m;
+  std::condition_variable cv;
+  bool first_done = false;
+  std::unique_ptr<double[]> held;
+  std::size_t held_bytes = 0;
+};
 
 // Block tests of the value screening (issue #47). Per point block: a bounding sphere (centre c, radius R) and, per
 // shell, the largest and the smallest per-point factor maximum over the block's points (fsh). For a pair with
@@ -377,22 +419,30 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   for (size_t s = 0; s < env.size(); ++s) env[s] = drv::shell_envelope(S.v[s], S.ang);
   std::vector<PairInfo> pairs;
   const size_t chunk_cap = g_chunk_doubles.load(std::memory_order_relaxed);
-  std::vector<size_t> chunk{0};
+  // Chunks: ranges [uchunk[c], uchunk[c + 1]) of ALL pairs (packed index) of about chunk_cap pair-data doubles, whose
+  // surviving pairs are the list positions [chunk[c], chunk[c + 1]). Counted over every pair, screened or not: the
+  // chunks group the G sums, so their boundaries must not depend on the densities (XREV2 F3; a chunk then holds fewer
+  // surviving pairs than the cap allows). A chunk without surviving pairs is skipped.
+  std::vector<size_t> chunk{0}, uchunk{0};
   size_t acc = 0;
   for (size_t i = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) {
       const drv::PairEnvelope pe = tau <= 0.0 ? drv::PairEnvelope{}
                                    : plan     ? plan->env[packed(i, j)]
                                               : drv::pair_envelope(env[i], env[j]);
-      if (tau > 0.0 && pe.S * 2.0 * std::sqrt(pe.p / kPi) * fglob < tau) continue;
-      pairs.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j), pe});
+      if (!(tau > 0.0 && pe.S * 2.0 * std::sqrt(pe.p / kPi) * fglob < tau))
+        pairs.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j), pe});
       acc += sz(S.v[i].nprim * S.v[j].nprim * md::nherm(S.v[i].l + S.v[j].l)) * (S.dim[i] * S.dim[j] + 4);
       if (acc >= chunk_cap) {
         chunk.push_back(pairs.size());
+        uchunk.push_back(packed(i, j) + 1);
         acc = 0;
       }
     }
-  if (chunk.back() != pairs.size()) chunk.push_back(pairs.size());
+  if (uchunk.back() != packed(ns, 0)) {
+    chunk.push_back(pairs.size());
+    uchunk.push_back(packed(ns, 0));
+  }
 
   if (tau < kBlockTestMinTau) std::fill(btest.begin(), btest.end(), std::uint8_t{0});  // screening turned off
 
@@ -403,15 +453,24 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   // into two segments, consecutive pair ranges of about equal estimated cost; the segment count depends on the
   // block count only, never on the thread count. With one segment (kSegmentBlocks blocks or more, e.g. DUSK's COSX
   // energy calls of 8192 points) every G element receives its pair terms in one chain as before: bit-identical to
-  // the unscheduled code. With two, the second segment's G rows are kept in seg_buf (the size of G) and added after
-  // the chunk's tasks: out = (out + G_first) + G_second, which depends on the segment boundary (data only), not on
-  // the thread count or on the order the tasks ran in. seg_buf is bounded by kSegmentBufBytes (one segment above).
+  // the unscheduled code. With two, out = (out + G_first) + G_second per chunk (SegmentSync), which depends on the
+  // segment boundary (segment_bounds: shell structure only), not on the thread count, the densities or on the order
+  // the tasks ran in.
   const int nthreads = drv::resolve_threads(opt.nthreads);
-  const bool seg_fits = nblk * nd * n * kBlock * sizeof(double) <= kSegmentBufBytes;
-  const size_t nseg = !dense && nblk >= 2 && nblk < kSegmentBlocks && seg_fits ? 2 : 1;
+  const size_t nseg = !dense && nblk >= 2 && nblk < kSegmentBlocks ? 2 : 1;
   const double omega = opt.omega;
+  // static weight of a pair for the segment boundaries (shell structure only; the pw below with the pair data of the
+  // surviving pairs orders the tasks)
+  auto seg_weight = [&](size_t i, size_t j) {
+    const double rows = static_cast<double>(S.dim[i] * S.dim[j]);
+    return static_cast<double>(S.v[i].nprim * S.v[j].nprim) *
+               (kCostBoys + static_cast<double>(md::nherm(S.v[i].l + S.v[j].l)) * (2.0 + rows)) +
+           rows * (i == j ? 2.0 : 4.0);
+  };
+  std::vector<size_t> sbound;
   for (size_t c = 0; c + 1 < chunk.size(); ++c) {
     const size_t c0 = chunk[c], c1 = chunk[c + 1];
+    if (c0 == c1) continue;
     // Without a plan the pair data are rebuilt per call and chunk (benzene / def2-SVP, 1 thread: about half of a
     // one-point call, 2 % at 512 points); PointPotentialPlan keeps them across calls.
     // A plan with a memory budget holds only a prefix of the pairs: the others are built here, as without a plan.
@@ -455,9 +514,11 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
     // tasks: block, pair range [q0, q1) of the chunk, segment index; estimated cost (only for the order)
     const size_t ntask = nblk * nseg;
     std::vector<PotTask> tasks(ntask);
-    // costs only to order the tasks (several threads); static pair weights also for the segment boundaries
+    // costs only to order the tasks (several threads)
     const bool order_tasks = nthreads > 1 && nblk > 1 && (nseg > 1 || tau > 0.0);
-    const bool estimate = nseg > 1 || order_tasks;
+    const bool estimate = order_tasks;
+    segment_bounds(nseg, uchunk[c], uchunk[c + 1], seg_weight, c0, c1,
+                   [&](size_t q) { return packed(pairs[q].i, pairs[q].j); }, sbound);
     std::vector<double> pw(estimate ? c1 - c0 : 0);  // static cost estimate per pair (per point)
     for (size_t q = 0; q < pw.size(); ++q) {
       const kernel::ShellPairData& d = *pd[q];
@@ -477,11 +538,11 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
                                               std::max(fext[ns + pi.i], fext[ns + pi.j]));
         return bd == BlockDecision::Skip ? 0.0 : bd == BlockDecision::Keep ? 1.0 : 0.5;
       };
-      // boundaries from the static pair weights (block tests on or off: the same); the cost, which only orders the
-      // tasks, with the block screening outcome, every fourth pair (times 4) of a block that is not split
+      // boundaries sbound (block tests on or off: the same); the cost, which only orders the tasks, with the block
+      // screening outcome, every fourth pair (times 4) of a block that is not split
       const size_t stride = nseg == 1 ? 4 : 1;
       segment_block(
-          b, nseg, c0, c1, nb, order_tasks, [&](size_t q) { return pw[q - c0]; },
+          b, nseg, sbound, nb, order_tasks,
           [&](size_t q) { return (q - c0) % stride ? 0.0 : pw[q - c0] * frac(q) * static_cast<double>(stride); },
           tasks.data() + b * nseg);
     });
@@ -490,13 +551,33 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
     if (order_tasks)
       std::stable_sort(order.begin(), order.end(),
                        [&](std::uint32_t a, std::uint32_t b) { return tasks[a].cost > tasks[b].cost; });
-    // G of the segments after the first, [segment - 1][block][density][function][point] (block slots of kBlock;
-    // every slot is written by its task before it is read: no initialisation)
-    std::unique_ptr<double[]> seg_buf(nseg > 1 ? new double[(nseg - 1) * nblk * nd * n * kBlock] : nullptr);
+    // two segments: the first segment of every block runs before its second (SegmentSync: a second segment that
+    // waits, waits for a task that is already running); a swap of the two positions keeps the order of the costs
+    // apart from the pair (the order changes no bit)
+    if (nseg == 2 && order_tasks) {
+      std::vector<size_t> pos(ntask);
+      for (size_t k = 0; k < ntask; ++k) pos[order[k]] = k;
+      for (size_t b = 0; b < nblk; ++b)
+        if (pos[2 * b + 1] < pos[2 * b]) std::swap(order[pos[2 * b]], order[pos[2 * b + 1]]);
+    }
+    std::unique_ptr<SegmentSync[]> ssync(nseg > 1 ? new SegmentSync[nblk] : nullptr);
+    std::atomic<size_t> held_bytes{0};  // over all blocks' SegmentSync::held
 
     drv::parallel_tasks(ntask, opt.nthreads, [&](size_t k, ThreadState& st) {
       const PotTask& task = tasks[order[k]];
       const size_t b = task.block;
+      // a first segment marks itself done when it ends, also by an exception (a waiting second segment goes on)
+      struct FirstDone {
+        SegmentSync* s;
+        ~FirstDone() {
+          if (!s) return;
+          {
+            std::lock_guard<std::mutex> lk(s->m);
+            s->first_done = true;
+          }
+          s->cv.notify_all();
+        }
+      } first_done{nseg > 1 && task.seg == 0 ? &ssync[b] : nullptr};
       Workspace& ws = st.ws;
       Workspace::Scope scope(ws);
       const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0;
@@ -754,25 +835,43 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
             for (size_t den = 0; den < nd; ++den) contract(Ft + den * tstride, Gt + den * tstride);
         }
       }
-      if (!dense && task.seg == 0) {
-        for (size_t den = 0; den < nd; ++den)
-          for (size_t i = 0; i < nb; ++i)
-            // += (out was zeroed): with more than one pair chunk every chunk adds its pairs (an = kept only the last)
-            for (size_t f = 0; f < n; ++f) out[den * mstride + (g0 + i) * n + f] += Gt[den * tstride + f * nb + i];
-      } else if (!dense) {  // a later segment: G kept transposed in its slot, added after the tasks
-        std::copy_n(Gt, nd * tstride, seg_buf.get() + ((task.seg - 1) * nblk + b) * nd * n * kBlock);
+      if (!dense) {
+        // += (out was zeroed): with more than one pair chunk every chunk adds its pairs (an = kept only the last)
+        auto add_rows = [&](const double* Gr) {
+          for (size_t den = 0; den < nd; ++den)
+            for (size_t i = 0; i < nb; ++i)
+              for (size_t f = 0; f < n; ++f) out[den * mstride + (g0 + i) * n + f] += Gr[den * tstride + f * nb + i];
+        };
+        if (nseg == 1) {
+          add_rows(Gt);
+        } else {  // (out + G_first) + G_second, whichever task ends first (SegmentSync)
+          SegmentSync& sy = ssync[b];
+          std::unique_lock<std::mutex> lk(sy.m);
+          if (task.seg == 0) {
+            add_rows(Gt);
+            if (sy.held) {
+              add_rows(sy.held.get());
+              sy.held.reset();
+              held_bytes.fetch_sub(sy.held_bytes, std::memory_order_relaxed);
+            }
+            sy.first_done = true;
+          } else if (sy.first_done) {
+            add_rows(Gt);
+          } else {
+            const size_t bytes = nd * tstride * sizeof(double);
+            if (held_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes <= kSegmentHoldBytes) {
+              sy.held.reset(new double[nd * tstride]);
+              std::copy_n(Gt, nd * tstride, sy.held.get());
+              sy.held_bytes = bytes;
+            } else {
+              held_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+              sy.cv.wait(lk, [&] { return sy.first_done; });
+              add_rows(Gt);
+            }
+          }
+        }
       }
       for (int k = 0; k < 4; ++k) g_block_stats[k].fetch_add(stats[k], std::memory_order_relaxed);
-    });
-    // the later segments, in segment order (per element after the first segment's sum: fixed order)
-    if (nseg > 1) drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
-      const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0, tstride = n * nb;
-      for (size_t s = 1; s < nseg; ++s) {
-        const double* Gt = seg_buf.get() + ((s - 1) * nblk + b) * nd * n * kBlock;
-        for (size_t den = 0; den < nd; ++den)
-          for (size_t i = 0; i < nb; ++i)
-            for (size_t f = 0; f < n; ++f) out[den * mstride + (g0 + i) * n + f] += Gt[den * tstride + f * nb + i];
-      }
     });
   }
 }
@@ -1675,32 +1774,37 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
 
   std::vector<ShellPair> pairs;
   const size_t chunk_cap = g_chunk_doubles.load(std::memory_order_relaxed);
-  std::vector<size_t> chunks{0};
+  // chunks: ranges [uchunks[c], uchunks[c + 1]) of ALL pairs (packed index), surviving pairs at the list positions
+  // [chunks[c], chunks[c + 1]); counted over every pair, screened or not, as in run() (XREV2 F3)
+  std::vector<size_t> chunks{0}, uchunks{0};
   size_t used = 0;
   for (size_t i = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) {
-      // point-independent bound: the largest factors of any point at distance 0
-      if (tau > 0.0) {
-        const GradEnv& e = genv[packed(i, j)];
-        if (std::max(e.capa, e.capb) * pair_lr(gmax.data(), i, j) < tau) continue;
-      }
       const auto a = S.v[i], b = S.v[j];
       // Approximate storage for the base pair and combined derivative view.
       const size_t cost = detail::result_size(
           {sz(a.nprim), sz(b.nprim), sz(md::nherm(a.l + b.l + 1)), 7, S.dim[i] * S.dim[j] + 8});
       if (used && cost > chunk_cap - used) {
         chunks.push_back(pairs.size());
+        uchunks.push_back(packed(i, j));
         used = 0;
       }
       used += std::min(cost, chunk_cap);
+      // point-independent bound: the largest factors of any point at distance 0
+      if (tau > 0.0) {
+        const GradEnv& e = genv[packed(i, j)];
+        if (std::max(e.capa, e.capb) * pair_lr(gmax.data(), i, j) < tau) continue;
+      }
       pairs.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j)});
     }
   chunks.push_back(pairs.size());
+  uchunks.push_back(packed(ns, 0));
   if (pairs.empty()) return;
 
   // Schedule (load balance, as in run()): tasks of a point block and a segment of the chunk's pairs. Every block has
   // ceil(kGradTasks / nblocks) segments, at most kGradMaxSegments (the block count alone decides, never the thread
-  // count), consecutive pair ranges of about equal static weight (pair data only). A block's first segment adds to
+  // count), consecutive pair ranges of about equal static weight (segment_bounds: shell structure only, over every
+  // pair of the chunk, so neither the screening nor the densities move a boundary). A block's first segment adds to
   // the block's partial atom gradient and to point_gradient directly (one chain over the chunks, as before), a later
   // segment to partials of its own that are added after the chunk's tasks in segment order; the blocks' partials are
   // summed in block order at the end. The result therefore depends on the segment boundaries, not on the thread count
@@ -1710,8 +1814,18 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
   const size_t lstride = ng + nd * 3 * kBlock;        // a later segment's partials: atoms, then [density][point][xyz]
   auto partial = detail::result_buffer({nblocks, ng});  // per block
   const bool order_tasks = drv::resolve_threads(opt.nthreads) > 1;
+  // static weight of a pair for the segment boundaries (shell structure only; the derivative view has nherm(L + 1)
+  // Hermite components and 6 x the function pairs as rows)
+  auto seg_weight = [&](size_t i, size_t j) {
+    const double rows = static_cast<double>(S.dim[i] * S.dim[j]);
+    return static_cast<double>(S.v[i].nprim * S.v[j].nprim) *
+               (kCostBoys + static_cast<double>(md::nherm(S.v[i].l + S.v[j].l + 1)) * (2.0 + 6.0 * rows)) +
+           8.0 * rows;
+  };
+  std::vector<size_t> sbound;
   for (size_t chunk = 0; chunk + 1 < chunks.size(); ++chunk) {
     const size_t first = chunks[chunk], count = chunks[chunk + 1] - first;
+    if (count == 0) continue;
     std::vector<const kernel::ShellPairData*> deriv(count, nullptr);  // null: not held by a budgeted plan
     size_t nmiss = count;
     if (plan) {
@@ -1730,16 +1844,16 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
       deriv[q] = &own[q];
     });
 
-    // static cost estimate per pair and point: R tables, gemm, contraction with every density
-    // static pair weights: cw for the segment boundaries (pair data only, the same for every nd and screening), pw
-    // with the nd contractions for the cost (task order)
-    std::vector<double> cw(count), pw(count);
-    for (size_t q = 0; q < count; ++q) {
+    // segment boundaries (the same for every block); static cost estimate per pair and point for the task order:
+    // R tables, gemm, contraction with every density
+    segment_bounds(nseg, uchunks[chunk], uchunks[chunk + 1], seg_weight, 0, count,
+                   [&](size_t q) { return packed(pairs[first + q].i, pairs[first + q].j); }, sbound);
+    std::vector<double> pw(order_tasks ? count : 0);
+    for (size_t q = 0; q < pw.size(); ++q) {
       const kernel::ShellPairData& d = *deriv[q];
       const auto [i, j] = pairs[first + q];
       const double boys_herm =
           static_cast<double>(d.nprim) * (kCostBoys + static_cast<double>(d.nherm) * (2.0 + d.nrows));
-      cw[q] = boys_herm + 8.0 * static_cast<double>(S.dim[i] * S.dim[j]);
       pw[q] = boys_herm + 8.0 * static_cast<double>(S.dim[i] * S.dim[j] * nd);
     }
     const size_t ntask = nblocks * nseg;
@@ -1748,7 +1862,7 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
       const double* sp = tau > 0.0 ? bsph.data() + 4 * blk : nullptr;
       const double* blm = tau > 0.0 ? bmax.data() + blk * nd * lrs : nullptr;
       const size_t mb = std::min(kBlock, np - blk * kBlock);
-      segment_block(blk, nseg, 0, count, mb, order_tasks, [&](size_t q) { return cw[q]; }, [&](size_t q) {
+      segment_block(blk, nseg, sbound, mb, order_tasks, [&](size_t q) {
         if (tau > 0.0) {  // the whole-block skip test of the task
           const auto [i, j] = pairs[first + q];
           const GradEnv& e = genv[packed(i, j)];

@@ -210,6 +210,11 @@ class StateLease {
 
 [[noreturn]] void throw_thread_over_limit(const Budget& b, std::size_t held);
 
+/// A new Budget::id, unique in the process (one atomic counter in src/drivers/workspace.cpp). Not a static inside
+/// the WorkspaceBudget constructor: that is a template (one counter per `need` type, i.e. per driver), so the first
+/// capped call of every driver got id 1 and kept the thread state of another driver's capped call (XREV2 F1).
+std::uint64_t next_budget_id() noexcept;
+
 /// Applies a budget to the leased state for one parallel_tasks call: a kept state holding more than the allotment is
 /// replaced by a fresh one, the workspace gets its limit and its estimated need in one block, and the limits are
 /// removed again when the call ends (the state is kept for uncapped calls as usual).
@@ -479,8 +484,7 @@ class WorkspaceBudget {
     set_team(0);
     b_.where = where;
     b_.cap_bytes = opt.workspace_bytes_max;
-    static std::atomic<std::uint64_t> next_id{0};
-    b_.id = next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+    b_.id = detail::next_budget_id();
     prev_ = detail::current_budget();
     detail::current_budget() = &b_;
     active_ = true;

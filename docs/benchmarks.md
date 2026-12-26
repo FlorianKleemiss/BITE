@@ -3609,3 +3609,14 @@ No case is slower. J + K of decane takes the old path at every nd (share below 0
 the old build's, so the 16 t J + K "faster" verdicts (0.93-0.95) come from the shared node, not the code. Nodes AKL005
 / 006, loads 16-70. gly15 was not rerun with the nd scan: its single-density J + K (0.844) is above.
 
+
+## AKL006 (shared), 2026-12-25: point-potential segments independent of the densities (W52 q38, XREV2_W10 F2 / F3, backlog row 41)
+
+Change: segment count from the block count only (no 64 MiB gate that depended on ndens), segment and chunk boundaries
+as cuts in the list of all shell pairs by a shell-structure weight (not the surviving pairs' data), second segments
+added after the first under a per-block lock instead of a whole-call seg_buf. `ab.sh` n = 10, old = w10 b82d66f, new =
+w52-q38-xrev2, suite scf, filter `pointpot` (contract and small calls at 1 / 8 threads, COSX gradient eicosane and COSX
+K sucrose at 16 threads), shared node AKL006 (FALLBACK, load about 70: intervals are wide), `bench/20261225-222126-q38-pp`:
+RESULT 0 faster / 0 slower / 32 no difference, geometric mean 0.983; COSX gradient eicosane 24000 points 1.005
+[0.928, 1.089], 4000 points unscreened 0.988 [0.947, 1.030]; COSX K sucrose 0.996 .. 1.016; contract decane 4000 points
+1 / 8 threads 0.986 [0.960, 1.012] / 0.975 [0.934, 1.019]. The COSX gradient case exists at 16 threads only.

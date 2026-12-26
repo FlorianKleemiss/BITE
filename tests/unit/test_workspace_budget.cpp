@@ -525,6 +525,79 @@ TEST_CASE("workspace_bytes_max: after uncapped calls, a cap of exactly the estim
   }
 }
 
+TEST_CASE("workspace_bytes_max: capped calls of different drivers in sequence (process-wide budget ids)") {
+  // XREV2_W10 F1: the budget id came from a static counter inside the WorkspaceBudget constructor template, i.e. one
+  // counter per driver (per `need` type): the first capped call of every driver got id 1 and kept the thread state of
+  // an earlier capped call of another driver, so contract_point_potential capped at exactly its estimate threw
+  // workspace_limit_error after a capped build_jk (build_jk's blk vector was over its share). Reproducer
+  // scratch/w52-xrev2/repro/budget_id.cpp (C6H5F / def2-SVP, any thread count).
+  {
+    ExecOptions o;
+    o.nthreads = 1;
+    o.workspace_bytes_max = std::size_t{1} << 30;
+    std::uint64_t id1 = 0, id2 = 0;
+    {
+      const drv::WorkspaceBudget b(o, "test a", [] { return drv::ThreadNeed{1024, 512, 0}; });
+      REQUIRE(drv::detail::current_budget() != nullptr);
+      id1 = drv::detail::current_budget()->id;
+    }
+    {
+      const drv::WorkspaceBudget b(o, "test b", [] { return drv::ThreadNeed{2048, 1024, 0}; });  // another need type
+      REQUIRE(drv::detail::current_budget() != nullptr);
+      id2 = drv::detail::current_budget()->id;
+    }
+    CHECK(id1 != 0);
+    CHECK(id2 != 0);
+    CHECK(id1 != id2);
+  }
+  std::vector<Atom> mol;
+  const double ang = 1.0 / 0.52917721092;
+  for (int k = 0; k < 6; ++k) {
+    const double t = k * 3.14159265358979323846 / 3.0 + 0.01 * k;
+    mol.push_back(Atom{6, {1.397 * std::cos(t) * ang, 1.397 * std::sin(t) * ang, 0.02 * k * ang}});
+    mol.push_back(Atom{k == 2 ? 9 : 1, {2.481 * std::cos(t) * ang, 2.481 * std::sin(t) * ang, 0.0}});
+  }
+  const Basis bs = testing::load_basis(mol, "def2-svp");
+  const std::size_t n = bs.nbf(), n2 = n * n, npt = 300;
+  Vec D(n2);
+  for (std::size_t i = 0; i < n; ++i)
+    for (std::size_t j = 0; j < n; ++j) D[i * n + j] = 0.1 / (1.0 + double(i > j ? i - j : j - i)) + (i == j ? 0.5 : 0.0);
+  Vec pts;
+  for (std::size_t i = 0; i < npt; ++i) {
+    const double t = 0.37 * double(i), r = 0.3 + 0.02 * double(i);
+    pts.insert(pts.end(), {r * std::cos(t), r * std::sin(t), 0.5 * std::sin(1.3 * t)});
+  }
+  Vec F2(2 * npt * n);
+  for (std::size_t i = 0; i < F2.size(); ++i) F2[i] = std::sin(0.1 * double(i));
+  for (int nt : {1, 3}) {
+    CAPTURE(nt);
+    ExecOptions o;
+    o.nthreads = nt;
+    WorkspaceArgs wp;
+    wp.ndens = 2;
+    const std::size_t ep = workspace_bytes(Workload::PointPotential, bs, o, wp);
+    const std::size_t ej = workspace_bytes(Workload::BuildJK, bs, o, {});
+    ExecOptions ojk = o, opp = o;
+    ojk.workspace_bytes_max = ej;
+    opp.workspace_bytes_max = ep;
+    Vec ref(F2.size()), G(F2.size()), JK(2 * n2), JKref(2 * n2);
+    contract_point_potential(bs, npt, pts.data(), 2, F2.data(), ref.data(), o);
+    build_jk(bs, 1, D.data(), JKref.data(), JKref.data() + n2, o);
+    for (bool uncapped_between : {false, true}) {
+      CAPTURE(uncapped_between);
+      release_memory();
+      CHECK_NOTHROW(build_jk(bs, 1, D.data(), JK.data(), JK.data() + n2, ojk));
+      CHECK(same(JK, JKref));
+      if (uncapped_between) build_jk(bs, 1, D.data(), JK.data(), JK.data() + n2, o);
+      std::fill(G.begin(), G.end(), 0.0);
+      CHECK_NOTHROW(contract_point_potential(bs, npt, pts.data(), 2, F2.data(), G.data(), opp));
+      CHECK(same(G, ref));
+      CHECK_NOTHROW(build_jk(bs, 1, D.data(), JK.data(), JK.data() + n2, ojk));  // and back
+      CHECK(same(JK, JKref));
+    }
+  }
+}
+
 TEST_CASE("workspace_bytes_max: a refused call leaves its output untouched") {
   const Setup s("def2-svp");
   ExecOptions o, o1;

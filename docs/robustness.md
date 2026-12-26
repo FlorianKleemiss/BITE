@@ -11,7 +11,11 @@ the libFuzzer harness `tests/fuzz/fuzz_capi.cpp` (`-DBITE_BUILD_FUZZ=ON`, sectio
 * A call with an input listed in section 2 returns the error given there and has no other effect: no output element is
   written, no handle is created (`*out = NULL`), the library stays usable. C: a `bite_status` and `bite_last_error()`
   (never empty after a failure); C++: the exception type of the table, the message names the offending argument or
-  shell. No C++ exception crosses the C ABI; the process never aborts.
+  shell. No C++ exception crosses the C ABI; the process never aborts. One exception to "no output element is
+  written": `workspace_limit_error` has two sources. A cap below one thread's estimate is refused before any work and
+  writes nothing; a thread that ends a task above its share of the cap (the estimate was too low for this input: a
+  bug, none known since W52 q38 fixed the budget ids of XREV2 F1) throws after that task, when the driver has already
+  cleared its output and may have added partial results: the output is then unspecified.
 * Validation happens **once per call, before any work**, and costs O(size of the input), never O(output). Valid finite
   inputs give the same bits as before (checked by `memcmp` on the drivers of the test suite).
 * No input makes a call run longer than valid inputs of the same sizes: no loop count depends on a value the caller
