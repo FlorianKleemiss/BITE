@@ -3689,7 +3689,6 @@ points, `contract_point_potential` at 1 thread, screening off, best of 60, 10 in
 0.900] x q38 (0.909 -> 0.817 ms against 0.803 ms for a442c42); p (9 x 10): 0.935 x a442c42, 0.996 [0.994, 0.999] x q38. Output
 bits identical to q38 (R29 `acc` dump, 909 MB, `cmp`). The case is `pointpot contract two d shells, 1 primitive` in the bench.
 
-
 ## AKL005 / AKL006 / AKL003G, 2026-12-26 / 29: RI Hessian chunks largest first (W52 Q49, backlog row 46)
 
 `ab.sh` (504beb3 + the same bench commit / new, suite scf, filter hess3c, n 10, shared node AKL005,

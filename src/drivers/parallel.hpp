@@ -28,11 +28,19 @@
 
 #include "bite/basis.hpp"
 #include "bite/config.hpp"
+#include "core/portability.hpp"
 #include "drivers/options_check.hpp"
 #include "integrals/workspace.hpp"
 
 #if BITE_HAVE_OPENMP
 #include <omp.h>
+#endif
+
+// an AVX2 copy must not emit ThreadState::fit as a weak symbol of its own (-O1); baseline code is left as it is
+#if defined(BITE_ISA_AVX2_TU)
+#define BITE_FIT_INLINE BITE_ALWAYS_INLINE
+#else
+#define BITE_FIT_INLINE
 #endif
 
 namespace bite::drv {
@@ -59,7 +67,7 @@ struct ThreadState {
   /// v.resize(n); under a limit the capacity grows to exactly n (no doubling), so that what is held stays what was
   /// needed. Without a limit exactly v.resize(n).
   template <class T>
-  void fit(std::vector<T>& v, std::size_t n) {
+  BITE_FIT_INLINE void fit(std::vector<T>& v, std::size_t n) {
     if (limit != 0 && v.capacity() < n) v.reserve(n);
     v.resize(n);
   }

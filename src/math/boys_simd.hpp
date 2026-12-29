@@ -60,11 +60,11 @@
 
 namespace bite::math {
 
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 /// Row stride of the 4-argument form: n rounded up to a multiple of 8.
 constexpr std::size_t boys_simd_padded(std::size_t n) noexcept { return (n + 7) & ~std::size_t{7}; }
 
 /// Compiled SIMD width (doubles per vector): 4 (AVX2), 2 (SSE2/NEON) or 1 (scalar build).
-BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 int boys_simd_width() noexcept;
 
 /// F[m*boys_simd_padded(n) + i] = F_m(T[i]).
