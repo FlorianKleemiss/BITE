@@ -111,7 +111,9 @@ inherits is C++20, the include directories and the OpenMP compile flag.
   `o.buffer_bytes` (= `ExecOptions::buffer_bytes`: cap on the accumulation buffers of `bite_build_jk` and on the
   derivative pair views of `bite_coulomb_4c_hessian`, default 4 GiB, must be >= 0). The cap on the per-thread
   scratch of a call (section 11.2) is not a field: `bite_set_workspace_bytes_max(bytes)` sets it for the later
-  calls of the calling thread (0 = none, the default; `bite_get_workspace_bytes_max(&bytes)` reads it back), so the layout of `bite_exec_options` stays fixed. Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
+  calls of the calling thread (0 = none, the default; `bite_get_workspace_bytes_max(&bytes)` reads it back), so the layout of `bite_exec_options` stays fixed.
+  Neither is the precision of stored integrals (section 11.3): `bite_set_stored_jk_precision(BITE_STORED_MIXED or BITE_STORED_FULL)`, per thread too.
+  Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
   Shell-block engine functions have no options and take a plain `omega` where they have one.
 * **Lengths.** Outputs carry their capacity in doubles (`nout`, `nJ`, `nc`, ...): too small gives
   `BITE_ERR_BUFFER_TOO_SMALL`, nothing is written, and `out = NULL, nout = 0` is a size query. Inputs whose
@@ -988,6 +990,49 @@ bite::parallel_zero(more.data(), more.size(), opt.nthreads);  // the same for me
 std::printf("eri[0] = %.6f, zeroed element = %g\n", eri[0], more[n4 - 1]);
 ```
 
+### 11.3 Stored integrals in mixed precision (`StoredJK`)
+
+`StoredJK` keeps the unique `(ab|cd)` in memory or in a file. `ExecOptions::stored_precision` (C:
+`bite_set_stored_jk_precision`, per thread) decides how, when the object is built:
+
+* `StoredPrecision::Mixed` (default): a shell-quartet block whose Schwarz bound `Q_ab Q_cd` is at most
+  `2^24 x screening.threshold` is kept as `float`, the rest as `double`. Rounding such a value to 24 bits changes it by at
+  most the threshold, as much as the screening may drop altogether.
+* `StoredPrecision::Full`: all `double`.
+
+| 1e-12, def2-SVP, threshold for storage and contraction | Full | Mixed | ratio |
+|---|---|---|---|
+| 52 atoms, 566 functions | 25.61 GB | 16.30 GB | 0.636 |
+| 23 atoms, 280 functions | 3.22 GB | 2.25 GB | 0.70 |
+| the same at threshold 1e-14 | 3.63 GB | 2.77 GB | 0.76 |
+
+Small compact molecules gain little or nothing (water: too few blocks qualify to pay for their index, so the object is
+the Full one). `bytes_needed`, `bytes()`, `min_stream_buffer_bytes`, the memory
+budget and the size of `save` / `create_streaming` files all follow the actual layout, so a spilled tensor shrinks by the
+same factor. `contract` computes in double and is not slower (`docs/benchmarks.md`, W53 M5).
+
+*Error.* With `tau` the storage threshold (contraction threshold not larger), the documented bound of the store holds
+unchanged for both settings, accumulated over all terms of the sum:
+`|J - J_exact|, |K - K_exact| <= nbf^2 tau max(1, max|D|)`. The rounding alone is at most `tau sum|D|`. Measured: at most
+0.74 of `tau` for a single integral, 6.8e-3 of `tau sum|D|` and 1.3e-3 of the documented bound for `J` and `K`
+(`properties.test_stored_jk`). On the 23-atom molecule at 1e-12 the largest error of `J` against a store at 1e-15 is
+1.3e-10 with either setting, that of `K` 2.3e-11 (Full) and 2.7e-11 (Mixed).
+
+The choice depends on the basis, `omega` and the threshold only: results are bit-identical for every thread count and for
+the in-memory and streaming forms. Mixed and Full differ in the last digits that the threshold leaves open. Choose `Full`
+to reproduce earlier bits, to read files written before the format changed (version 1), or to compare `StoredJK` with
+`build_jk` to rounding at a loose threshold; with screening off both settings are the same.
+The iteration count of an SCF with tight criteria can vary with the last digits in both modes (sucrose B3LYP/def2-SVP in
+DUSK: 18 or 23); neither mode needs more iterations on average (`docs/benchmarks.md`, W53 M5).
+
+```cpp
+bite::ExecOptions so;
+so.screening.threshold = 1e-12;
+const std::size_t mixed = bite::StoredJK::bytes_needed(orb, so);
+so.stored_precision = bite::StoredPrecision::Full;
+std::printf("%zu bytes mixed, %zu bytes full\n", mixed, bite::StoredJK::bytes_needed(orb, so));
+```
+
 ## 12. Accuracy
 
 Integrals are evaluated to double precision (target ~1e-14 absolute at the kernels' own accuracy, see the
@@ -1056,7 +1101,7 @@ describe layouts, signs, screening and limits.
 | `relativistic.hpp` | `pnucp` | `sum_x <d_x mu\| V_nuc \|d_x nu>` for spin-free X2C-1e (libcint's `int1e_pnucp`); `l <= 9` |
 | `relativistic.hpp` | `pnucp_deriv_atoms`, `pnucp_gradient` | first derivatives of `pnucp` with respect to atom positions (functions and charges of the atom move): per-atom matrices or contracted with a density (section 8); `l <= 8` |
 | `ecp.hpp`, `basis_io.hpp` | `ecp`, `ecp_gradient`; `load_gaussian94_ecp`, `make_ecp` | semi-local effective core potentials (Stuttgart-Cologne / def2 type, read from Gaussian94 files) and their nuclear gradient |
-| `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM |
+| `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM. Small blocks are kept as float (section 11.3) |
 | `density_fitting.hpp` | `DensityFitter::b_tensor_packed`, `b_tensor_pairs` | `B = X (ab\|P)` with `X` the inverse square root of the metric, for RI-MP2 / RI-K style codes |
 | `derivatives.hpp` | `coulomb_4c_gradient` | gradient of `J`- and `K`-type four-centre energies from density pairs, without the derivative tensor |
 | `density_fitting.hpp` | `ri_jk_gradient` | the same for RI-J/K energies of a `DensityFitter` (any omega), without the derivative tensor |
@@ -1281,5 +1326,6 @@ Here the stored integrals take 429 032 bytes, and `J`, `K` from `StoredJK` agree
 buffer_bytes)` writes it to `path` block by block and returns an object that reads it back on every `contract`,
 holding at most `buffer_bytes` of stored values (at least `StoredJK::min_stream_buffer_bytes(orb)`, the largest
 shell-quartet block); `open_streaming` does the same for a file written earlier by `save` or `create_streaming`.
-The results are bit-identical to the in-memory object. The snippet was compiled against an installed BITE with the
+The results are bit-identical to the in-memory object. For larger molecules part of the integrals is kept in single
+precision within the same error bound (section 11.3). The snippet was compiled against an installed BITE with the
 toolchain of section 1 and run (0 warnings).

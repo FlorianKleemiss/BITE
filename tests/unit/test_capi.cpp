@@ -352,6 +352,45 @@ TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit")
   }
 }
 
+TEST_CASE("capi: stored JK precision is a per-thread setting of the build calls") {
+  const Basis basis = small_basis();
+  CBasis cb;
+  REQUIRE(create_basis(cb, basis) == BITE_OK);
+  int p = -1;
+  REQUIRE(bite_get_stored_jk_precision(&p) == BITE_OK);
+  CHECK(p == (ExecOptions{}.stored_precision == StoredPrecision::Mixed ? BITE_STORED_MIXED : BITE_STORED_FULL));
+  const int initial = p;
+  CHECK(bite_set_stored_jk_precision(2) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_get_stored_jk_precision(nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  bite_exec_options o;
+  REQUIRE(bite_exec_options_init(&o) == BITE_OK);
+  o.threshold = 1e-6;  // every block of this small basis below 16.8 is a float
+  ExecOptions x;
+  x.screening.threshold = 1e-6;
+  int64_t bytes[2] = {0, 0};
+  for (const int which : {BITE_STORED_FULL, BITE_STORED_MIXED}) {
+    REQUIRE(bite_set_stored_jk_precision(which) == BITE_OK);
+    REQUIRE(bite_get_stored_jk_precision(&p) == BITE_OK);
+    CHECK(p == which);
+    x.stored_precision = which == BITE_STORED_MIXED ? StoredPrecision::Mixed : StoredPrecision::Full;
+    REQUIRE(bite_stored_jk_bytes_needed(cb.h, &bytes[which], &o) == BITE_OK);
+    CHECK(bytes[which] == static_cast<int64_t>(StoredJK::bytes_needed(basis, x)));
+    bite_stored_jk* raw = nullptr;
+    REQUIRE(bite_stored_jk_create(&raw, cb.h, bytes[which], &o) == BITE_OK);
+    const std::unique_ptr<bite_stored_jk, decltype(&bite_stored_jk_destroy)> h(raw, bite_stored_jk_destroy);
+    const auto cpp = StoredJK::create(basis, x, std::size_t{1} << 24);
+    REQUIRE(cpp.has_value());
+    const Vec D(basis.nbf() * basis.nbf(), 0.3);
+    Vec J(D.size()), K(D.size()), wantJ(D.size()), wantK(D.size());
+    cpp->contract(1, D.data(), wantJ.data(), wantK.data(), x);
+    REQUIRE(bite_stored_jk_contract(h.get(), 1, D.data(), len(D), J.data(), len(J), K.data(), len(K), 0, &o) == BITE_OK);
+    CHECK(same(J, wantJ));
+    CHECK(same(K, wantK));
+  }
+  CHECK(bytes[BITE_STORED_MIXED] < bytes[BITE_STORED_FULL]);
+  REQUIRE(bite_set_stored_jk_precision(initial) == BITE_OK);
+}
+
 TEST_CASE("capi: version and build info") {
   int ma = -1, mi = -1, pa = -1;
   CHECK(bite_version(&ma, &mi, &pa) == 0);

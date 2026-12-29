@@ -143,6 +143,7 @@ void scf_cases_storedjk(Ctx& c) {
            {});
   auto st = StoredJK::create(o, bo, std::size_t{1} << 34);
   if (!st) return;
+  std::printf("[scf  ] P1_test/def2-SVP: %zu stored bytes\n", st->bytes());
   scf_case(c, "StoredJK contract J+K P1_test/def2-SVP", 2 * nb2, 1.0, "call", {1, 8, 16},
            [&](int nt, double* out) {
              ExecOptions e = bo;

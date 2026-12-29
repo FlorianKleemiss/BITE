@@ -3783,3 +3783,46 @@ split gains nothing or loses up to 7 %, from 0.41 on it gains up to 14 % or is e
 choice made is within 2 % of the better one (the mean ratio of the def2-QZVPPD row, 1 thread, has the
 other sign by 1.6 %, inside its interval). Hashes of J and K agree between 1 and 16 threads for each variant, and K of the split
 equals K with the engine for all J-only quartets.
+
+## AKL006, 2026-12-29: float blocks in `StoredJK` (W53 M5, backlog row 48)
+
+Change: `StoredPrecision::Mixed` (default) keeps the blocks with Q_P Q_Q <= 2^24 tau as float. `ab.sh w53-m5-base
+w53-m5-floatstore scf` (base 5130ed7, all doubles), n = 10, shared node, Xeon Platinum 8160, minimum
+per round, ratio new / old with 95 % interval (`bench/20261229-070121-m5-malbac`, `bench/20261229-072612-m5-sjk`):
+
+| case | new / old | 95 % interval |
+|---|---|---|
+| contract J + K, 52 atoms, 1 thread | 0.945 | 0.911 .. 0.980 |
+| contract J + K, 52 atoms, 16 threads | 0.920 | 0.838 .. 1.008 |
+| contract J + K, 23 atoms, 1 thread | 0.981 | 0.964 .. 0.999 |
+| contract J + K, 23 atoms, 8 threads | 0.983 | 0.980 .. 0.986 |
+| contract J + K, 23 atoms, 16 threads | 0.974 | 0.967 .. 0.981 |
+| create, 23 atoms, 1 thread | 1.009 | 1.005 .. 1.013 |
+| create, 23 atoms, 8 threads | 1.012 | 1.006 .. 1.018 |
+| contract J, water cc-pVTZ, 1 thread (the worst case) | 1.022 | 1.016 .. 1.027 |
+
+Of the 31 cases of the filter `StoredJK` 8 are faster, 9 slower (all by at most 2.2 %) and 14 inside the interval.
+
+DUSK (scratch build, unmodified sources, Full against Mixed by an environment switch in the library header; AKL006 shared, 16 threads):
+9 molecules x HF / B3LYP x default / tight criteria, def2-SVP, one run each. 35 of 36 pairs have equal iteration counts and
+energies within 1.5e-10 Eh. The exception is sucrose B3LYP tight: 23 iterations against 18, energies 7.6e-9 Eh apart, wall 16.4
+against 15.6 s (median of 3); both runs wander by some 1e-9 Eh from iteration 13 on, i.e. the criterion is at the noise of
+the threshold. Repeated with the coordinates scaled by 1 + k 1e-6, k = 0 .. 11: 23 iterations once with Mixed (k = 0) and once
+with Full (k = 8), 18 in the other 22 runs, so the longer run is not specific to Mixed.
+Review RM5, 670 pairs with displaced geometries (10 small cases, sucrose with HF, B3LYP, wB97X): Mixed needed more iterations in 33,
+fewer in 34, the same number in 603; largest energy difference 2.6e-8 Eh (sucrose wB97X, tight). The same job spilled to disk: file 9.40 against 14.54 GB (0.647), wall 60.3 against 74.6 s (single runs).
+
+Memory at 1e-12: 52 atoms (566 functions) 25.61 -> 16.30 GB (0.636), 23 atoms (280 functions) 3.22 -> 2.25 GB (0.698); 23
+atoms at 1e-14 3.63 -> 2.77 GB (0.765). Streaming file of the 23-atom case 3.22 -> 2.25 GB, the same factor.
+
+Same binary, Full against Mixed interleaved (`scratch/w53-m5/probe.cpp`, AKL006, 7 to 9 rounds, minimum, no interval):
+
+| case | 1 thread J / K / J + K / non-symmetric | 16 threads |
+|---|---|---|
+| 52 atoms (573 functions) | 0.920 / 0.949 / 0.985 / 0.993 | 0.908 / 0.947 / 0.982 / 0.998 |
+| 23 atoms (280 functions) | 0.961 / 0.957 / 0.984 / 0.996 | 0.743 / 0.804 / 0.911 / 0.984 |
+
+Error (23 atoms, core density, 1e-12): Mixed - Full J 3.1e-11, K 2.0e-11 (6.5e-3 of tau sum|D|, 3.0e-5 of the documented
+bound); against a store at 1e-15 J 1.3e-10 for both, K 2.3e-11 (Full) and 2.7e-11 (Mixed); 1/2 tr(D J) + 1/4 tr(D K)
+moves by 2.1e-10 Eh, against 0.9e-10 Eh that the threshold itself costs. 52 atoms (573 functions) against a store at 1e-15: J 5.7e-10 for both,
+K 2.26e-10 (Full) and 2.28e-10 (Mixed).

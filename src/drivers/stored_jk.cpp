@@ -3,7 +3,10 @@
 // Build: Schwarz factors of all shell pairs (PairTable), kept pairs sorted by decreasing Q, bra row p
 // stores the ket prefix 0 .. nq[p]-1 (Q_p Q_q >= tau_b); block (p, q) lives at rowoff[p] + f_p cum[q]
 // (layout of coulomb_4c's packed buffer) and holds deg * (ab|cd), deg the orbit size factor of build_jk (the
-// kernel's output scale: a power of two, so exactly the product).
+// kernel's output scale: a power of two, so exactly the product). With StoredPrecision::Mixed the kets of a row from
+// nd[p] on (Q_p Q_q <= 2^24 tau_b; a tail of the row, since the kets are sorted) are floats behind the row's doubles
+// (Impl::byte_off, W53 M5): row_one runs once per part with the value type as a template parameter (whole-vector
+// float -> double loads, otherwise the same source), the per-run kernels widen a float block into a buffer.
 // Contraction: build_jk's quartet update over the stored blocks, chunks = fixed ranges of bra rows (from the
 // stored sizes only), per-chunk buffers folded in chunk order -> bit-identical for every thread count. Only the parts
 // of a chunk buffer the chunk wrote (J of the bra pairs of its rows in which a quartet ran and of the ket blocks up
@@ -19,7 +22,8 @@
 // accumulators in four-double vector lanes, the screening test first over the row's kets (four at a time; skipped
 // for a row whose weakest ket passes with the bra weight alone), the kernels reading one precomputed record per
 // ket (KetRec); on x86-64 CPUs with AVX-512 an x86-64-v4 clone of it (chosen once by CPUID; bit-identical). The
-// value store has 3 doubles of padding for the whole-vector loads at block ends, the chunk buffers, the density
+// value store has 3 words of padding for the whole-vector loads at block ends (and 3 zero floats behind the float part
+// of every row: the next row's doubles read as float could be NaN, and NaN * 0 is not 0), the chunk buffers, the density
 // planes and the streaming windows as many. Each block in memory prefetches the values 4 KiB ahead of it.
 // Kets stay in Schwarz order (grouping them by shape inside segments of 64 kets was 1.2 times slower: locality of
 // the J / K / D accesses of consecutive kets; I70 found the same for whole rows and segments of 16, Q20 1.5 times
@@ -43,6 +47,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 
 #include "drivers/contracted_detail.hpp"
@@ -93,31 +98,62 @@ using std::uint64_t;
 // The AVX2 + FMA copy of this file (core/isa.hpp) compiles only the contraction (drv::sjk::contract and its helpers):
 // planning, computing, saving and loading the stored integrals stay baseline code.
 #if !defined(BITE_ISA_AVX2_TU)
-size_t StoredJK::Impl::max_block() const {
-  std::vector<uint64_t> pm(pairs.size() + 1, 0);  // pm[k] = max f_q over q < k (stored kets: a prefix)
-  for (size_t k = 0; k < pairs.size(); ++k) pm[k + 1] = std::max<uint64_t>(pm[k], cum[k + 1] - cum[k]);
-  size_t b = 0;
-  for (size_t p = 0; p < pairs.size(); ++p) b = std::max<size_t>(b, (cum[p + 1] - cum[p]) * pm[nq[p]]);
-  return b;
-}
-
 namespace {
-/// Doubles past the stored values that the row kernels may read (whole vectors of four; never used)
+/// Words past the stored values that the row kernels may read (whole vectors of four; never used)
 constexpr size_t kValPad = 3;
-/// The value store: n doubles and kValPad zeros behind them
-std::unique_ptr<double[]> alloc_values(uint64_t n) {
-  auto v = std::make_unique_for_overwrite<double[]>(static_cast<size_t>(n) + kValPad);
-  for (size_t i = 0; i < kValPad; ++i) v[static_cast<size_t>(n) + i] = 0.0;
+/// The value store: n 8-byte words and kValPad zero words behind them
+std::unique_ptr<std::byte[]> alloc_values(uint64_t n) {
+  auto v = std::make_unique_for_overwrite<std::byte[]>((static_cast<size_t>(n) + kValPad) * 8);
+  std::memset(v.get() + static_cast<size_t>(n) * 8, 0, kValPad * 8);
   return v;
 }
 }  // namespace
 
 namespace {
-double effective_omega(const ExecOptions& opt) { return opt.omega + 0.0; }  // -0.0 -> +0.0
+/// The build-time options of the store: omega (-0.0 -> +0.0), threshold and precision
+void set_options(StoredJK::Impl& m, const ExecOptions& opt) {
+  m.omega = opt.omega + 0.0;
+  m.tau_b = screen_threshold(opt);
+  // without screening no block qualifies: the same object as Full
+  m.mixed = opt.stored_precision == StoredPrecision::Mixed && m.tau_b > 0.0;
+}
 }  // namespace
 
+size_t StoredJK::Impl::max_block() const {
+  std::vector<std::uint64_t> pm(pairs.size() + 1, 0);  // pm[k] = max f_q over q < k (stored kets: a prefix)
+  for (std::size_t k = 0; k < pairs.size(); ++k) pm[k + 1] = std::max<std::uint64_t>(pm[k], cum[k + 1] - cum[k]);
+  std::size_t b = 0;
+  for (std::size_t p = 0; p < pairs.size(); ++p) {
+    const std::uint64_t f = cum[p + 1] - cum[p], n = ndouble(p);
+    b = std::max<std::size_t>(b, f * pm[n]);
+    if (n < nq[p]) b = std::max<std::size_t>(b, (1 + f * pm[nq[p]] + kFloatPad + 1) / 2);
+  }
+  return b;
+}
+
+StoredJK::Impl::Words StoredJK::Impl::take_blocks(size_t& p, size_t& q, size_t pe, uint64_t cap,
+                                                   std::vector<std::pair<std::size_t, std::size_t>>* out) const {
+  Words r;
+  bool any = false;
+  while (p < pe) {
+    if (q >= nq[p]) {
+      ++p;
+      q = 0;
+      continue;
+    }
+    const Words b = words(p, q);
+    if (b.hi - (any ? r.lo : b.lo) > cap) break;
+    if (!any) r.lo = b.lo;
+    any = true;
+    r.hi = b.hi;
+    if (out) out->push_back({p, q});
+    ++q;
+  }
+  return r;
+}
+
 /// Plans the storage (no quartet computed). Returns the PairTable (pair data of ALL pairs) and fills
-/// m.pairs / q / nq / cum / rowoff / nval; orig[p] = index of kept pair p in `all`.
+/// m.pairs / q / nq / nd / cum / rowoff / nword; orig[p] = index of kept pair p in `all`.
 static std::unique_ptr<PairTable> plan_storage(StoredJK::Impl& m, const Shells& O, int nthreads, std::vector<PairIJ>& all,
                                 std::vector<std::uint32_t>& orig) {
   const size_t ns = O.size();
@@ -158,7 +194,9 @@ namespace {
 
 // ---- file helpers -------------------------------------------------------------------------------------
 constexpr char kMagic[8] = {'B', 'I', 'T', 'E', 'J', 'K', '\0', '\0'};
-constexpr std::uint32_t kVersion = 1;
+// 2 (W53 M5): a u32 precision field after the threshold, float blocks. Version 1 is version 2 with precision 0 without
+// that field: still read for StoredPrecision::Full.
+constexpr std::uint32_t kVersion = 2;
 
 std::uint64_t mix(std::uint64_t h, const void* data, size_t n) {
   const auto* c = static_cast<const unsigned char*>(data);
@@ -181,12 +219,13 @@ void put(std::string& s, const T& v) {
   s.append(reinterpret_cast<const char*>(&v), sizeof(T));
 }
 
-/// Header fields that must equal those of (orb, opt), in file order: {what, bytes}.
-std::vector<std::pair<const char*, std::string>> expected_header(const Basis& orb, double omega, double tau) {
+/// Header fields that must equal those of m, in file order: {what, bytes}. version: 1 or 2 (what save() writes).
+std::vector<std::pair<const char*, std::string>> expected_header(const StoredJK::Impl& m, std::uint32_t version) {
+  const Basis& orb = m.basis;
   std::vector<std::pair<const char*, std::string>> h;
   h.push_back({"not a bite StoredJK file (magic)", std::string(kMagic, 8)});
   std::string s;
-  put(s, kVersion);
+  put(s, version);
   h.push_back({"format version differs", s});
   s.clear();
   put(s, std::uint32_t{0x01020304});
@@ -213,11 +252,17 @@ std::vector<std::pair<const char*, std::string>> expected_header(const Basis& or
   h.push_back({"basis fingerprint differs (size)", s});
   h.push_back({"basis fingerprint differs (geometry, exponents, coefficients, angular type or normalisation)", fp});
   s.clear();
-  put(s, omega);
+  put(s, m.omega);
   h.push_back({"omega differs", s});
   s.clear();
-  put(s, tau);
+  put(s, m.tau_b);
   h.push_back({"screening threshold differs", s});
+  if (version >= 2) {
+    s.clear();
+    put(s, static_cast<std::uint32_t>(m.mixed ? 1 : 0));
+    h.push_back({m.mixed ? "stored precision differs (the file holds double precision only, mixed precision is asked for)"
+                         : "stored precision differs (the file holds mixed precision, full precision is asked for)", s});
+  }
   s.clear();
   put(s, static_cast<uint64_t>(orb.nbf()));
   h.push_back({"nbf differs", s});
@@ -230,7 +275,7 @@ std::nullopt_t fail(std::string* reason, const std::string& why) {
 }
 
 std::optional<std::string> buffer_too_small(const StoredJK::Impl& m, size_t buffer_bytes) {
-  const size_t need = m.max_block() * sizeof(double);
+  const size_t need = m.max_block() * 8;
   if (buffer_bytes >= need) return std::nullopt;
   return "streaming buffer of " + std::to_string(buffer_bytes) + " bytes is smaller than the largest shell-quartet block (" +
          std::to_string(need) + " bytes)";
@@ -240,7 +285,7 @@ std::optional<std::string> buffer_too_small(const StoredJK::Impl& m, size_t buff
 /// "<path>.tmp", renames it to path and returns the byte offset of the values.
 template <class Values>
 uint64_t write_file(const std::filesystem::path& path, const StoredJK::Impl& m, Values&& values) {
-  const auto hdr = expected_header(m.basis, m.omega, m.tau_b);
+  const auto hdr = expected_header(m, kVersion);
   const uint64_t np = m.pairs.size();
   uint64_t val_off = 0;
   std::filesystem::path tmp = path;
@@ -256,12 +301,12 @@ uint64_t write_file(const std::filesystem::path& path, const StoredJK::Impl& m, 
     // shortcut: checksum and write are single-threaded (~GB/s); fine for the small systems this is for
     for (const auto& seg : hdr) w(seg.second.data(), seg.second.size());  // same pieces as load() hashes
     w(&np, sizeof(np));
-    w(&m.nval, sizeof(m.nval));
+    w(&m.nword, sizeof(m.nword));
     w(m.pairs.data(), m.pairs.size() * sizeof(PairIJ));
     w(m.q.data(), m.q.size() * sizeof(double));
     w(m.nq.data(), m.nq.size() * sizeof(uint64_t));
     val_off = static_cast<uint64_t>(f.tellp());
-    values(w);  // pieces of whole doubles: the checksum does not depend on how the values are split
+    values(w);  // pieces of whole 8-byte words: the checksum does not depend on how the values are split
     f.write(reinterpret_cast<const char*>(&h), sizeof(h));
     f.close();
     if (!f) {
@@ -276,12 +321,28 @@ uint64_t write_file(const std::filesystem::path& path, const StoredJK::Impl& m, 
 
 }  // namespace
 
-/// Block (p, q) = deg * (ab|cd) into dst (deg, a power of two, is the kernel's output scale: exact).
+/// Block (p, q) = deg * (ab|cd) into dst, 8-byte aligned at the word that holds its first value (deg, a power of two, is
+/// the kernel's output scale: exact, also for the rounding to float). `base`: the address of word 0 of the values.
 static void compute_block(const StoredJK::Impl& c, const PairTable& tab, const std::vector<std::uint32_t>& orig,
-                          size_t p, size_t q, kernel::Workspace& ws, double* dst) {
+                          size_t p, size_t q, ThreadState& st, std::byte* base, uint64_t word0) {
+  std::byte* const at = base + (c.byte_off(p, q) - 8 * word0);
   const PairIJ bra = c.pairs[p], ket = c.pairs[q];
   const double deg = (bra.i != bra.j ? 2.0 : 1.0) * (ket.i != ket.j ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
-  kernel::coulomb_4c(tab.d[orig[p]], tab.d[orig[q]], c.omega, ws, dst, kernel::kQuartetThreshold, deg);
+  if (q < c.ndouble(p)) {
+    kernel::coulomb_4c(tab.d[orig[p]], tab.d[orig[q]], c.omega, st.ws, reinterpret_cast<double*>(at),
+                       kernel::kQuartetThreshold, deg);
+    return;
+  }
+  const size_t n = c.block(p, q);
+  st.fit(st.blk, n);
+  kernel::coulomb_4c(tab.d[orig[p]], tab.d[orig[q]], c.omega, st.ws, st.blk.data(), kernel::kQuartetThreshold, deg);
+  float* const dst = reinterpret_cast<float*>(at);
+  const double* const src = st.blk.data();
+  for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(src[i]);
+  if (q + 1 == c.nq[p]) {  // the zeros behind the row
+    const uint64_t end = 8 * c.rowoff[p + 1] - c.byte_off(p, q + 1);
+    for (size_t i = 0; i < static_cast<size_t>(end / 4); ++i) dst[n + i] = 0.0f;
+  }
 }
 
 StoredJK::StoredJK(std::unique_ptr<Impl> p) : p_(std::move(p)) {}
@@ -297,8 +358,7 @@ size_t StoredJK::peak_buffer_bytes() const noexcept { return p_->peak.load(); }
 size_t StoredJK::bytes_needed(const Basis& orb, const ExecOptions& opt) {
   drv::check_exec(opt, "bite::StoredJK::bytes_needed");
   Impl m(orb);
-  m.omega = effective_omega(opt);
-  m.tau_b = screen_threshold(opt);
+  set_options(m, opt);
   const Shells O(orb);
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
@@ -309,21 +369,19 @@ size_t StoredJK::bytes_needed(const Basis& orb, const ExecOptions& opt) {
 size_t StoredJK::min_stream_buffer_bytes(const Basis& orb, const ExecOptions& opt) {
   drv::check_exec(opt, "bite::StoredJK::min_stream_buffer_bytes");
   Impl m(orb);
-  m.omega = effective_omega(opt);
-  m.tau_b = screen_threshold(opt);
+  set_options(m, opt);
   const Shells O(orb);
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
   plan_storage(m, O, opt.nthreads, all, orig);
-  return m.max_block() * sizeof(double);
+  return m.max_block() * 8;
 }
 
 std::optional<StoredJK> StoredJK::create(const Basis& orb, const ExecOptions& opt, size_t budget_bytes,
                                          std::string* reason) {
   drv::check_exec(opt, "bite::StoredJK::create");
   auto m = std::make_unique<Impl>(orb);
-  m->omega = effective_omega(opt);
-  m->tau_b = screen_threshold(opt);
+  set_options(*m, opt);
   const Shells O(m->basis);  // views into the object's own copy
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
@@ -332,7 +390,7 @@ std::optional<StoredJK> StoredJK::create(const Basis& orb, const ExecOptions& op
     return fail(reason, "stored integrals need " + std::to_string(m->bytes()) + " bytes, budget is " +
                             std::to_string(budget_bytes));
   }
-  m->val = alloc_values(m->nval);
+  m->val = alloc_values(m->nword);
   const Impl& c = *m;
   const size_t np = c.pairs.size();
   std::vector<double> pcost(np);
@@ -340,11 +398,11 @@ std::optional<StoredJK> StoredJK::create(const Basis& orb, const ExecOptions& op
   const std::vector<drv::Task> tasks = drv::plan_tasks(
       np, opt.nthreads, [&](size_t p) { return std::pair<size_t, size_t>(0, c.nq[p]); },
       [&](size_t p, size_t q) { return pcost[p] * pcost[q]; });
-  double* val = m->val.get();
+  std::byte* const val = m->val.get();
   parallel_tasks(tasks.size(), opt.nthreads, [&](size_t t, ThreadState& st) {
     const drv::Task tk = tasks[t];
     for (size_t q = tk.begin; q < tk.end; ++q)
-      compute_block(c, *tab, orig, tk.row, q, st.ws, val + c.rowoff[tk.row] + (c.cum[tk.row + 1] - c.cum[tk.row]) * c.cum[q]);
+      compute_block(c, *tab, orig, tk.row, q, st, val, 0);
   });
   return StoredJK(std::move(m));
 }
@@ -353,31 +411,32 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
                                                    const ExecOptions& opt, size_t buffer_bytes, std::string* reason) {
   drv::check_exec(opt, "bite::StoredJK::create_streaming");
   auto m = std::make_unique<Impl>(orb);
-  m->omega = effective_omega(opt);
-  m->tau_b = screen_threshold(opt);
+  set_options(*m, opt);
   const Shells O(m->basis);
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
   const auto tab = plan_storage(*m, O, opt.nthreads, all, orig);
   if (auto why = buffer_too_small(*m, buffer_bytes)) return fail(reason, *why);
   const Impl& c = *m;
-  const uint64_t cap = std::min<uint64_t>(buffer_bytes / sizeof(double), c.nval);
-  std::vector<double> buf(static_cast<size_t>(cap));
+  const uint64_t cap = std::min<uint64_t>(buffer_bytes / 8, c.nword);
+  const auto buf = alloc_values(cap);
   std::vector<std::pair<size_t, size_t>> blocks;
   m->val_off = write_file(path, c, [&](const auto& w) {
     size_t p = 0, q = 0;
-    uint64_t lo = 0;
     while (p < c.pairs.size()) {
       blocks.clear();
-      const uint64_t n = c.take_blocks(p, q, c.pairs.size(), cap, &blocks);
+      const Impl::Words s = c.take_blocks(p, q, c.pairs.size(), cap, &blocks);
+      if (blocks.empty()) break;  // only rows without kets were left
       // shortcut: one parallel loop per window (threads idle at its end); fine unless the buffer is tiny
       parallel_tasks(blocks.size(), opt.nthreads, [&](size_t t, ThreadState& st) {
-        const auto [bp, bq] = blocks[t];
-        compute_block(c, *tab, orig, bp, bq, st.ws,
-                      buf.data() + (c.rowoff[bp] + (c.cum[bp + 1] - c.cum[bp]) * c.cum[bq] - lo));
+        compute_block(c, *tab, orig, blocks[t].first, blocks[t].second, st, buf.get(), s.lo);
       });
-      w(buf.data(), static_cast<size_t>(n) * sizeof(double));
-      lo += n;
+      // a last word that the next float block of the row shares goes out with the next window
+      const auto [lp, lq] = blocks.back();
+      const bool shared = lq + 1 < c.nq[lp] && c.byte_off(lp, lq + 1) % 8 != 0;
+      const size_t n = static_cast<size_t>(s.hi - s.lo) - (shared ? 1 : 0);
+      w(buf.get(), n * 8);
+      if (shared) std::memmove(buf.get(), buf.get() + n * 8, 8);
     }
   });
   m->file = path;
@@ -410,10 +469,10 @@ inline double madd(double a, double b, double c) {
 #endif
 }
 /// dot4's four partial sums with madd; one sum below four terms (no additions of zero partial sums)
-template <size_t N>
-inline double dot4_madd(const double* x, const double* y) {
+template <size_t N, class T>
+inline double dot4_madd(const T* x, const double* y) {
   if constexpr (N < 4) {
-    double s = x[0] * y[0];
+    double s = static_cast<double>(x[0]) * y[0];
     for (size_t i = 1; i < N; ++i) s = madd(x[i], y[i], s);
     return s;
   } else {
@@ -478,6 +537,17 @@ BITE_SIMD_INLINE v4d v4_load(const double* p) {
   std::memcpy(&r, p, sizeof r);
   return r;
 }
+/// Four consecutive floats, widened (exact)
+BITE_SIMD_INLINE v4d v4_load(const float* p) {
+#if (defined(__clang__) || defined(__GNUC__)) && BITE_SIMD_HAS_BUILTIN(__builtin_convertvector)
+  typedef float v4f __attribute__((vector_size(16)));
+  v4f f;
+  std::memcpy(&f, p, sizeof f);
+  return __builtin_convertvector(f, v4d);
+#else
+  return v4_make(p[0], p[1], p[2], p[3]);
+#endif
+}
 BITE_SIMD_INLINE void v4_store(double* p, v4d v) { std::memcpy(p, &v, sizeof v); }
 /// dot4_madd's final (s0 + s1) + (s2 + s3) of four rows, lane r from S_r
 BITE_SIMD_INLINE v4d v4_sum4(v4d S0, v4d S1, v4d S2, v4d S3) {
@@ -493,7 +563,7 @@ constexpr size_t kPrefetchAhead = 4096;
 /// (which stops at 4 KiB page boundaries; 2026-12-24, Q20: J 1.25 times, J + K 1.1 times faster on P1_test at 1
 /// thread, where I46 had found prefetching slower with the former K kernel). A prefetch never faults, also past the
 /// end of the store.
-BITE_SIMD_INLINE void prefetch_ahead(const double* p, size_t bytes) {
+BITE_SIMD_INLINE void prefetch_ahead(const void* p, size_t bytes) {
 #if defined(__clang__) || defined(__GNUC__)
   const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p) + kPrefetchAhead;
   for (size_t o = 0; o < bytes; o += 64) __builtin_prefetch(reinterpret_cast<const void*>(a + o));
@@ -554,15 +624,16 @@ BITE_SIMD_INLINE void reduce_add(double* p, const v4d (&acc)[FO][NV]) {
 /// Reads up to 3 doubles past the block and past the D row segments (padded stores; the lanes past a segment are
 /// set to +0 before they enter a sum, so whatever they hold does not matter) and adds +0 to up to 3 doubles past the K
 /// row segments (padded buffers; an accumulator is never -0, so adding +0 leaves it unchanged).
-template <size_t FI, size_t FJ, size_t FK, size_t FL>
-BITE_SIMD_INLINE void k_block(const double* v, const double* Dd, double* Ka, size_t n, size_t oi, size_t oj, size_t ok,
+/// T: double or float, the type of the stored values (widened by the loads; the same arithmetic).
+template <size_t FI, size_t FJ, size_t FK, size_t FL, class T>
+BITE_SIMD_INLINE void k_block(const T* v, const double* Dd, double* Ka, size_t n, size_t oi, size_t oj, size_t ok,
                               size_t ol) {
   if constexpr (FK == 1 && FL == 1) {
     double kak[FI] = {}, kal[FI] = {}, kbk[FJ] = {}, kbl[FJ] = {};
     for (size_t a = 0; a < FI; ++a) {
       const double dak = Dd[(oi + a) * n + ok], dal = Dd[(oi + a) * n + ol];
       for (size_t b = 0; b < FJ; ++b) {
-        const double x = v[a * FJ + b], dbk = Dd[(oj + b) * n + ok], dbl = Dd[(oj + b) * n + ol];
+        const double x = static_cast<double>(v[a * FJ + b]), dbk = Dd[(oj + b) * n + ok], dbl = Dd[(oj + b) * n + ol];
         kak[a] = madd(x, dbl, kak[a]);  // K[a][c] += (ab|cd) D[b][d]
         kal[a] = madd(x, dbk, kal[a]);  // K[a][d] += (ab|cd) D[b][c]
         kbk[b] = madd(x, dal, kbk[b]);  // K[b][c] += (ab|cd) D[a][d]
@@ -610,7 +681,7 @@ BITE_SIMD_INLINE void k_block(const double* v, const double* Dd, double* Ka, siz
       const double* const Dao = Dd + (oi + a) * n + oo;
       for (size_t b = 0; b < FJ; ++b) {
         const double* const Dbo = Dd + (oj + b) * n + oo;
-        const double* const row = v + (a * FJ + b) * (FO * FE);
+        const T* const row = v + (a * FJ + b) * (FO * FE);
         for (size_t o = 0; o < FO; ++o) {
           const v4d xa = v4_set1(Dao[o]), xb = v4_set1(Dbo[o]);
           for (size_t t = 0; t < NE; ++t) {
@@ -679,7 +750,8 @@ struct KetRec {
 /// One bra row of the single-density in-memory path (see row_one): everything the ket loop reads, resolved once
 /// per row instead of through the contraction's captures per quartet.
 struct RowCtx {
-  const double* v0;         // stored values of the row; ket block q at v0 + f_p * cum[q]
+  const std::byte* v0;      // stored values of the row: double ket block q at v0 + 8 f_p cum[q] ...
+  const std::byte* s0;      // ... float ket block q at s0 + 4 f_p cum[q]
   const KetRec* krec;       // ket pair q: cum[q], first functions, shape
   const PairIJ* pairs;      // kept shell pairs
   const double* qv;         // Schwarz factors of the pairs
@@ -710,7 +782,8 @@ constexpr unsigned char kShapeSize[9] = {1, 3, 5, 3, 9, 15, 5, 15, 25};
 /// and the kernels over the records of the kets that pass; r.scr is false for a row whose kets all pass (then no
 /// test at all). The row data is resolved once per row and the ket shape switch is a jump per quartet into
 /// kernels inlined here.
-template <size_t FI, size_t FJ>
+/// T: double or float, the stored type of all kets of the call (contract_impl calls once per part of the row).
+template <size_t FI, size_t FJ, class T>
 BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshape, size_t q, size_t end) {
   constexpr size_t FP = FI * FJ;
   static_assert(FP % 4 != 2, "bra blocks of 1, 3, 5, 9, 15 or 25 functions");
@@ -724,8 +797,12 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
   auto quartet = [&]<size_t FK, size_t FL>(const KetRec& kr) BITE_SJK_ALWAYS_INLINE {
     constexpr size_t SKL = FK * FL;
     const size_t ok = kr.ok, ol = kr.ol, cq = kr.cq;  // screened by the caller
-    const double* v = r.v0 + FP * cq;
-    prefetch_ahead(v, FP * SKL * sizeof(double));
+    const T* v;
+    if constexpr (std::is_same_v<T, double>)
+      v = reinterpret_cast<const double*>(r.v0) + FP * cq;
+    else
+      v = reinterpret_cast<const float*>(r.s0) + FP * cq;
+    prefetch_ahead(v, FP * SKL * sizeof(T));
     if (wantJ) {
       const double* Dk = r.Dp + cq;
       double* Jk = r.Jacc + cq;
@@ -737,7 +814,7 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
       for (size_t i = 0; i < TL; ++i) dkt[i] = v4_make(Dk[4 * NF + i], 0.0, 0.0, 0.0);
       // dot4_madd<SKL> (SKL >= 4) in the lanes of S: s0 .. s3 with the tail in s0 (x and D lanes 1-3 zero: adds
       // 0 * 0 = +0 to partial sums that are never -0, so they are unchanged, also for a non-finite density)
-      auto dotv = [&](const double* row) BITE_SJK_ALWAYS_INLINE {
+      auto dotv = [&](const T* row) BITE_SJK_ALWAYS_INLINE {
         v4d S = v4_set1(0.0);
         for (size_t t = 0; t < NF; ++t) S = v4_madd(v4_load(row + 4 * t), dk[t], S);
         for (size_t i = 0; i < TL; ++i) S = v4_madd(v4_make(row[4 * NF + i], 0.0, 0.0, 0.0), dkt[i], S);
@@ -761,7 +838,7 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
         const v4d d0 = v4_set1(Dk[0]), d1 = v4_set1(Dk[1]), d2 = v4_set1(Dk[2]);
         size_t ab = 0;
         for (; ab + 4 <= FP; ab += 4) {
-          const double* x = v + ab * 3;
+          const T* x = v + ab * 3;
           v4d s = v4_mul(v4_make(x[0], x[3], x[6], x[9]), d0);
           s = v4_madd(v4_make(x[1], x[4], x[7], x[10]), d1, s);
           s = v4_madd(v4_make(x[2], x[5], x[8], x[11]), d2, s);
@@ -769,7 +846,7 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
           for (size_t i = 0; i < 4; ++i) tj = v4_madd(v4_load(x + 3 * i), v4_set1(Db[ab + i]), tj);
         }
         for (; ab < FP; ++ab) {
-          const double* row = v + ab * 3;
+          const T* row = v + ab * 3;
           Jb[ab] += dot4_madd<3>(row, Dk);
           tj = v4_madd(v4_load(row), v4_set1(Db[ab]), tj);
         }
@@ -777,19 +854,19 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
       } else {
         v4d tj[NT];
         for (size_t t = 0; t < NT; ++t) tj[t] = v4_set1(0.0);
-        auto col = [&](const double* row, double dab) BITE_SJK_ALWAYS_INLINE {
+        auto col = [&](const T* row, double dab) BITE_SJK_ALWAYS_INLINE {
           const v4d d = v4_set1(dab);
           for (size_t t = 0; t < NT; ++t) tj[t] = v4_madd(v4_load(row + 4 * t), d, tj[t]);
         };
         size_t ab = 0;
         for (; ab + 4 <= FP; ab += 4) {
-          const double* row = v + ab * SKL;
+          const T* row = v + ab * SKL;
           const v4d S0 = dotv(row), S1 = dotv(row + SKL), S2 = dotv(row + 2 * SKL), S3 = dotv(row + 3 * SKL);
           for (size_t i = 0; i < 4; ++i) col(row + i * SKL, Db[ab + i]);
           v4_store(Jb + ab, v4_add(v4_load(Jb + ab), v4_sum4(S0, S1, S2, S3)));
         }
         if constexpr (FP % 4 != 0) {  // the last 1 or 3 rows: v4_sum4 with zero rows (lanes past FP: +0)
-          const double* row = v + ab * SKL;
+          const T* row = v + ab * SKL;
           const v4d z = v4_set1(0.0), S0 = dotv(row);
           col(row, Db[ab]);
           v4d S1 = z, S2 = z;
@@ -877,26 +954,33 @@ BITE_SIMD_INLINE size_t row_one_body(const RowCtx& r, const unsigned char* kshap
   return e;
 }
 
-template <size_t FI, size_t FJ>
+template <size_t FI, size_t FJ, class T>
 size_t row_one(const RowCtx& r, const unsigned char* kshape, size_t q, size_t end) {
-  return row_one_body<FI, FJ>(r, kshape, q, end);
+  return row_one_body<FI, FJ, T>(r, kshape, q, end);
 }
 
 using RowOne = size_t (*)(const RowCtx&, const unsigned char*, size_t, size_t);
-/// row_one for bra shape key i * 3 + j (dimension 2 i + 1 by 2 j + 1)
-constexpr std::array<RowOne, 9> kRowOne = {&row_one<1, 1>, &row_one<1, 3>, &row_one<1, 5>, &row_one<3, 1>, &row_one<3, 3>,
-                                           &row_one<3, 5>, &row_one<5, 1>, &row_one<5, 3>, &row_one<5, 5>};
+/// row_one for bra shape key i * 3 + j (dimension 2 i + 1 by 2 j + 1), + 9 for float values
+constexpr std::array<RowOne, 18> kRowOne = {
+    &row_one<1, 1, double>, &row_one<1, 3, double>, &row_one<1, 5, double>, &row_one<3, 1, double>, &row_one<3, 3, double>,
+    &row_one<3, 5, double>, &row_one<5, 1, double>, &row_one<5, 3, double>, &row_one<5, 5, double>,
+    &row_one<1, 1, float>,  &row_one<1, 3, float>,  &row_one<1, 5, float>,  &row_one<3, 1, float>,  &row_one<3, 3, float>,
+    &row_one<3, 5, float>,  &row_one<5, 1, float>,  &row_one<5, 3, float>,  &row_one<5, 5, float>};
 
 #if BITE_SJK_AVX512
 /// row_one compiled for AVX-512 (x86-64-v4): 32 vector registers, at most 256-bit vectors (no 512-bit clock
 /// penalty). The same source and operations, so the results are bit-identical to row_one.
-template <size_t FI, size_t FJ>
+template <size_t FI, size_t FJ, class T>
 BITE_SJK_TARGET_V4 size_t row_one_v4(const RowCtx& r, const unsigned char* kshape, size_t q, size_t end) {
-  return row_one_body<FI, FJ>(r, kshape, q, end);
+  return row_one_body<FI, FJ, T>(r, kshape, q, end);
 }
-constexpr std::array<RowOne, 9> kRowOneV4 = {&row_one_v4<1, 1>, &row_one_v4<1, 3>, &row_one_v4<1, 5>,
-                                             &row_one_v4<3, 1>, &row_one_v4<3, 3>, &row_one_v4<3, 5>,
-                                             &row_one_v4<5, 1>, &row_one_v4<5, 3>, &row_one_v4<5, 5>};
+constexpr std::array<RowOne, 18> kRowOneV4 = {
+    &row_one_v4<1, 1, double>, &row_one_v4<1, 3, double>, &row_one_v4<1, 5, double>,
+    &row_one_v4<3, 1, double>, &row_one_v4<3, 3, double>, &row_one_v4<3, 5, double>,
+    &row_one_v4<5, 1, double>, &row_one_v4<5, 3, double>, &row_one_v4<5, 5, double>,
+    &row_one_v4<1, 1, float>,  &row_one_v4<1, 3, float>,  &row_one_v4<1, 5, float>,
+    &row_one_v4<3, 1, float>,  &row_one_v4<3, 3, float>,  &row_one_v4<3, 5, float>,
+    &row_one_v4<5, 1, float>,  &row_one_v4<5, 3, float>,  &row_one_v4<5, 5, float>};
 
 /// AVX-512 F/CD/BW/DQ/VL (x86-64-v4) on this CPU with their register state enabled by the OS (CPUID leaf 7,
 /// XCR0 bits 1, 2, 5-7)
@@ -926,16 +1010,16 @@ const RowOne* row_one_table() {
 /// Doubles past the values that the kernels may read (k_block's and the row kernels' whole-vector loads; never used)
 constexpr size_t kReadPad = 3;
 
-/// Streamed values of one contraction chunk: values lo .. hi-1 are in buf, which holds len values (counted in m.held
-/// while alive) and kReadPad doubles behind them.
+/// Streamed values of one contraction chunk: words lo .. hi-1 are in buf, which holds len words (counted in m.held
+/// while alive) and kReadPad words behind them.
 struct ValueWindow {
   const StoredJK::Impl& m;
-  std::vector<double> buf;
+  std::unique_ptr<std::byte[]> buf;
   size_t len = 0;
   uint64_t lo = 0, hi = 0;
   std::ifstream f;
   explicit ValueWindow(const StoredJK::Impl& impl) : m(impl) {}
-  ~ValueWindow() { m.held -= len * sizeof(double); }
+  ~ValueWindow() { m.held -= len * 8; }
 };
 
 /// OrderedFold (drivers/contracted_detail.hpp) restricted to the parts of each chunk buffer that the chunk wrote
@@ -1084,11 +1168,11 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
     krec[q] = KetRec{static_cast<uint32_t>(m.cum[q]), static_cast<uint32_t>(O.v[m.pairs[q].i].offset),
                      static_cast<uint32_t>(O.v[m.pairs[q].j].offset), kshape[q]};
 
-  // fixed chunks of whole bra rows, from the stored sizes only (thread-count and density independent)
+  // fixed chunks of whole bra rows, from the numbers of stored values only (thread-count and density independent)
   // shortcut: a chunk is at least one bra row (coarse balance if a few rows dominate), split rows if needed
   const size_t np = m.pairs.size();
   std::vector<double> rowcost(np);
-  for (size_t p = 0; p < np; ++p) rowcost[p] = 1.0 + static_cast<double>(m.rowoff[p + 1] - m.rowoff[p]);
+  for (size_t p = 0; p < np; ++p) rowcost[p] = 1.0 + static_cast<double>((m.cum[p + 1] - m.cum[p]) * m.cum[m.nq[p]]);
   const std::vector<size_t> bounds = fixed_chunks(rowcost, std::min<size_t>(np, 128));
   const size_t nch = bounds.size() - 1;
 
@@ -1129,13 +1213,13 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
   std::vector<char> finished(nch, 0);
   size_t folded = 0;
   bool aborted = false;
-  // streaming: each running chunk reads its blocks through a window of at most cap doubles, so at most
+  // streaming: each running chunk reads its blocks through a window of at most cap words, so at most
   // nt_run * cap <= buffer_bytes of values are in memory; fewer threads if the buffer is small
   const bool stream = !m.file.empty();
   int nt_run = nt;
   uint64_t cap = 0;
   if (stream) {
-    const size_t per = m.buffer_bytes / sizeof(double), mb = std::max<size_t>(1, m.max_block());
+    const size_t per = m.buffer_bytes / 8, mb = std::max<size_t>(1, m.max_block());
     nt_run = static_cast<int>(std::clamp<size_t>(per / mb, 1, static_cast<size_t>(drv::resolve_threads(nt))));
     cap = per / static_cast<size_t>(nt_run);
     m.held = 0;
@@ -1152,29 +1236,33 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
   auto chunk_body = [&](size_t c) {
     ValueWindow win(m);
     // block (p, q) of this chunk; streaming reads whole blocks from (p, q) on, in file order, when it is not in the window
-    auto values = [&](size_t p, size_t q) -> const double* {
-      const uint64_t off = m.rowoff[p] + (m.cum[p + 1] - m.cum[p]) * m.cum[q];
+    auto values = [&](size_t p, size_t q) -> const std::byte* {
+      const uint64_t off = m.byte_off(p, q);
       if (!stream) return m.val.get() + off;
-      if (off >= win.lo && off + m.block(p, q) <= win.hi) return win.buf.data() + (off - win.lo);
+      const auto need = m.words(p, q);
+      if (need.lo >= win.lo && need.hi <= win.hi) return win.buf.get() + (off - 8 * win.lo);
       const size_t pe = bounds[c + 1];
-      if (win.buf.empty()) {
-        win.len = static_cast<size_t>(std::min<uint64_t>(cap, m.rowoff[pe] - off));
-        win.buf.resize(win.len + kReadPad);
-        const size_t now = m.held += win.len * sizeof(double);
+      if (!win.buf) {
+        win.len = static_cast<size_t>(std::min<uint64_t>(cap, m.rowoff[pe] - need.lo));
+        win.buf = std::make_unique<std::byte[]>((win.len + kReadPad) * 8);
+        const size_t now = m.held += win.len * 8;
         size_t pk = m.peak.load();
         while (pk < now && !m.peak.compare_exchange_weak(pk, now)) {
         }
         win.f.open(m.file, std::ios::binary);
       }
       size_t pp = p, qq = q;
-      const uint64_t n = m.take_blocks(pp, qq, pe, win.len);
-      if (!win.f.seekg(static_cast<std::streamoff>(m.val_off + off * sizeof(double))) ||
-          !win.f.read(reinterpret_cast<char*>(win.buf.data()), static_cast<std::streamsize>(n * sizeof(double))))
+      const auto got = m.take_blocks(pp, qq, pe, win.len);
+      if (!win.f.seekg(static_cast<std::streamoff>(m.val_off + got.lo * 8)) ||
+          !win.f.read(reinterpret_cast<char*>(win.buf.get()), static_cast<std::streamsize>((got.hi - got.lo) * 8)))
         throw std::runtime_error("bite::StoredJK::contract: read failed: " + m.file.string());
-      win.lo = off;
-      win.hi = off + n;
-      return win.buf.data();
+      win.lo = got.lo;
+      win.hi = got.hi;
+      return win.buf.get() + (off - 8 * win.lo);
     };
+    // the per-run kernels' copy of a float block, widened: compiled shapes (at most 5^4 values), any other
+    alignas(32) double wide_c[625 + kReadPad] = {};
+    std::vector<double> wide;
     double* buf = fold.acquire();
     std::vector<double> Mp(scr && wantK ? ns : 0);
     // row_one's list of passing kets, as long as the longest ket prefix of the chunk's rows (not initialised;
@@ -1195,6 +1283,9 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
       const PairIJ bra = m.pairs[p];
       const size_t I = bra.i, Jn = bra.j, di = O.dim[I], dj = O.dim[Jn];
       const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, fp = di * dj;
+      const size_t ndbl = static_cast<size_t>(m.ndouble(p));  // kets stored as double; the rest of the row is float
+      // in memory: float ket block q (q >= ndbl) at row_s + 4 fp cum[q]
+      const std::byte* const row_s = stream ? nullptr : m.val.get() + (8 * m.rowoff[p] + 4 * fp * m.cum[ndbl]);
       double wb = 0.0;
       size_t touched = 0;  // end (cum) of the last ket block that ran in this row; 0: none ran
       if (scr) {
@@ -1219,8 +1310,26 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
         const size_t Kn = ket.i, Ln = ket.j, dk = O.dim[Kn], dl = FL ? FL : O.dim[Ln];
         const size_t ok = O.v[Kn].offset, ol = O.v[Ln].offset, skl = dk * dl;
         // in memory: the address inline (no call per quartet, which would spill the live FP registers)
-        const double* v = stream ? values(p, q) : m.val.get() + (m.rowoff[p] + fp * m.cum[q]);
-        if (!stream) prefetch_ahead(v, fp * skl * sizeof(double));
+        const double* v;
+        if (q < ndbl) {
+          v = reinterpret_cast<const double*>(stream ? values(p, q) : m.val.get() + 8 * (m.rowoff[p] + fp * m.cum[q]));
+          if (!stream) prefetch_ahead(v, fp * skl * sizeof(double));
+        } else {
+          // shortcut: widened into a buffer for the double kernels (a second set of 81 kernels would save the copy)
+          const float* s = reinterpret_cast<const float*>(stream ? values(p, q) : row_s + 4 * fp * m.cum[q]);
+          if (!stream) prefetch_ahead(s, fp * skl * sizeof(float));
+          if constexpr (FI != 0) {
+            constexpr size_t NV = FI * FJ * FK * FL;
+            double* const x = wide_c;
+            for (size_t i = 0; i < NV; ++i) x[i] = static_cast<double>(s[i]);
+            v = x;
+          } else {
+            const size_t nv = fp * skl;
+            if (wide.size() < nv) wide.resize(nv);
+            for (size_t i = 0; i < nv; ++i) wide[i] = static_cast<double>(s[i]);
+            v = wide.data();
+          }
+        }
         if constexpr (FI != 0) {
           constexpr size_t FP = FI * FJ, SKL = FK * FL;
           if (wantJ)
@@ -1303,7 +1412,7 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
       // = 1 everywhere): row_one then skips the test (the same kets run, bit-identical)
       const bool all_pass = wantJ && end > 0 && !(m.q[p] * m.q[end - 1] * std::min(1.0, wb) < tau);
       if (one && sb >= 0)
-        row = RowCtx{m.val.get() + m.rowoff[p], krec.data(), m.pairs.data(), m.q.data(), Dpair.data(), Mp.data(),
+        row = RowCtx{m.val.get() + 8 * m.rowoff[p], row_s, krec.data(), m.pairs.data(), m.q.data(), Dpair.data(), Mp.data(),
                      m.q[p], wb, tau, scr && !all_pass, wantJ, wantK, Dp.data(), buf, static_cast<size_t>(m.cum[p]),
                      Ds.data(), buf + lenJ, n, oi, oj, keep.get(), &touched};
       size_t q = 0;
@@ -1316,7 +1425,8 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
         };
         const int sk = shape(run.rows) < 0 || shape(run.cols) < 0 ? -1 : shape(run.rows) * 3 + shape(run.cols);
         if (one && sb >= 0 && sk >= 0) {
-          q = row_fns[static_cast<size_t>(sb)](row, kshape.data(), q, end);
+          if (q < ndbl) q = row_fns[static_cast<size_t>(sb)](row, kshape.data(), q, std::min(ndbl, end));
+          if (q >= ndbl && q < end && kshape[q] != 255) q = row_fns[static_cast<size_t>(sb) + 9](row, kshape.data(), q, end);
         } else if (sb >= 0 && sk >= 0) {
           dispatch_shape(static_cast<size_t>(sb * 9 + sk), sweep);
         } else {
@@ -1434,19 +1544,19 @@ void StoredJK::save(const std::filesystem::path& path) const {
     std::ifstream in(m.file, std::ios::binary);
     if (!in || !in.seekg(static_cast<std::streamoff>(m.val_off)))
       throw std::runtime_error("bite::StoredJK::save: cannot read " + m.file.string());
-    std::vector<double> buf(static_cast<size_t>(std::min<uint64_t>(m.buffer_bytes / sizeof(double), m.nval)));
+    std::vector<std::byte> buf(static_cast<size_t>(std::min<uint64_t>(m.buffer_bytes / 8, m.nword)) * 8);
     write_file(path, m, [&](const auto& w) {
-      for (uint64_t done = 0; done < m.nval;) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), m.nval - done));
-        if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n * sizeof(double))))
+      for (uint64_t done = 0; done < m.nword;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size() / 8, m.nword - done));
+        if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n * 8)))
           throw std::runtime_error("bite::StoredJK::save: read failed: " + m.file.string());
-        w(buf.data(), n * sizeof(double));
+        w(buf.data(), n * 8);
         done += n;
       }
     });
     return;
   }
-  write_file(path, m, [&](const auto& w) { w(m.val.get(), static_cast<size_t>(m.nval) * sizeof(double)); });
+  write_file(path, m, [&](const auto& w) { w(m.val.get(), static_cast<size_t>(m.nword) * 8); });
 }
 
 std::optional<StoredJK> StoredJK::load(const std::filesystem::path& path, const Basis& orb, const ExecOptions& opt,
@@ -1469,61 +1579,65 @@ std::optional<StoredJK> StoredJK::open_file(const std::filesystem::path& path, c
   std::ifstream f(path, std::ios::binary);
   if (ec || !f) return fail(reason, "cannot open " + path.string());
   auto m = std::make_unique<Impl>(orb);
-  m->omega = effective_omega(opt);
-  m->tau_b = screen_threshold(opt);
+  set_options(*m, opt);
   std::uint64_t h = kSeed;
   auto rd = [&](void* data, size_t len) {
     if (!f.read(static_cast<char*>(data), static_cast<std::streamsize>(len))) return false;
     h = mix(h, data, len);
     return true;
   };
+  // the version sits behind the magic: looked up first, since it decides which fields follow
+  std::uint32_t version = 0;
+  if (!f.seekg(sizeof(kMagic)) || !f.read(reinterpret_cast<char*>(&version), sizeof(version)) || !f.seekg(0))
+    return fail(reason, "file truncated (header)");
   std::string got;
-  for (const auto& [what, want] : expected_header(m->basis, m->omega, m->tau_b)) {
+  for (const auto& [what, want] : expected_header(*m, version == 1 ? 1 : kVersion)) {
     got.resize(want.size());
     if (!rd(got.data(), got.size())) return fail(reason, "file truncated (header)");
     if (got != want) return fail(reason, what);
   }
-  uint64_t np = 0, nval = 0;
-  if (!rd(&np, 8) || !rd(&nval, 8)) return fail(reason, "file truncated (header)");
+  if (version == 1 && m->mixed)
+    return fail(reason, "file of format version 1 (double precision only): read with StoredPrecision::Full, or rebuild it");
+  uint64_t np = 0, nword = 0;
+  if (!rd(&np, 8) || !rd(&nword, 8)) return fail(reason, "file truncated (header)");
   const uint64_t ns = orb.nshell(), hdr = static_cast<uint64_t>(f.tellg());
-  if (np > ns * (ns + 1) / 2 || nval > fsize / 8) return fail(reason, "corrupt sizes in header");
+  if (np > ns * (ns + 1) / 2 || nword > fsize / 8) return fail(reason, "corrupt sizes in header");
   const uint64_t per_pair = sizeof(PairIJ) + sizeof(double) + sizeof(uint64_t);
-  if (fsize != hdr + np * per_pair + nval * sizeof(double) + sizeof(uint64_t))
+  if (fsize != hdr + np * per_pair + nword * 8 + sizeof(uint64_t))
     return fail(reason, "file size does not match the header (truncated or extended)");
-  const size_t need = Impl::index_bytes(static_cast<size_t>(np)) + static_cast<size_t>(nval) * sizeof(double);
-  if (need > budget_bytes)
-    return fail(reason, "stored integrals need " + std::to_string(need) + " bytes, budget is " +
-                            std::to_string(budget_bytes));
   m->pairs.resize(np);
   m->q.resize(np);
   m->nq.resize(np);
   if (!rd(m->pairs.data(), np * sizeof(PairIJ)) || !rd(m->q.data(), np * sizeof(double)) ||
       !rd(m->nq.data(), np * sizeof(uint64_t)))
     return fail(reason, "file truncated (payload)");
-  if (stream) {  // checksum the values through a buffer of at most `bytes` (whole doubles, see write_file)
-    m->file = path;
-    m->val_off = static_cast<uint64_t>(f.tellg());
-    m->buffer_bytes = bytes;
-    std::vector<double> buf(static_cast<size_t>(std::min<uint64_t>(std::max<size_t>(1, bytes / sizeof(double)), nval)));
-    for (uint64_t done = 0; done < nval;) {
-      const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), nval - done));
-      if (!rd(buf.data(), n * sizeof(double))) return fail(reason, "file truncated (payload)");
-      done += n;
-    }
-  } else {
-    m->val = alloc_values(nval);
-    if (!rd(m->val.get(), nval * sizeof(double))) return fail(reason, "file truncated (payload)");
-  }
-  std::uint64_t stored = 0;
-  if (!f.read(reinterpret_cast<char*>(&stored), sizeof(stored))) return fail(reason, "file truncated (payload)");
-  if (stored != h) return fail(reason, "checksum mismatch (corrupted file)");
+  // the index decides the layout, so it is checked before the checksum and before anything is allocated for the values
   for (uint64_t p = 0; p < np; ++p)
     if (m->pairs[p].i >= ns || m->pairs[p].j > m->pairs[p].i || m->nq[p] > p + 1 || !std::isfinite(m->q[p]) ||
         m->q[p] < 0.0 || (p > 0 && m->q[p] > m->q[p - 1]))
       return fail(reason, "inconsistent payload");
-  const Shells O(m->basis);
-  m->finish(O);
-  if (m->nval != nval) return fail(reason, "inconsistent payload (value count)");
+  m->finish(Shells(m->basis));
+  if (m->nword != nword) return fail(reason, "inconsistent payload (value count)");
+  if (m->memory_bytes() > budget_bytes)
+    return fail(reason, "stored integrals need " + std::to_string(m->memory_bytes()) + " bytes, budget is " +
+                            std::to_string(budget_bytes));
+  if (stream) {  // checksum the values through a buffer of at most `bytes` (whole words, see write_file)
+    m->file = path;
+    m->val_off = static_cast<uint64_t>(f.tellg());
+    m->buffer_bytes = bytes;
+    std::vector<std::byte> buf(static_cast<size_t>(std::min<uint64_t>(std::max<size_t>(1, bytes / 8), nword)) * 8);
+    for (uint64_t done = 0; done < nword;) {
+      const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size() / 8, nword - done));
+      if (!rd(buf.data(), n * 8)) return fail(reason, "file truncated (payload)");
+      done += n;
+    }
+  } else {
+    m->val = alloc_values(nword);
+    if (!rd(m->val.get(), nword * 8)) return fail(reason, "file truncated (payload)");
+  }
+  std::uint64_t stored = 0;
+  if (!f.read(reinterpret_cast<char*>(&stored), sizeof(stored))) return fail(reason, "file truncated (payload)");
+  if (stored != h) return fail(reason, "checksum mismatch (corrupted file)");
   if (stream)
     if (auto why = buffer_too_small(*m, bytes)) return fail(reason, *why);
   return StoredJK(std::move(m));

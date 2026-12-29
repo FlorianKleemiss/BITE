@@ -131,6 +131,9 @@ inline constexpr double max_abs_omega = 1e100;
 /// process ("OMP: Error #34") instead of returning an error. Zero and negative values keep meaning "OpenMP default".
 inline constexpr int max_nthreads = 4096;
 
+/// How StoredJK (stored_jk.hpp) keeps its integrals; see ExecOptions::stored_precision.
+enum class StoredPrecision : std::uint8_t { Full, Mixed };
+
 struct ExecOptions {
   int nthreads = 0;       ///< threads of the team, <= max_nthreads; <= 0: the OpenMP default (omp_get_max_threads)
   /// range separation of the Coulomb classes: 0 = 1/r, >0 erf(w r)/r, <0 erfc(|w| r)/r; finite, |w| <= max_abs_omega
@@ -174,6 +177,11 @@ struct ExecOptions {
   /// contract_3c_coefficients: one byte per orbital shell pair i >= j (index i (i + 1) / 2 + j), the pairs with 0 are left
   /// out (their J is zero). Empty: all pairs. (contract_3c_density leaves out a pair whose density is zero by itself.)
   std::span<const unsigned char> pair_mask{};
+  /// StoredJK only, fixed when the object is built: Mixed keeps every shell-quartet block whose Schwarz bound is at most
+  /// 2^24 x the storage threshold in single precision (rounding error per integral <= the threshold, so the error bound
+  /// of the store is unchanged), Full keeps doubles. Without screening both are the same. C ABI:
+  /// bite_set_stored_jk_precision (not a bite_exec_options field).
+  StoredPrecision stored_precision = StoredPrecision::Mixed;
 };
 
 /// A driver's per-thread scratch does not fit ExecOptions::workspace_bytes_max (C ABI: BITE_ERR_OUT_OF_MEMORY with

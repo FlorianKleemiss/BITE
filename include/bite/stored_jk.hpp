@@ -8,44 +8,60 @@
 // ndens densities per call (row-major nbf x nbf, one after another), J or K null = not computed, D
 // symmetrised to (D + D^T)/2 unless ExecOptions::nonsymmetric_k (K of D as passed, see fock.hpp). J and K
 // are exactly symmetric where build_jk's are; results are BIT-IDENTICAL for every thread count.
-// Agreement with build_jk for the same options: J about 1e-15 relative (the same quartets enter, summed in a
-// different order). K likewise, except when build_jk computes J and K of one density with the J-engine (fock.hpp):
-// its K then omits the quartets that only J needs, so the two agree within the screening bound (measured 2.3e-12
-// relative at threshold 1e-12, 2.5e-6 at 1e-6; H2 chain, 200 functions).
+// Agreement with build_jk for the same options and StoredPrecision::Full: J about 1e-15 relative (the same quartets
+// enter, summed in a different order). K likewise, except when build_jk computes J and K of one density with the J-engine
+// (fock.hpp): its K then omits the quartets that only J needs, so the two agree within the screening bound (measured
+// 2.3e-12 relative at threshold 1e-12, 2.5e-6 at 1e-6; H2 chain, 200 functions). StoredPrecision::Mixed adds the rounding below.
 //
-// FIXED AT BUILD TIME: the basis, ExecOptions::omega and the storage threshold tau_b =
-// ExecOptions::screening.threshold (0 if screening is off). Per call: nthreads, nonsymmetric_k,
+// FIXED AT BUILD TIME: the basis, ExecOptions::omega, the storage threshold tau_b =
+// ExecOptions::screening.threshold (0 if screening is off) and ExecOptions::stored_precision. Per call: nthreads, nonsymmetric_k,
 // buffer_bytes and the contraction screening (below); the omega of the contraction options is IGNORED.
 //
 // STORAGE. Shell pairs (I >= J) are kept if Q_IJ * max Q >= tau_b and sorted by decreasing Schwarz factor
 // Q_IJ = sqrt(max (ab|ab)); the quartet blocks (P|Q), P >= Q in that order, with Q_P Q_Q >= tau_b (the
 // rigorous criterion of coulomb_4c / build_jk; for sorted pairs these are a prefix 0 .. nq(P)-1 of each bra
-// row) are stored as full shell blocks [a][b][c][d], doubles, one per unique shell quartet (8-fold
-// permutational symmetry on the shell level; diagonal shell blocks hold their few duplicates). Size:
+// row) are stored as full shell blocks [a][b][c][d], one per unique shell quartet (8-fold
+// permutational symmetry on the shell level; diagonal shell blocks hold their few duplicates). Size with doubles only:
 //     bytes = 8 * sum_P f_P * (f_0 + ... + f_{nq(P)-1})  +  40 * npair + 16,     f_P = nfunc(I) nfunc(J)
 // (index part: shell pair, Q, nq, row offset, prefix sum per kept pair). Without screening this is
 //     8 * (S^2 + sum_P f_P^2) / 2 + index,   S = sum_P f_P ~ nbf^2 / 2,   i.e. about nbf^4 bytes (nbf^4/8
 // doubles); measured: water cc-pVTZ (58 functions) 12 979 056 bytes, benzene def2-SVP (114) 174 481 672.
 // Screening lowers it for spatially extended systems (dropped pairs / quartets).
 //
+// MIXED PRECISION (ExecOptions::stored_precision = Mixed, the default). A block with Q_P Q_Q <= 2^24 tau_b (about
+// 1.7e7 tau_b) is stored as float: |(ab|cd)| <= Q_P Q_Q, so rounding it to 24 bits changes it by at most
+// 2^-24 Q_P Q_Q <= tau_b, no more than a quartet that is not stored at all. In the sorted order these blocks are the end
+// of every bra row, so one ket index per row (8 more index bytes per pair) says where they start, and the sizes are
+// known before any quartet is computed. The choice depends on the basis, omega and tau_b only. contract() widens the
+// values and computes in double. Without screening no block qualifies: the same object as Full. Measured at tau_b =
+// 1e-12: 52 atoms (566 functions) 0.64 of the bytes of Full, 23 atoms (280 functions) 0.70.
+//
 // DIFFERENCE-DENSITY SKIPPING (on by default; ExecOptions::screening of the contraction call, threshold
 // tau). Exactly as build_jk's density-weighted screening: a stored quartet is skipped if
 //     Q_P Q_Q * min(1, w) < tau,  w = max |D| over the shell blocks the quartet touches (J: ab, cd;
 //                                     K: ac, ad, bc, bd; over all densities of the call)
 // so a small difference density dD skips most quartets. Every skipped (or not stored) term of the sums
-// above is below max(tau, tau_b) * max(1, max|D|) in magnitude, hence for every element
-//     |J - J_exact|, |K - K_exact|  <  nbf^2 * max(tau, tau_b) * max(1, max|D|).
+// above is below max(tau, tau_b) * max(1, max|D|) in magnitude, and every term stored as float is wrong by at most
+// tau_b * |D|. A term is either left out or rounded, never both, so for every element, accumulated over all nbf^2 terms
+// and for Full and Mixed alike,
+//     |J - J_exact|, |K - K_exact|  <=  nbf^2 * max(tau, tau_b) * max(1, max|D|).
+// The rounding alone: |J_mixed - J_full|, |K_mixed - K_full| <= tau_b * sum_{la si} |D[la][si]|, proportional to the
+// density, so it stays small for the difference densities of an incremental Fock build.
 // A density that is exactly zero gives exactly zero J and K. Screening::off() at contraction time uses
 // every stored quartet (exact up to the storage threshold tau_b; exact if the object was built with
 // Screening::off()).
 //
-// FILE FORMAT (save / load, native binary, little or big endian as written):
+// FILE FORMAT (save / load, native binary, little or big endian as written), version 2:
 //   "BITEJK" + two zero bytes | u32 version | u32 0x01020304 (endianness) | u32 sizeof(double), sizeof(size_t)
 //   | u64 length + basis fingerprint (angular type, normalisation, per shell: l, ncontr, nprim, centre,
 //     exponents, coefficients as given; the atom index is not part of it) | f64 omega | f64 tau_b
-//   | u64 nbf, npair, nvalues | payload (pairs, Q, nq, values) | u64 checksum of everything before it.
-// load() accepts a file only if every header field equals what the given basis and options give and the
-// checksum and length match. save() writes "<path>.tmp" and renames it, so an interrupted save never
+//   | u32 precision (0 Full, 1 Mixed) | u64 nbf, npair, nwords | payload (pairs, Q, nq, 8 nwords bytes of values)
+//   | u64 checksum of everything before it.
+// The values of a bra row are its double blocks, then its float blocks without gaps, then zero floats (at least 3 if the
+// row has float blocks) up to a multiple of 8 bytes. A Mixed file is smaller than a Full one by the same factor as the
+// object in memory. Version 1 (before Mixed existed) has no precision field and doubles only: read if Full is asked for.
+// load() accepts a file only if every header field equals what the given basis and options give (a file of the other
+// precision is rejected with that reason) and the checksum and length match. save() writes "<path>.tmp" and renames it, so an interrupted save never
 // leaves a complete-looking file under <path>.
 //
 // STREAMING (open_streaming / create_streaming). For a tensor larger than the memory budget the values stay

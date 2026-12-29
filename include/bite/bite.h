@@ -159,6 +159,17 @@ BITE_API int bite_exec_options_init(bite_exec_options* opts);
 BITE_API int bite_set_workspace_bytes_max(int64_t bytes);
 BITE_API int bite_get_workspace_bytes_max(int64_t* bytes);
 
+/* How bite_stored_jk_* objects keep their integrals (bite::ExecOptions::stored_precision), for the C calls made
+ * afterwards ON THE CALLING THREAD (thread-local, like the cap above; bite_exec_options is unchanged). It counts for
+ * bite_stored_jk_bytes_needed, _create, _load, _open_streaming and _create_streaming; an existing object keeps its own.
+ *   BITE_STORED_MIXED (default)  blocks whose Schwarz bound is at most 2^24 x the threshold as float: rounding error
+ *                                per integral <= threshold, same documented bound of J and K, less memory and disk
+ *   BITE_STORED_FULL             all doubles
+ * Another value: BITE_ERR_INVALID_ARGUMENT (the setting is left unchanged). */
+typedef enum bite_stored_precision { BITE_STORED_FULL = 0, BITE_STORED_MIXED = 1 } bite_stored_precision;
+BITE_API int bite_set_stored_jk_precision(int precision);
+BITE_API int bite_get_stored_jk_precision(int* precision);
+
 /* Estimate (bytes) of the per-thread scratch of an entry point summed over the threads of opts (bite::workspace_bytes,
  * bite/drivers.hpp; nthreads = 1: one thread). aux: required for BITE_WORKLOAD_THREE_CENTER and _CONTRACT_THREE_CENTER,
  * optional for the engines, else ignored (may be NULL). ndens: densities / vectors (BUILD_JK, CONTRACT_THREE_CENTER;

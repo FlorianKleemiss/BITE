@@ -20,6 +20,23 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ---
 
+## W53 M5 (float blocks in `StoredJK`, branch claude/w53-m5-floatstore)
+
+- `StoredJK` keeps blocks with `Q_P Q_Q <= 2^24 x threshold` in single precision by default
+  (`ExecOptions::stored_precision = StoredPrecision::Mixed`). J and K change within the documented bound
+  `nbf^2 tau max(1, max|D|)`, which is unchanged (at 1e-12 on 23 atoms: J by 3.1e-11, K by 2.0e-11, energy terms by
+  2e-10 Eh). `bytes_needed`, `bytes()` and `min_stream_buffer_bytes` return the new, smaller sizes (0.64 to 0.76 for
+  larger molecules, never more than before).
+- File format version 2 (a precision field, float blocks). Files of version 1 are read only with
+  `StoredPrecision::Full`; otherwise `load` / `open_streaming` return `nullopt` with a reason that says so, as for any
+  file that does not match. A file of the other precision is rejected likewise.
+- Additions: `StoredPrecision`, `ExecOptions::stored_precision` (last member), C `bite_set_stored_jk_precision`,
+  `bite_get_stored_jk_precision`, `BITE_STORED_FULL`, `BITE_STORED_MIXED` (`bite_exec_options` is unchanged).
+- **On your side:** nothing if a rejected integral file is rebuilt (DUSK does that). Set `StoredPrecision::Full` for the
+  previous bits or to keep reading old files.
+
+---
+
 ## W52 Q27, Q33 to Q36, Q42 (W52 integration w10 to W53 integration w13)
 
 - **`build_jk` with J and K of one density: K changes at screening level** (W52 Q27). When the J-engine is in use

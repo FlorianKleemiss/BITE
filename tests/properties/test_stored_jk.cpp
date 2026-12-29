@@ -155,11 +155,15 @@ TEST_CASE("StoredJK: separated fragments drop pairs; results within the screenin
       CHECK(max_diff(r->K, ref.K) <= bound(orb, tau, D));
     }
     // build_jk (J + K) forms K only from quartets whose K bound passes tau (the others take its J-engine path, J
-    // only); StoredJK adds K for every computed quartet: the K matrices agree within the screening bound
+    // only); StoredJK adds K for every computed quartet: the K matrices agree within the screening bound. The rest
+    // agrees to rounding with a store of doubles (mixed precision: within the bound, tests below)
+    ExecOptions fo = o;
+    fo.stored_precision = StoredPrecision::Full;
+    const StoredJK sf = make(orb, fo);
     const JKResult bj = build_jk(orb, D, true, true, o), bk = build_jk(orb, D, false, true, o);
-    CHECK(rel_err(x.J, bj.J) <= 1e-12);
+    CHECK(rel_err(run(sf, D, true, true, o).J, bj.J) <= 1e-12);
     CHECK(max_diff(x.K, bj.K) <= bound(orb, tau, D));
-    CHECK(rel_err(run(s, D, false, true, o).K, bk.K) <= 1e-12);
+    CHECK(rel_err(run(sf, D, false, true, o).K, bk.K) <= 1e-12);
   }
 }
 
@@ -500,8 +504,11 @@ TEST_CASE("StoredJK: row kernels bit-identical to the scalar order with inf / Na
   std::mt19937_64 rng(7);
   const Basis orb = random_basis(rng, {{2, 1, 1}, {1, 2, 1}, {0, 2, 1}, {2, 2, 1}}, Angular::Spherical, 1.0);
   const std::size_t n = orb.nbf();
+  // threshold 1e-9: double and float blocks
+  for (const double tau : {1e-14, 1e-9}) {
   ExecOptions o;
   o.nthreads = 1;
+  o.screening.threshold = tau;
   const StoredJK mem = make(orb, o);
   const auto path = temp_file("bite_stored_jk_nonfinite");
   mem.save(path);
@@ -533,4 +540,250 @@ TEST_CASE("StoredJK: row kernels bit-identical to the scalar order with inf / Na
   CHECK(nonfinite > 0);
   CHECK(bad == 0);
   std::filesystem::remove(path);
+  }
+}
+
+// ---- StoredPrecision::Mixed (W53 M5): blocks with Q_P Q_Q <= 2^24 tau_b as float ------------------------------------
+
+namespace {
+ExecOptions prec(StoredPrecision p, double tau, double omega = 0.0) {
+  ExecOptions o = opts(omega);
+  o.screening.threshold = tau;
+  o.stored_precision = p;
+  return o;
+}
+/// largest |a - b|, inf if any difference is not finite (max_diff ignores a NaN)
+double max_diff_strict(const Vec& a, const Vec& b) {
+  double d = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const double x = std::fabs(a[i] - b[i]);
+    if (!std::isfinite(x)) return std::numeric_limits<double>::infinity();
+    d = std::max(d, x);
+  }
+  return d;
+}
+std::vector<char> slurp_file(const std::filesystem::path& p) {
+  std::vector<char> v(std::filesystem::file_size(p));
+  std::ifstream f(p, std::ios::binary);
+  f.read(v.data(), static_cast<std::streamsize>(v.size()));
+  return v;
+}
+/// The checksum of the file format (stored_jk.cpp mix(), over the whole file in the pieces of the header fields)
+std::uint64_t mix_piece(std::uint64_t h, const char* c, std::size_t n) {
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    std::uint64_t w;
+    std::memcpy(&w, c + i, 8);
+    h = (h ^ w) * 0x100000001b3ULL;
+    h ^= h >> 29;
+  }
+  for (; i < n; ++i) h = (h ^ static_cast<unsigned char>(c[i])) * 0x100000001b3ULL;
+  return h;
+}
+constexpr StoredPrecision kFull = StoredPrecision::Full, kMixed = StoredPrecision::Mixed;
+}  // namespace
+
+TEST_CASE("StoredJK mixed precision: every integral within the storage threshold") {
+  // J of the density (E_cd + E_dc) / 2 is the column (..|cd): Mixed against Full, contraction unscreened, is the
+  // rounding error of the single integrals
+  double worst = 0.0;
+  for (const double omega : {0.0, 0.4, -0.4})
+    for (const double tau : {1e-12, 1e-10, 1e-8, 1e-6}) {
+      const Basis orb = load_basis(water(), "def2-svp");
+      const std::size_t n = orb.nbf(), n2 = n * n;
+      const StoredJK f = make(orb, prec(kFull, tau, omega)), m = make(orb, prec(kMixed, tau, omega));
+      CHECK(m.bytes() <= f.bytes());  // up to 1e-10 this compact molecule has too few float blocks to pay for their index
+      if (tau >= 1e-8) CHECK(m.bytes() < f.bytes());
+      ExecOptions off;
+      off.screening = Screening::off();
+      double w = 0.0;
+      for (std::size_t c = 0; c < n; ++c)
+        for (std::size_t d = 0; d <= c; ++d) {
+          Vec D(n2, 0.0);
+          D[c * n + d] += 0.5;
+          D[d * n + c] += 0.5;
+          w = std::max(w, max_diff_strict(run(m, D, true, false, off).J, run(f, D, true, false, off).J));
+        }
+      INFO("omega " << omega << " tau " << tau << " largest error / tau " << w / tau);
+      if (tau >= 1e-8) CHECK(w > 0.0);
+      CHECK(w <= tau * (1.0 + 1e-9) + 1e-15);
+      worst = std::max(worst, w / tau);
+    }
+  MESSAGE("largest error of one integral / threshold: " << worst);
+}
+
+TEST_CASE("StoredJK mixed precision: J and K within the documented bound") {
+  // |J_mixed - J_full| <= tau sum |D| (every term of the sum rounded by at most tau), which is below the documented
+  // nbf^2 tau max(1, max|D|); against the exact integrals the documented bound holds for Mixed as for Full
+  std::mt19937_64 rng(5);
+  double worst_sharp = 0.0, worst_doc = 0.0;
+  ExecOptions off;
+  off.screening = Screening::off();
+  for (const Basis& orb : {load_basis(water_dimer_far(), "def2-svp"), load_basis(ammonia(), "cc-pvtz"),
+                           random_basis(rng, {{0, 3, 2}, {1, 2, 2}, {2, 2, 1}, {3, 1, 2}, {1, 1, 1}}, Angular::Cartesian, 1.5)}) {
+    const std::size_t n2 = orb.nbf() * orb.nbf();
+    const Vec Ds = random_density(orb, 3), Dn = random_density(orb, 4, false), D2 = cat(Ds, Dn);
+    const JKResult exact = build_jk(orb, Ds, true, true, off);
+    for (const double tau : {1e-14, 1e-12, 1e-10, 1e-8, 1e-6}) {
+      const StoredJK f = make(orb, prec(kFull, tau)), m = make(orb, prec(kMixed, tau));
+      INFO("nbf " << orb.nbf() << " tau " << tau);
+      double sum = 0.0;
+      for (double x : Ds) sum += std::fabs(x);
+      for (const bool screened : {false, true}) {
+        const ExecOptions o = screened ? prec(kMixed, tau) : off;
+        const JKResult a = run(f, Ds, true, true, o), b = run(m, Ds, true, true, o);
+        const double e = std::max(max_diff_strict(a.J, b.J), max_diff_strict(a.K, b.K));
+        const double round = 1e-14 * std::max(max_abs(a.J), max_abs(a.K));
+        CHECK(e <= tau * sum + round);
+        worst_sharp = std::max(worst_sharp, (e - round) / (tau * sum));
+        const double x = std::max(max_diff_strict(b.J, exact.J), max_diff_strict(b.K, exact.K));
+        CHECK(x <= bound(orb, tau, Ds) + round);
+        worst_doc = std::max(worst_doc, (x - round) / bound(orb, tau, Ds));
+        // one row kernel per part of a row against the per-run kernels (two densities): J is the same sum
+        ExecOptions ns = o;
+        ns.nonsymmetric_k = true;
+        const JKResult c = run(f, D2, true, true, ns), d = run(m, D2, true, true, ns);
+        double sum2 = 0.0;
+        for (std::size_t i = 0; i < n2; ++i) sum2 = std::max(sum2, std::max(std::fabs(D2[i]), std::fabs(D2[n2 + i])));
+        CHECK(max_diff_strict(c.J, d.J) <= tau * sum2 * static_cast<double>(n2) + round);
+        CHECK(max_diff_strict(c.K, d.K) <= tau * sum2 * static_cast<double>(n2) + round);
+      }
+    }
+  }
+  MESSAGE("largest J / K error over tau sum|D|: " << worst_sharp << "; against exact over the documented bound: " << worst_doc);
+}
+
+TEST_CASE("StoredJK mixed precision: bits independent of threads, storage form and buffer; sizes as reported") {
+  std::mt19937_64 rng(11);
+  // odd block sizes, blocks above 625 values (not compiled shapes), general contractions
+  const Basis rnd = random_basis(rng, {{0, 3, 2}, {1, 2, 2}, {2, 2, 1}, {3, 1, 2}, {0, 1, 1}, {1, 1, 1}}, Angular::Spherical, 2.0);
+  const Basis dimer = load_basis(water_dimer_far(), "def2-svp");
+  for (const Basis* orb : {&dimer, &rnd})
+    for (const double tau : {1e-13, 1e-10, 1e-7}) {
+      INFO("nbf " << orb->nbf() << " tau " << tau);
+      ExecOptions o1 = prec(kMixed, tau), o4 = o1;
+      o1.nthreads = 1;
+      o4.nthreads = 4;
+      const StoredJK a = make(*orb, o1), b = make(*orb, o4);
+      CHECK(a.bytes() == StoredJK::bytes_needed(*orb, o1));
+      std::string why;
+      CHECK(StoredJK::create(*orb, o1, a.bytes(), &why).has_value());
+      CHECK(!StoredJK::create(*orb, o1, a.bytes() - 1, &why).has_value());
+      const auto pa = temp_file("sjk_mixed_a"), pb = temp_file("sjk_mixed_b"), pc = temp_file("sjk_mixed_c"),
+                 pf = temp_file("sjk_mixed_f");
+      a.save(pa);
+      b.save(pb);
+      const auto bytes = slurp_file(pa);
+      CHECK(bytes == slurp_file(pb));
+      make(*orb, prec(kFull, tau)).save(pf);
+      const std::size_t full = std::filesystem::file_size(pf);
+      CHECK(bytes.size() < full);
+      const Vec D1 = random_density(*orb, 9), D2 = cat(D1, random_density(*orb, 10, false));
+      Vec dD = D1;
+      for (double& x : dD) x *= 1e-3;
+      const std::size_t blk = StoredJK::min_stream_buffer_bytes(*orb, o1);
+      CHECK(!StoredJK::open_streaming(pa, *orb, o1, blk - 1, &why).has_value());
+      for (const std::size_t buffer : {blk, blk + 12, 3 * blk, 2 * bytes.size()}) {
+        INFO("buffer " << buffer);
+        {
+          auto c = StoredJK::create_streaming(pc, *orb, o4, buffer, &why);
+          REQUIRE_MESSAGE(c.has_value(), why);
+          CHECK(slurp_file(pc) == bytes);
+          c->save(pb);  // a streaming object copies its file
+          CHECK(slurp_file(pb) == bytes);
+        }
+        auto l = StoredJK::load(pa, *orb, o1, a.bytes(), &why);
+        REQUIRE_MESSAGE(l.has_value(), why);
+        auto s = StoredJK::open_streaming(pa, *orb, o1, buffer, &why);
+        REQUIRE_MESSAGE(s.has_value(), why);
+        for (const Vec* D : {&D1, &D2, static_cast<const Vec*>(&dD)})
+          for (const bool nsk : {false, true}) {
+            ExecOptions c1 = o1, c4 = o4;
+            c1.nonsymmetric_k = c4.nonsymmetric_k = nsk;
+            const JKResult r = run(a, *D, true, true, c1);
+            for (const JKResult& x : {run(a, *D, true, true, c4), run(b, *D, true, true, c4), run(*l, *D, true, true, c4),
+                                      run(*s, *D, true, true, c1), run(*s, *D, true, true, c4)}) {
+              CHECK(bit_equal(r.J, x.J));
+              CHECK(bit_equal(r.K, x.K));
+            }
+            CHECK(s->peak_buffer_bytes() <= buffer);
+          }
+      }
+      for (const auto& p : {pa, pb, pc, pf}) std::filesystem::remove(p);
+    }
+}
+
+TEST_CASE("StoredJK mixed precision: no float blocks without screening or below 2^-120, same bits as full") {
+  const Basis orb = load_basis(water(), "def2-svp");
+  const Vec D = random_density(orb, 21);
+  ExecOptions off = opts();
+  off.screening = Screening::off();
+  for (ExecOptions o : {off, prec(kMixed, 1e-40)}) {
+    ExecOptions f = o;
+    f.stored_precision = kFull;
+    const JKResult a = run(make(orb, o), D, true, true, off), b = run(make(orb, f), D, true, true, off);
+    CHECK(bit_equal(a.J, b.J));
+    CHECK(bit_equal(a.K, b.K));
+  }
+  CHECK(StoredJK::bytes_needed(orb, off) == [&] { ExecOptions f = off; f.stored_precision = kFull; return StoredJK::bytes_needed(orb, f); }());
+}
+
+TEST_CASE("StoredJK file versions: precision mismatch and foreign versions rejected, version 1 read as full") {
+  const Basis orb = load_basis(water(), "def2-svp");
+  const ExecOptions full = prec(kFull, 1e-10), mixed = prec(kMixed, 1e-10);
+  const StoredJK f = make(orb, full), m = make(orb, mixed);
+  const auto pf = temp_file("sjk_v2_full"), pm = temp_file("sjk_v2_mixed"), p1 = temp_file("sjk_v1");
+  f.save(pf);
+  m.save(pm);
+  std::string why;
+  auto rejects = [&](const std::filesystem::path& p, const ExecOptions& o, const char* text) {
+    for (const bool stream : {false, true}) {
+      why.clear();
+      CHECK(!(stream ? StoredJK::open_streaming(p, orb, o, kBig, &why) : StoredJK::load(p, orb, o, kBig, &why)).has_value());
+      CHECK_MESSAGE(why.find(text) != std::string::npos, why);
+    }
+  };
+  rejects(pf, mixed, "stored precision differs");
+  rejects(pm, full, "stored precision differs");
+  // a version-1 file: the version-2 file of the full store without its precision field
+  std::vector<char> v = slurp_file(pf);
+  std::uint64_t nfp = 0;
+  std::memcpy(&nfp, v.data() + 24, 8);
+  const std::size_t field = 8 + 4 + 4 + 8 + 8 + static_cast<std::size_t>(nfp) + 8 + 8;  // up to and with the threshold
+  v.erase(v.begin() + static_cast<std::ptrdiff_t>(field), v.begin() + static_cast<std::ptrdiff_t>(field + 4));
+  const std::uint32_t one = 1;
+  std::memcpy(v.data() + 8, &one, 4);
+  std::uint64_t h = 0xcbf29ce484222325ULL;
+  std::size_t at = 0;
+  for (const std::size_t len : {std::size_t{8}, std::size_t{4}, std::size_t{4}, std::size_t{8}, std::size_t{8},
+                                static_cast<std::size_t>(nfp), std::size_t{8}, std::size_t{8}, v.size() - 8 - field}) {
+    h = mix_piece(h, v.data() + at, len);
+    at += len;
+  }
+  REQUIRE(at == v.size() - 8);
+  std::memcpy(v.data() + at, &h, 8);
+  auto write = [&](const std::vector<char>& x) {
+    std::ofstream o(p1, std::ios::binary | std::ios::trunc);
+    o.write(x.data(), static_cast<std::streamsize>(x.size()));
+  };
+  write(v);
+  const Vec D = random_density(orb, 33);
+  const JKResult want = run(f, D, true, true, full);
+  {
+    auto l = StoredJK::load(p1, orb, full, kBig, &why);
+    REQUIRE_MESSAGE(l.has_value(), why);
+    auto s = StoredJK::open_streaming(p1, orb, full, kBig, &why);
+    REQUIRE_MESSAGE(s.has_value(), why);
+    for (const JKResult& x : {run(*l, D, true, true, full), run(*s, D, true, true, full)}) {
+      CHECK(bit_equal(want.J, x.J));
+      CHECK(bit_equal(want.K, x.K));
+    }
+  }
+  rejects(p1, mixed, "version 1");
+  const std::uint32_t three = 3;
+  std::memcpy(v.data() + 8, &three, 4);
+  write(v);
+  rejects(p1, full, "format version differs");
+  rejects(p1, mixed, "format version differs");
+  for (const auto& p : {pf, pm, p1}) std::filesystem::remove(p);
 }
