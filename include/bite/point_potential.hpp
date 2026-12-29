@@ -45,7 +45,7 @@
 // (segments; for small products one fused multiply-add chain per element for the Hermite-to-AO product instead of
 // the BLAS) results differ from earlier versions by rounding only (about 1e-15 of the largest element; gradient up to
 // 1e-14). The baseline kernels (BITE_ISA=baseline) differ from the default AVX2 ones by rounding only: potentials up
-// to 7e-15, gradients up to 6e-14 of the largest element (review R29 of b5e16ce, shells up to l = 9).
+// to 7e-15, gradients up to 6e-14 of the largest element (review R29 of 251def4, shells up to l = 9).
 // MEMORY: contracted values with two segments hold the second segments' G rows in a per-call buffer (blocks x ndens
 // x nbf x 128 doubles, at most 64 MiB) outside ExecOptions::workspace_bytes_max.
 //

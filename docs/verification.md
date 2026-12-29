@@ -735,10 +735,10 @@ density and a random density (rigorous bound: below threshold x skipped quartets
 | 1e-8 | 1.0e-9 / 1.2e-9 | 9.8e-11 / 1.1e-10 |
 | 1e-6 | 1.7e-9 / 1.7e-9 | 1.3e-10 / 1.1e-10 |
 
-(Values after the K bound fix below, 67df46d.) Single skipped quartet (review R12): three s shells on atoms 0, 1, 2,
+(Values after the K bound fix below, 77b5c04.) Single skipped quartet (review R12): three s shells on atoms 0, 1, 2,
 D nonzero only in the (1, 2) block, so K[0][0] is reached only by the orbit of (s1 s0|s2 s0), whose members
 (s1 s0|s2 s0) and (s2 s0|s1 s0) both add D_12. The first K weight `S_ac + S_ad + S_bc + S_bd` counted it once: up to
-1.97 tau from one quartet. Since 67df46d the K weight is doubled when the bra and ket pairs share a shell; over 81
+1.97 tau from one quartet. Since 77b5c04 the K weight is doubled when the bra and ket pairs share a shell; over 81
 geometries and tau = 1.0001, 1.9999, 2.0001, 4.0001 x 2M the largest change of any J or K element is 0.98 tau
 (test case "one skipped quartet changes no element by more than the threshold").
 1, 3 and 4 threads and `buffer_bytes = 1` (one accumulation buffer at a time) give bit-identical results (omega 0 and
