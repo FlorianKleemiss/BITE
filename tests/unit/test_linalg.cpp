@@ -373,7 +373,7 @@ TEST_CASE("linalg: the AVX-512 clone of the built-in products has the bits of th
       }
     }
   }
-  {  // an Inf in B: the same NaN pattern in both, and no NaN outside the 8-column block of the Inf
+  {  // an Inf in B: the same NaN pattern in both; built-in kernels: no NaN outside the 8-column block of the Inf
     const int m = 9, n = 64;
     const std::size_t un = static_cast<std::size_t>(n);
     Vec U(un * un, 0.0), B(static_cast<std::size_t>(m) * un, 1.0);
@@ -386,10 +386,12 @@ TEST_CASE("linalg: the AVX-512 clone of the built-in products has the bits of th
     la::set_avx512_products(false);
     la::trmm_right_upper(m, n, U.data(), v3.data(), 1);
     CHECK(same(v4, v3));
+#if !(BITE_HAVE_MKL || BITE_HAVE_OPENBLAS || BITE_HAVE_ACCELERATE)  // a BLAS may spread it further (Accelerate does)
     bool finite = true;
     for (int r = 0; r < m; ++r)
       for (int j = 0; j < (r == 3 ? 8 : n); ++j) finite = finite && std::isfinite(v4[static_cast<std::size_t>(r) * un + static_cast<std::size_t>(j)]);
     CHECK(finite);
+#endif
   }
   for (const auto& s : {std::array<int, 3>{9, 17, 33}, std::array<int, 3>{130, 40, 257}, std::array<int, 3>{5, 2100, 20}}) {
     const int m = s[0], n = s[1], k = s[2];

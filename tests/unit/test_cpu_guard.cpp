@@ -27,8 +27,12 @@ TEST_CASE("cpu guard: this host has what the build was compiled for") {
 }
 
 TEST_CASE("cpu guard: names") {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
   CHECK(std::string(bite_isa_name(BITE_ISA_AVX2)) == "AVX2");
   CHECK(std::string(bite_isa_name(BITE_ISA_AVX512VNNI)) == "AVX512VNNI");
+#else  // no x86 feature table in the guard
+  CHECK(std::string(bite_isa_name(BITE_ISA_AVX2)) == "?");
+#endif
   CHECK(std::string(bite_isa_name(BITE_ISA_COUNT)) == "?");
 }
 
