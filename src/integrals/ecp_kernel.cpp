@@ -394,9 +394,9 @@ void set_point(double* t, std::size_t Gp, std::size_t nmp, std::size_t g, const 
 
 static_assert(kNw < Scratch::kAngFastN);
 #if defined(BITE_ISA_AVX2_TU)
-constexpr int kAngCopy = 2;  // Scratch::ang_copy of the AVX2 + FMA copy of this file (core/isa.hpp)
+[[maybe_unused]] constexpr int kAngCopy = 2;  // Scratch::ang_copy of the AVX2 + FMA copy of this file (core/isa.hpp)
 #else
-constexpr int kAngCopy = 1;
+[[maybe_unused]] constexpr int kAngCopy = 1;
 #endif
 const std::vector<double>& ang_table(Scratch& s, const Frame& F, int l, int D, int n) {
 #if BITE_ISA_DISPATCH || defined(BITE_ISA_AVX2_TU)

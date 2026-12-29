@@ -1032,7 +1032,7 @@ TEST_CASE("contract_point_potential_gradient with several factor pairs (issue #4
   for (int rep = 0; rep < 10; ++rep)
     for (std::size_t s = 0; s < b.nshell(); ++s)
       for (int d = 0; d < 3; ++d) pts.push_back(b.shell(s).center[d] + u(rng));
-  const std::size_t np = pts.size() / 3, m = np * n, ng = 3 * natom + 3 * np;
+  const std::size_t np = pts.size() / 3, ng = 3 * natom + 3 * np;
   const double scale[4] = {1.0, 1e-3, 0.2, 1e-6};
   std::vector<Vec> Ls, Rs;
   for (std::size_t s = 0; s < 4; ++s) {

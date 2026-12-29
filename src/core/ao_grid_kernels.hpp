@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "bite/grid.hpp"
+#include "core/portability.hpp"
 #include "drivers/parallel.hpp"
 #include "integrals/simd_exp.hpp"
 #include "math/cart2sph.hpp"
@@ -613,11 +614,21 @@ BITE_SIMD_INLINE void shell_ang_rt(int l, bool sph, vd x, vd y, vd z, const vd* 
   }
 }
 
+/// Deriv 4: shell_ang<4, L> and shell_ang_rt<4> as functions of their own, shared by both batch loops. Inlined into
+/// them, all variants (l, spherical / cartesian, separable or not) end up in one function, which took clang more than
+/// 10 minutes to compile; the call costs little against the 35 components of a shell. L < 0: any l.
+template <int L>
+BITE_NOINLINE void shell_ang_d4(int l, bool sph, const vd& x, const vd& y, const vd& z, const vd* R, int ncontr,
+                                vd* obuf, std::size_t nbf_out, std::size_t col, double asep) {
+  if constexpr (L >= 0) shell_ang<4, L>(sph, x, y, z, R, ncontr, obuf, nbf_out, col, asep);
+  else shell_ang_rt<4>(l, sph, x, y, z, R, ncontr, obuf, nbf_out, col);
+}
+
 // The values of one batch go to a [comp][column] buffer of vectors first and leave it row by row with
 // whole-vector stores (store_block). Reuse: the exponentials follow work.eplan / work.sreuse (plan_exp); without
 // it every primitive computes its own.
 template <int D, bool Reuse, class Buf>
-BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, std::size_t nsh, std::size_t nbf_out,
+BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* /*shells*/, std::size_t nsh, std::size_t nbf_out,
                                  std::size_t npts, const double* pts, double* out, Buf& work) {
   constexpr int nc = ao_ncomp(D);
   const bool sph = basis.angular() == Angular::Spherical;
@@ -724,15 +735,28 @@ BITE_SIMD_INLINE void batch_loop(const Basis& basis, const std::size_t* shells, 
       // angular polynomial, its derivatives, cart->sph and the output of every contraction
       vd* ob = obuf.data();
       const double asep = D >= 4 && sh.nprim == 1 ? sh.exps[0] : 0.0;  // deriv 4: separable form (shell_ang_d4sep)
-      switch (sh.l) {
-        case 0: shell_ang<D, 0>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
-        case 1: shell_ang<D, 1>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
-        case 2: shell_ang<D, 2>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
-        case 3: shell_ang<D, 3>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
-        case 4: shell_ang<D, 4>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
-        case 5: shell_ang<D, 5>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
-        case 6: shell_ang<D, 6>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
-        default: shell_ang_rt<D>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
+      if constexpr (D >= 4) {
+        switch (sh.l) {
+          case 0: shell_ang_d4<0>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 1: shell_ang_d4<1>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 2: shell_ang_d4<2>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 3: shell_ang_d4<3>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 4: shell_ang_d4<4>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 5: shell_ang_d4<5>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 6: shell_ang_d4<6>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          default: shell_ang_d4<-1>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+        }
+      } else {
+        switch (sh.l) {
+          case 0: shell_ang<D, 0>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 1: shell_ang<D, 1>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 2: shell_ang<D, 2>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 3: shell_ang<D, 3>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 4: shell_ang<D, 4>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 5: shell_ang<D, 5>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          case 6: shell_ang<D, 6>(sph, x, y, z, R, sh.ncontr, ob, nbf_out, col, asep); break;
+          default: shell_ang_rt<D>(sh.l, sph, x, y, z, R, sh.ncontr, ob, nbf_out, col); break;
+        }
       }
       static_assert(kLt == 6, "the switch above covers l = 0..kLt");
       col += static_cast<std::size_t>(sh.nfunc);
