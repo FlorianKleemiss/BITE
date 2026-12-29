@@ -37,13 +37,9 @@ struct StoredJK::Impl {
   explicit Impl(const Basis& b) : basis(b) {}
 
   std::size_t block(std::size_t p, std::size_t q) const { return (cum[p + 1] - cum[p]) * (cum[q + 1] - cum[q]); }
-  std::size_t max_block() const {
-    std::vector<std::uint64_t> pm(pairs.size() + 1, 0);  // pm[k] = max f_q over q < k (stored kets: a prefix)
-    for (std::size_t k = 0; k < pairs.size(); ++k) pm[k + 1] = std::max<std::uint64_t>(pm[k], cum[k + 1] - cum[k]);
-    std::size_t b = 0;
-    for (std::size_t p = 0; p < pairs.size(); ++p) b = std::max<std::size_t>(b, (cum[p + 1] - cum[p]) * pm[nq[p]]);
-    return b;
-  }
+  /// Doubles of the largest stored block. Defined in the baseline part of stored_jk.cpp: the AVX2 copy calls it, and an
+  /// inline definition gives the copy a weak symbol of its own when the compiler does not inline it (clang -O2).
+  std::size_t max_block() const;
   /// Whole blocks from (p, q) on in file order, before row pe, together at most cap doubles; advances
   /// (p, q) past them and returns their doubles. `out` (if given) receives the blocks.
   std::uint64_t take_blocks(std::size_t& p, std::size_t& q, std::size_t pe, std::uint64_t cap,

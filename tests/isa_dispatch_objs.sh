@@ -32,7 +32,7 @@ set -u
 #     and of the shared Impl structs (stored_jk_impl.hpp, two in point_potential_impl.hpp).
 #  3. Standard-library instantiations (vector, string, optional, unique_ptr, ...), unless they involve bite::ecpk
 #     (AngKey, see DENY). Their element types are baseline types; they carry no target attribute.
-ALLOW_ABI='^(DW\.ref\.__gxx_personality_v0|__clang_call_terminate)$'
+ALLOW_ABI='^(DW[.]ref[.]__gxx_personality_v0|__clang_call_terminate)$'
 ALLOW_BITE='^(guard variable for )?bite::((kernel|drv|la|detail|md)|(StoredJK|PointPotentialPlan|PointPotentialStore)::Impl)::'
 ALLOW_STD='^(void |[^ (]+ )?(std|__gnu_cxx)::'
 DENY='bite::ecpk::'

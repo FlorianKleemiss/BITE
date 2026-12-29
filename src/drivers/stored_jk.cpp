@@ -93,6 +93,14 @@ using std::uint64_t;
 // The AVX2 + FMA copy of this file (core/isa.hpp) compiles only the contraction (drv::sjk::contract and its helpers):
 // planning, computing, saving and loading the stored integrals stay baseline code.
 #if !defined(BITE_ISA_AVX2_TU)
+size_t StoredJK::Impl::max_block() const {
+  std::vector<uint64_t> pm(pairs.size() + 1, 0);  // pm[k] = max f_q over q < k (stored kets: a prefix)
+  for (size_t k = 0; k < pairs.size(); ++k) pm[k + 1] = std::max<uint64_t>(pm[k], cum[k + 1] - cum[k]);
+  size_t b = 0;
+  for (size_t p = 0; p < pairs.size(); ++p) b = std::max<size_t>(b, (cum[p + 1] - cum[p]) * pm[nq[p]]);
+  return b;
+}
+
 namespace {
 /// Doubles past the stored values that the row kernels may read (whole vectors of four; never used)
 constexpr size_t kValPad = 3;
