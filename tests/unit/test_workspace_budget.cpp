@@ -559,6 +559,58 @@ TEST_CASE("workspace_bytes_max: every driver runs at exactly the estimate on ran
   }
 }
 
+TEST_CASE("workspace_bytes_max: build_jk at exactly the estimate where the envelope hides the ket batches") {
+  // Segmented s / p shells next to generally contracted or long shells of the same l (RM1 F1): the envelope basis of the
+  // probe has none of the pairs kernel::coulomb_4c_tile takes, the call does.
+  std::vector<std::pair<std::string, Basis>> cases;
+  const auto diatomic = [](int Z, double r) {
+    return std::vector<Atom>{testing::detail::atom_ang(Z, 0, 0, 0), testing::detail::atom_ang(1, 0, 0, r)};
+  };
+  cases.emplace_back("CuH cc-pVDZ", testing::load_basis(diatomic(29, 1.46), "cc-pvdz"));
+  cases.emplace_back("HBr cc-pVTZ", testing::load_basis(diatomic(35, 1.41), "cc-pvtz"));
+  for (unsigned seed = 0; seed < 9; ++seed) {
+    std::mt19937_64 g(seed);
+    const auto u = [&](double a, double b) { return a + (b - a) * (static_cast<double>(g() >> 11) * 0x1p-53); };
+    const int lmax = static_cast<int>(seed % 3);
+    std::vector<Shell> sh;
+    for (int i = 0; i < 8; ++i) {
+      Shell x;
+      x.atom = i % 3;
+      x.l = static_cast<int>(g() % static_cast<unsigned>(lmax + 1));
+      x.ncontr = g() % 2 ? 1 : 1 + static_cast<int>(g() % 3);
+      const int np = g() % 4 == 0 ? 8 + static_cast<int>(g() % 5) : 1 + static_cast<int>(g() % 4);
+      for (int k = 0; k < np; ++k) x.exponents.push_back(std::exp(u(-2.0, 6.0)) * (1.0 + 1e-3 * k));
+      for (int k = 0; k < np * x.ncontr; ++k) x.coefficients.push_back(u(0.1, 1.0));
+      x.center = {1.5 * x.atom, 0.3 * x.atom, 0.0};
+      sh.push_back(std::move(x));
+    }
+    cases.emplace_back("random " + std::to_string(seed), Basis(std::move(sh), Angular::Spherical));
+  }
+  for (const auto& [name, b] : cases) {
+    CAPTURE(name);
+    const bool small = name[0] == 'r';  // the molecules are slow (up to 20 primitives): one call each, for two densities
+    const std::size_t n2 = b.nbf() * b.nbf();
+    for (std::size_t nd = small ? 1 : 2; nd <= 2; ++nd) {
+      const Vec D(nd * n2, 0.1);
+      Vec J(nd * n2), K(nd * n2), J1, K1;
+      for (int nt : small ? std::vector<int>{1, 3, 16} : std::vector<int>{16}) {
+        CAPTURE(nd);
+        CAPTURE(nt);
+        ExecOptions o;
+        o.nthreads = nt;
+        WorkspaceArgs a;
+        a.ndens = nd;
+        o.workspace_bytes_max = workspace_bytes(Workload::BuildJK, b, o, a);
+        if (small) CHECK_NOTHROW(build_jk(b, nd, D.data(), J.data(), nullptr, o));
+        CHECK_NOTHROW(build_jk(b, nd, D.data(), J.data(), K.data(), o));
+        if (nt == 1) J1 = J, K1 = K;
+        if (small) CHECK(same(J1, J));
+        if (small) CHECK(same(K1, K));
+      }
+    }
+  }
+}
+
 TEST_CASE("workspace_bytes_max: many atoms, densities, charges and ranks run at exactly the estimate (grown probes)") {
   // Counts beyond those of the probes. HS-CH2-CH2-OH with the sulfur last: the largest auxiliary shells sit on an atom that
   // the short lists below leave out.

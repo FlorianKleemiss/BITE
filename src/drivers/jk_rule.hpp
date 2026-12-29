@@ -22,6 +22,12 @@ inline constexpr std::size_t kJEngineMaxDensities = 1;
 /// the J-engine is not used (512 MiB; e.g. polyglycine-15 def2-SVP needs at most 2 M doubles per density).
 inline constexpr std::size_t kJEngineMaxHermite = std::size_t{1} << 26;
 
+/// Ket pairs per cache tile inside a chunk of build_jk, and the doubles per ket in the block buffer of its ket batches:
+/// the largest block kernel::coulomb_4c_tile writes (9 x 9, plus its slack of 3) rounded up to a cache line. A thread
+/// holds kJKTile * kJKTileBlock doubles of its arena for a whole chunk if the basis has a pair the kernel takes.
+inline constexpr std::size_t kJKTile = 32;
+inline constexpr std::size_t kJKTileBlock = 88;
+
 /// Number of Hermite functions of total angular momentum L: (L + 1)(L + 2)(L + 3) / 6.
 constexpr std::size_t jengine_nherm(int L) noexcept {
   const std::size_t l = static_cast<std::size_t>(L);

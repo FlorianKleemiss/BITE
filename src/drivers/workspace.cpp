@@ -9,7 +9,8 @@
 // of the thread state (drv::detail::ProbeRecord: arena peaks plus every buffer's capacity; one state for the whole
 // probe, so buffers of successive parallel regions add up as they do in a real call). Every shell tuple class of orb
 // occurs in the envelope basis with at least the primitives and contractions of any real tuple of that class, and the
-// sizes of the kernels' allocations grow with both, so the envelope's need bounds the real one. Screening is kept on
+// sizes of the kernels' allocations grow with both, so the envelope's need bounds the real one (exception: a kernel that
+// takes only segmented or short shells, see ket_batch_need). Screening is kept on
 // with a threshold of 1e-300 (the Schwarz passes run, nothing is skipped). The parts that grow with the size of orb
 // are added from the drivers' formulas (point potential: the transposed F and G of a point block; mo_eri: the
 // fourth-index scratch, slab and block; B tensor: the row block of the inverse-root transform). Buffers that grow with
@@ -416,6 +417,34 @@ void require_aux(const WorkspaceArgs& a, const char* what) {
 
 }  // namespace
 
+/// Arena of the ket batches of build_jk (kernel::coulomb_4c_tile), which the envelope can hide: it takes segmented
+/// spherical pairs with la + lb <= kTileMaxL, and in the envelope a generally contracted or a long shell of the same l
+/// makes these pairs go to coulomb_4c. A thread holds `held` for a whole chunk and allocates on top of it either what
+/// the envelope's calls need (coulomb_4c, J-engine) or `kernel`, so arena <= held + max(envelope arena, kernel). Both
+/// depend on the l of the two shells only. The number of primitives is no condition here: primitive screening can
+/// bring any pair below the kernel's limit.
+struct KetBatchNeed {
+  std::size_t held = 0, kernel = 0;
+};
+static KetBatchNeed ket_batch_need(const Basis& orb) {
+  std::array<bool, kernel::kTileMaxL + 1> seg{};  // l with a segmented shell
+  if (orb.angular() == Angular::Spherical)
+    for (std::size_t i = 0; i < orb.nshell(); ++i)
+      if (const ShellView s = orb.shell(i); s.l <= kernel::kTileMaxL && s.ncontr == 1) seg[static_cast<std::size_t>(s.l)] = true;
+  KetBatchNeed r;
+  int lk = -1;  // largest L of a pair
+  for (int la = 0; la <= kernel::kTileMaxL; ++la)
+    for (int lb = 0; la + lb <= kernel::kTileMaxL; ++lb)
+      if (seg[static_cast<std::size_t>(la)] && seg[static_cast<std::size_t>(lb)]) lk = std::max(lk, la + lb);
+  if (lk < 0) return r;
+  r.held = kJKTile * kJKTileBlock;
+  for (int la = 0; la <= kernel::kTileMaxL; ++la)
+    for (int lb = 0; la + lb <= kernel::kTileMaxL; ++lb)
+      if (seg[static_cast<std::size_t>(la)] && seg[static_cast<std::size_t>(lb)])
+        r.kernel = std::max(r.kernel, kernel::coulomb_4c_tile_workspace(la, lb, lk));  // grows with L_cd
+  return r;
+}
+
 ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, const WorkspaceArgs& a) {
   check_exec(opt, "bite::workspace_bytes");
   if (a.order < 0 || a.order > 4)
@@ -466,14 +495,22 @@ ThreadNeed thread_need(Workload what, const Basis& orb, const ExecOptions& opt, 
         const std::vector<double> D(nd * ne * ne, 1.0);
         std::vector<double> J(D.size()), K(D.size());
         // J + K (every quartet on the full path: with D = 1 no quartet is J-only) and, if the J-engine is possible,
-        // J alone (every quartet on the J-engine path). A real J + K call can use both paths on one thread: the
-        // vectors of both plus the larger arena peak.
+        // J alone (the quartets that the ket batches take do not reach the J-engine). The bound still holds: the
+        // J-engine vectors are sized over all kept pairs, batched or not, and a real pair that the batches refuse
+        // has an envelope pair of its class that they refuse too. Keep this if those vectors are ever sized by the
+        // refused pairs only. A real J + K call can use both paths on one thread: the vectors of both plus the
+        // larger arena peak.
         const ThreadNeed full = probe([&] { build_jk(env, nd, D.data(), J.data(), K.data(), o); });
         if (!je) return full;
         const ThreadNeed jeng = probe([&] { build_jk(env, nd, D.data(), J.data(), nullptr, o); });
         const std::size_t arena = std::max(full.arena, jeng.arena);
         return ThreadNeed{(full.total - full.arena) + (jeng.total - jeng.arena) + arena, arena};
       });
+      // The ket batches of orb. Where the envelope has such pairs too, `held` is counted twice (22.5 KB per thread).
+      const KetBatchNeed kb = ket_batch_need(orb);
+      const std::size_t arena = kb.held + std::max(t.arena, kb.kernel);
+      t.total += arena - t.arena;
+      t.arena = arena;
       // the Hermite densities of the J-engine, held once for the call (at most kJEngineMaxHermite, else not used)
       if (je) t.shared = nd * std::min(jengine_hermite_bound(orb), kJEngineMaxHermite / nd);
       return t;

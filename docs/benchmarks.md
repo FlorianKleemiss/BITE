@@ -30,7 +30,8 @@ Summarise either kind of run with `py -3 tools/overnight_summary.py <out dir> --
   `scf` and `eri4c` run only when named. `eri4c` (pinned, one thread) profiles `kernel::coulomb_4c` per class
   (la lb|lc ld): `eri4c classes <system>` samples the Schwarz-surviving quartets of decane, sucrose or gly15
   (def2-SVP / def2-TZVP) and prints per class the share, primitive quartets, ns per quartet and the share of the
-  kernel time; `eri4c highl` times random contracted classes up to l = 5 and some l = 6 ones. With
+  kernel time; `eri4c tiles <system>` draws the ket queues of `build_jk`'s ket batches (converged density), prints their
+  length distribution and times `coulomb_4c` against `coulomb_4c_tile` on them; `eri4c highl` times random contracted classes up to l = 5 and some l = 6 ones. With
   `BITE_BENCH_ERI4C_DUMP=<prefix>` every case writes its blocks, and `bench/eri4c_compare.py` compares the dumps of
   two builds (memcmp count, largest deviation relative to the block maximum).
 - Pinning: the single-thread suites are pinned to one logical CPU. `mt`, `contracted`, `scf` and the driver
@@ -3722,3 +3723,64 @@ Grid build against plan call at threads 1 / 3 / 16 and 1 / 2 / 12 densities (`sc
 bit-identical. The longer rows made construction exceed a cap equal to the `workspace_bytes` estimate (one s shell
 pair of 12 or more primitives, plan without stored pair data); the PointPotential estimate
 now has a bound over the shell classes that includes them (R14).
+
+## AKL003G / AKL006 / AKL008, 2026-12-29: ket batches in `build_jk`, `coulomb_4c_tile` (W53 M1, backlog row 47)
+
+Change: the full-path quartets of one bra row and one 32-ket tile whose two pairs have L <= 2 go to one
+`kernel::coulomb_4c_tile` call per ket L (SIMD lanes over the primitive pairs of all kets, bra side contracted first).
+Kernel alone (`bite_bench --suite eri4c --filter "eri4c tiles"`, K queues, warm, pinned, one run), `coulomb_4c` ->
+`coulomb_4c_tile`, ns per quartet: gly15 def2-SVP 525.5 -> 256.4 (0.488; mean queue 6.8 kets), sucrose def2-SVP 527.8 -> 268.1
+(0.508; 8.1), decane def2-TZVP 399.7 -> 200.1 (0.501; 8.3).
+
+`build_jk conv`, `ab.sh` rounds on shared nodes, old = 5130ed7, new / old with 95 % interval, n = 10 unless noted:
+
+| case | K | J + K | dJ + dK | J |
+|---|---|---|---|---|
+| gly15 def2-SVP, 1 thread | 0.706 [0.680, 0.732] | 0.818 [0.790, 0.848] (n = 11) | - | - |
+| sucrose def2-SVP, 1 thread | 0.707 [0.675, 0.741] | 0.710 [0.697, 0.723] | - | - |
+| decane def2-TZVP, 1 thread | 0.827 [0.815, 0.839] | - | - | - |
+| gly15 def2-SVP, 16 threads | 0.687 [0.673, 0.701] | 0.795 [0.785, 0.806] | 0.877 [0.866, 0.889] | 1.007 [1.003, 1.010] |
+| sucrose def2-SVP, 16 threads | 0.700 [0.691, 0.708] | 0.717 [0.714, 0.721] | 0.754 [0.751, 0.757] | 1.001 [0.993, 1.009] |
+| decane def2-TZVP, 16 threads | 0.834 [0.818, 0.850] | 0.831 [0.823, 0.839] | 0.851 [0.833, 0.870] | 0.999 [0.994, 1.003] |
+
+J alone runs in the J-engine, which this change does not touch. Values: J / K differ from 5130ed7 by at most 4.1e-15 of the
+largest element (decane def2-TZVP dJ; not bit-identical); hashes equal at 1 / 3 / 16 / 48 threads (sucrose, all four modes; gly15 and
+decane def2-TZVP at 3 / 16 / 48, with the 1-thread K and gly15 J + K hashes from the A/B runs). Compile time of the new source: 4.5 s (clang), 6 s (GCC 11).
+
+## AKL006 / AKL011 (shared), 2026-12-29: J-only quartets after the ket batches (review RM1 F2, backlog rows 43 and 47)
+
+With the ket batches a J-only quartet of two segmented L <= 2 pairs is cheaper through `coulomb_4c_tile` and a J update than
+through the J-engine; with the other pairs the J-engine still wins. No threshold on a share separates the two (def2-SVP J alone
+was 1.02-1.22 times slower with the engine than without, cc-pVDZ 2.1-2.2 times, def2-TZVP 0.56-0.72, def2-QZVPPD
+0.31-0.35). The rule is now per quartet and depends on its two pairs only: both taken by the ket batches -> batch with a J update alone,
+else J-engine. Below: this rule against the engine for every J-only quartet ("engine", J alone before) and against no engine
+("off"), ratio of times with 95 % interval, `build_jk` with converged densities at threshold 1e-12, variants alternating
+inside one process, n = 10 to 12 unless noted. J + K and dJ + dK: "split" = the same rule for the quartets below the K bound, "off" = every quartet
+on the full path; share = the J-only share of the work that `kJengMinShare` tests.
+
+| case | threads | J: rule / engine | J: rule / off | J + K: share; split / off | dJ + dK: share; split / off |
+|---|---|---|---|---|---|
+| gly15/def2-SVP | 1 | 0.748 [0.733, 0.763] | 0.817 [0.807, 0.827] | 0.4070; 0.953 [0.925, 0.981] | 0.6404; 0.892 [0.881, 0.903] |
+| gly15/def2-SVP | 16 | 0.775 [0.759, 0.791] | 0.788 [0.770, 0.806] | 0.4070; 0.915 [0.894, 0.937] | 0.6404; 0.864 [0.844, 0.885] |
+| sucrose/def2-SVP | 1 | 0.800 [0.792, 0.808] | 0.819 [0.807, 0.832] | 0.0362; 1.058 [0.992, 1.129] | 0.0994; 1.051 [1.038, 1.064] |
+| sucrose/def2-SVP | 16 | 0.825 [0.802, 0.848] | 0.836 [0.813, 0.859] | 0.0362; 1.025 [0.997, 1.053] | 0.0994; 1.049 [1.026, 1.071] |
+| sucrose/def2-TZVP | 1 | 0.898 [0.851, 0.947] | 0.504 [0.479, 0.530] | 0.0373; 1.006 [0.931, 1.088] | 0.0993; 0.994 [0.962, 1.028] |
+| sucrose/def2-TZVP | 16 | 0.898 [0.879, 0.918] | 0.539 [0.530, 0.548] | 0.0373; 1.021 [1.003, 1.040] | 0.0993; 1.007 [1.003, 1.010] |
+| decane/def2-SVP | 1 | 0.747 [0.737, 0.758] | 0.891 [0.880, 0.902] | 0.0229; 1.019 [1.003, 1.036] | 0.0614; 1.034 [1.010, 1.059] |
+| decane/def2-SVP | 16 | 0.743 [0.723, 0.765] | 0.909 [0.891, 0.928] | 0.0229; 1.032 [1.021, 1.043] | 0.0614; 1.065 [1.029, 1.102] |
+| decane/def2-TZVP | 1 | 0.891 [0.889, 0.893] | 0.642 [0.637, 0.648] | 0.0254; 1.011 [1.003, 1.020] | 0.0564; 1.024 [1.022, 1.027] |
+| decane/def2-TZVP | 16 | 0.908 [0.876, 0.941] | 0.630 [0.606, 0.656] | 0.0254; 0.994 [0.971, 1.016] | 0.0564; 1.027 [0.995, 1.059] |
+| alanine/def2-TZVP | 1 | 0.892 [0.874, 0.910] | 0.580 [0.570, 0.590] | 0.0099; 1.007 [0.999, 1.014] | 0.0268; 1.015 [1.002, 1.028] |
+| alanine/def2-TZVP | 16 | 0.890 [0.844, 0.939] | 0.583 [0.562, 0.606] | 0.0099; 1.004 [0.944, 1.069] | 0.0268; 1.011 [0.997, 1.024] |
+| alanine/def2-qzvppd | 1 | 0.884 [0.763, 1.023] | 0.311 [0.284, 0.340] | 0.0135; 0.984 [0.969, 0.999] | 0.0495; 0.985 [0.969, 1.002] |
+| alanine/def2-qzvppd | 16 | 0.974 [0.955, 0.993] | 0.319 [0.312, 0.326] | 0.0135; 1.011 [0.977, 1.046] | 0.0495; 0.988 [0.981, 0.996] |
+| decane/cc-pvdz | 1 | 0.454 [0.444, 0.465] | 0.998 [0.985, 1.012] | 0.0105; 1.002 [0.989, 1.015] | 0.0444; 1.016 [1.004, 1.028] |
+| decane/cc-pvdz | 16 | 0.479 [0.457, 0.501] | 1.005 [0.963, 1.048] | 0.0105; 1.035 [0.994, 1.078] | 0.0444; 1.009 [0.989, 1.028] |
+| C33H68/def2-SVP | 1 | 0.715 [0.631, 0.810] | 0.847 [0.806, 0.891] | 0.1935; 1.020 [0.994, 1.047] | 0.4276; 0.988 [0.963, 1.013] |
+| C33H68/def2-SVP | 16 | 0.729 [0.704, 0.755] | 0.887 [0.845, 0.931] | 0.1935; 1.035 [1.005, 1.066] | 0.4276; 1.007 [0.974, 1.041] |
+
+J alone: the rule is the fastest of the three in every case, or equal within 1 % (cc-pVDZ against off). J + K: up to a share of 0.19 the
+split gains nothing or loses up to 7 %, from 0.41 on it gains up to 14 % or is equal, so `kJengMinShare` stays 0.3 and in every case the
+choice made is within 2 % of the better one (the mean ratio of the def2-QZVPPD row, 1 thread, has the
+other sign by 1.6 %, inside its interval). Hashes of J and K agree between 1 and 16 threads for each variant, and K of the split
+equals K with the engine for all J-only quartets.
