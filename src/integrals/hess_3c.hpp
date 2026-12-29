@@ -94,10 +94,12 @@ struct ContractedHessBra {
   const double* DE = nullptr;
   const double* DEA = nullptr;
   const double* DEAA = nullptr;
+  const double* DEBB = nullptr;  ///< as DEAA for B (contract_hess_bra with need_bb), else null
 };
 /// base: make_shell_pair_data(a, b, ...) (E not needed); w: [base.nrows] weights in its row order. Arrays in ws.
+/// need_bb: also DEBB. A copy of the result with DEAA = DEBB makes the contracted kernels return d^2 / dB^2 as aa.
 ContractedHessBra contract_hess_bra(const ShellPairData& base, const ShellView& a, const ShellView& b, const double* w,
-                                    Workspace& ws);
+                                    Workspace& ws, bool need_bb = false);
 /// Adds sum_{r, f} w[r] cvec[f] d^2 (ab|c)[r][f] for the centre pairs AA (aa[6], kHessComp), AC (ac[3 x + y], x on A,
 /// y on C) and CC (cc[6]). cvec: [ncontr x nf] of c.
 void coulomb_3c_hess_contracted(const ContractedHessBra& cb, const ShellPairData& c, const double* cvec, double omega,

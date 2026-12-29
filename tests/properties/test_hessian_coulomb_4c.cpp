@@ -311,6 +311,38 @@ TEST_CASE("contract_coulomb_4c_hess equals contract_coulomb_4c_deriv / deriv2 on
   }
 }
 
+TEST_CASE("coulomb_4c_hessian: (aa|ab) quartets on two atoms against a __float128 reference (W53 Q50)") {
+  // one raw s function each: a (exponent 1e5) on atom 0, b (0.003) on atom 1; J = (aa|ab), K from D_aa and D_ab.
+  // Deriving the atom block from the same-atom blocks loses 2.6e-10 relative. Reference: analytic
+  // McMurchie-Davidson second derivatives in __float128.
+  auto shell = [](double e, int atom, std::array<double, 3> x) {
+    Shell s;
+    s.l = 0;
+    s.atom = atom;
+    s.center = x;
+    s.exponents = {e};
+    s.coefficients = {1.0};
+    return s;
+  };
+  const Basis orb({shell(0.003, 1, {0.4, -0.3, 1.6}), shell(1e5, 0, {0.0, 0.0, 0.0})}, Angular::Cartesian,
+                  Normalization::Raw);
+  const std::vector<double> Da = {0.0, 0.0, 0.0, 1.0}, Db = {0.0, 1.0, 1.0, 0.0};
+  const std::vector<double> cj = {0.5}, ck = {-0.25};
+  const double ref[9] = {-9.49198533181187140e-15, -6.84079644387208129e-18, 3.64842477006511064e-17,
+                         -6.84079644387208129e-18, -9.49597579640412991e-15, -2.73631857754883252e-17,
+                         3.64842477006511064e-17,  -2.73631857754883252e-17, -9.35516940293442948e-15};
+  ExecOptions o;
+  o.screening = Screening::off();
+  const auto H = coulomb_4c_hessian(orb, Da, Db, cj, ck, o);
+  REQUIRE(H.size() == 36);
+  for (int x = 0; x < 3; ++x)
+    for (int y = 0; y < 3; ++y) {
+      CAPTURE(x);
+      CAPTURE(y);
+      CHECK(std::fabs(H[static_cast<std::size_t>(6 * x + y)] - ref[3 * x + y]) <= 1e-12 * 9.5e-15);
+    }
+}
+
 TEST_CASE("make_hess_pair kHessNeedR2: the rigid-shift view equals AA + AB + BA + BB of the same pair") {
   // every ordered shell pair of the synthetic l <= 3 basis (pairs on one atom, on two atoms and on two atoms at one
   // point), both layouts: r2_xy = AA_xy + AB_xy + AB_yx + BB_xy per primitive pair, Hermite index and row, up to the

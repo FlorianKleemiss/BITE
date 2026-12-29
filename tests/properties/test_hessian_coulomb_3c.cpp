@@ -216,6 +216,38 @@ TEST_CASE("coulomb_3c_hessian: synthetic contracted orb l <= 4, aux l <= 8, coin
   }
 }
 
+TEST_CASE("coulomb_3c_hessian: (ab|a) triple on two atoms against a __float128 reference (W53 Q50)") {
+  // one raw s function each: a (exponent 1e5) and the auxiliary function (1e5) on atom 0, b (0.003) on atom 1,
+  // D_ab = 1. H[0][0] is tiny against the same-atom blocks of a and c: deriving it loses ~9 digits (2.3e-9 relative).
+  // Reference: analytic McMurchie-Davidson second derivatives in __float128.
+  auto shell = [](double e, int atom, std::array<double, 3> x) {
+    Shell s;
+    s.l = 0;
+    s.atom = atom;
+    s.center = x;
+    s.exponents = {e};
+    s.coefficients = {1.0};
+    return s;
+  };
+  const std::array<double, 3> pa{0.0, 0.0, 0.0}, pb{0.4, -0.3, 1.6};
+  const Basis orb({shell(0.003, 1, pb), shell(1e5, 0, pa)}, Angular::Cartesian, Normalization::Raw);
+  const Basis aux({shell(1e5, 0, pa)}, Angular::Cartesian, Normalization::Raw);
+  const std::vector<double> D = {0.0, 0.0, 1.0, 0.0}, c = {1.0};
+  const double ref[9] = {-4.65010412248165916e-14, -3.35129212484434225e-17, 1.78735579991698278e-16,
+                         -3.35129212484434225e-17, -4.65205904288781857e-14, -1.34051684993773690e-16,
+                         1.78735579991698278e-16,  -1.34051684993773690e-16, -4.58307827998477213e-14};
+  ExecOptions o;
+  o.screening = Screening::off();
+  const auto H = coulomb_3c_hessian(orb, aux, D, c, o);
+  REQUIRE(H.size() == 36);
+  for (int x = 0; x < 3; ++x)
+    for (int y = 0; y < 3; ++y) {
+      CAPTURE(x);
+      CAPTURE(y);
+      CHECK(std::fabs(H[static_cast<std::size_t>(6 * x + y)] - ref[3 * x + y]) <= 1e-12 * 4.7e-14);
+    }
+}
+
 TEST_CASE("coulomb_3c_hessian: bit-identical for 1, 3 and 8 threads; overloads; symmetry; invariance") {
   const auto atoms = benzene();
   for (const Angular ang : {Angular::Spherical, Angular::Cartesian}) {

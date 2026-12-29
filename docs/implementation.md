@@ -1449,11 +1449,12 @@ and the triple is skipped if $B_{abP} < \tau$ ($w$: symmetrised density of the p
 
 **Code.** Per auxiliary shell the three factors $Q_P|c|_1$, $2Q^d_P|c|_1$, $Q^{dd}_P|c|_1$ and their maxima over all shells are formed once; per orbital shell the envelopes of the shell and of its $P_{\pm}$, $P_{++}$, $P_{+-}$, $P_{--}$ shells. A pair is dropped before its bra is built when the bound with the three maxima is below $\tau$ (every per-triple test would skip, so the decisions are those of the per-triple test):
 
-Source: `src/drivers/hessians_3c.cpp` lines 187–203
+Source: `src/drivers/hessians_3c.cpp` lines 196–217
 ```cpp
           // symmetrised density weights of the pair block; an all-zero block contributes nothing
           const double wsum = pair_weights(i, j, st, st.w);
           if (wsum == 0.0) continue;
+          if (cc) cc->visited += A == B ? nx - nx_atom[static_cast<size_t>(A)] : nx;
           PairQ q{0.0, 0.0, 0.0};
           if (tau > 0.0) {
             q = pair_q(i, j);
@@ -1462,7 +1463,12 @@ Source: `src/drivers/hessians_3c.cpp` lines 187–203
           kernel::Workspace::Scope scope(st.pair_ws);
           const kernel::ShellPairData base =
               kernel::make_shell_pair_data(sa, sb, ang, st.pair_ws, kernel::kPairThreshold, false);
-          const kernel::ContractedHessBra cb = kernel::contract_hess_bra(base, sa, sb, st.w.data(), st.pair_ws);
+          // a, c on atom A and b elsewhere needs d^2 / dB^2 (kLoneBExponent)
+          const bool tight = A != B && std::max(detail::max_exponent(sa), xmax[static_cast<size_t>(A)]) > detail::kLoneBExponent;
+          const kernel::ContractedHessBra cb =
+              kernel::contract_hess_bra(base, sa, sb, st.w.data(), st.pair_ws, tight);
+          kernel::ContractedHessBra cb_b = cb;
+          cb_b.DEAA = cb.DEBB;
           for (size_t k = 0; k < nx; ++k) {
             const int C = vx[k].atom;
             if (A == B && B == C) continue;  // all centres on one atom: zero by translational invariance
@@ -1474,6 +1480,8 @@ The accumulator's fixed chunks (section 6) are cut by the row costs; with screen
 **Error.** Rigorous up to rounding and underflow (section 5.4): below $\tau$ per skipped triple and Hessian element; the Hessian changes by at most (skipped triples) $\times\,\tau$. Measured (`tests/properties/test_hessian_3c_screening.cpp`): butane def2-SVP + jkfit, core density, random $c$, spherical / cartesian, $\omega$ = 0 / $-0.3$: 0.5 % / 1.1 % / 3.1 % / 8.5 % of the triples skipped at $\tau$ = 1e-14 / 1e-10 / 1e-7 / 1e-4, max $|H - H_{\text{off}}|$ = 0.002 to 1.9 $\tau$ (max $|H|$ 21 to 57); single random triples (shells $l \le 4$ / auxiliary $l \le 6$, three atoms or the pair on one atom, $\omega$ = 0, $\pm 0.3$): max $|H|/B_{abP}$ between 5e-21 and 1.9e-5 (far, tight shells make the envelope and Schwarz bounds loose). Decane / eicosane def2-SVP + def2-universal-jkfit at the default $10^{-14}$ (core density, fitted $c$): 19.8 % / 49.5 % of the triples skipped, max $|H - H_{\text{off}}|$ = 1.4e-14 / 4.1e-13 against max $|H|$ = 73 / 97; for eicosane the summation order alone (chunks cut by the screened cost model, $\tau = 10^{-300}$) gives 4.2e-13. Random $D$ and $c$ on decane: 14.2 %, 1.4e-14.
 
 **Cost.** Per auxiliary shell up to six one-centre $(P|P)$-type evaluations, per orbital shell six envelopes, per pair seven envelope Schwarz bounds (twice: cost pass and main loop), all negligible against the triples.
+
+**Two atoms (W53 Q50).** A triple or quartet with all centres but one on one atom has $H = X \bigl(\begin{smallmatrix}1 & -1\\ -1 & 1\end{smallmatrix}\bigr)$ with $X$ the second derivative of the lone centre. The 3c drivers (all three forms) and `coulomb_4c_hessian` take $X$ directly and derive no block: the same-atom blocks of the other centres are of size exponent times integral and cancel only in exact arithmetic (before: up to 1.3e-12 $E_h/a_0^2$ in the RI-J Hessian of Br$_2$ def2-SVP, up to 3e-8 relative in random cases). For $(\mu\nu|P)$ with $\mu$ and $P$ on one atom, $X$ is $\partial^2_{BB}$ of the pair, built next to the A blocks (`contract_hess_bra` `need_bb` / `kHessNeedBB`) and passed to the unchanged kernels as their AA block. It is built only if shell $\mu$ or an auxiliary shell of that atom has an exponent above 100 (`kLoneBExponent`); below that the block is derived by invariance, whose rounding is then negligible.
 
 **General weights (BITE #50: `coulomb_3c_hessian_general`, `src/drivers/hessians_3c_general.cpp`).** The RI-K term $\sum \Gamma^P_{\mu\nu}\,\partial^2(\mu\nu|P)$ with $\Gamma^P_{\mu\nu} = \sum_{ij} C_{\mu i} C_{\nu j} d^P_{ij}$ does not factorise into $D_{\mu\nu} c_P$; through the factorised driver it takes $n_\mathrm{occ}(n_\mathrm{occ}+1)/2$ calls. The general driver keeps the work items, the accumulator, the one-atom skip and the translational-invariance blocks of the factorised one. The weight can no longer be folded into the bra once per pair, so per pair it forms the symmetrised block $W_{rP}$ ($\Gamma^P_{\mu\nu} + \Gamma^P_{\nu\mu}$ off the diagonal, $r$ the pair row) over every $P$ once and builds the uncontracted views of the pair (`make_hess_pair`: $\partial_A$, $\partial^2_{AA}$ and the plain E); per auxiliary shell `kernel::coulomb_3c_hess_general` evaluates R once per bra primitive pair, gathers the ket per auxiliary function $f$ into $W2_{fh}$, forms $V_{hr} = \sum_f W_{rf} W2_{fh}$ and contracts it with the views as the contracted kernel does with its single bra (AA: $E^{AA}\cdot V$, AC: $-E^A_x\cdot V[h + e_y]$, CC: $E\cdot V[h + e_x + e_y]$, now also summed over $r$). Per triple and bra primitive pair that is $n_r n_f n_h(L+2)$ multiply-adds for V and $n_r(6 n_h(L+2) + 9 n_h(L+1) + 6 n_h(L))$ for the products, against $6 n_h(L+2) + 9 n_h(L+1) + 6 n_h(L)$ in the factorised kernel: one call costs about 6.6 factorised calls on (H2O)6 def2-SVP / def2-universal-jkfit.
 

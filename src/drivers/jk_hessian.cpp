@@ -434,6 +434,9 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
       S[1] = 3;
       ns_ = 2;
       atk = at[0];
+      // three centres on one atom: two atoms only, the block of the lone centre is the whole answer (W53 Q50)
+      if (at[2] == atk) S[0] = 3, ns_ = 1;
+      if (at[3] == atk) ns_ = 1;
     } else if (ket1) {  // bra second derivatives; the ket (one atom) by invariance
       const Hess4cBlock b{&ab.d2, 21, &cd.base, 1, v21, true, true};
       kernel::contract_coulomb_4c_hess(ab.base, cd.base, opt.omega, st.ws, W, &b, 1);
@@ -442,6 +445,8 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
       S[1] = 1;
       ns_ = 2;
       atk = at[2];
+      if (at[0] == atk) S[0] = 1, ns_ = 1;  // as above (W53 Q50)
+      if (at[1] == atk) ns_ = 1;
     } else {  // A, B, C computed; D by invariance
       double v18[18], v6[6];
       const Hess4cBlock b[3] = {{&ab.d2, 21, &cd.base, 1, v21, true, true},

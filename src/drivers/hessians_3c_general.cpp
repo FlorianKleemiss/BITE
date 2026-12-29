@@ -240,6 +240,11 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
     nx_atom.assign(static_cast<size_t>(natom), 0);
     for (size_t k = 0; k < nx; ++k) ++nx_atom[static_cast<size_t>(vx[k].atom)];
   }
+  std::vector<double> xmax(static_cast<size_t>(natom), 0.0);  // largest auxiliary exponent per atom
+  for (size_t k = 0; k < nx; ++k) {
+    double& m = xmax[static_cast<size_t>(vx[k].atom)];
+    m = std::max(m, detail::max_exponent(vx[k]));
+  }
   drv::HessianAccumulator acc(natom, cost);
   std::vector<detail::Hess3cCount> cnt(count ? acc.nchunk() : 0);
   if (acc.nchunk() > 0 && nx > 0) {
@@ -261,8 +266,12 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
           if (tau > 0.0 && !any_triple_kept(i, j, q, st.w)) continue;
           const size_t nr = static_cast<size_t>(sa.nfunc) * static_cast<size_t>(sb.nfunc);
           kernel::Workspace::Scope scope(st.pair_ws);
-          const kernel::HessPair hp =
-              kernel::make_hess_pair(sa, sb, ang, kernel::kHessNeedA | kernel::kHessNeedAA, st.pair_ws);
+          // a, c on atom A and b elsewhere needs d^2 / dB^2 (kLoneBExponent)
+          const bool tight = A != B && std::max(detail::max_exponent(sa), xmax[static_cast<size_t>(A)]) > detail::kLoneBExponent;
+          const kernel::HessPair hp = kernel::make_hess_pair(
+              sa, sb, ang, kernel::kHessNeedA | kernel::kHessNeedAA | (tight ? kernel::kHessNeedBB : 0u), st.pair_ws);
+          kernel::HessPair hp_b = hp;  // with daa = dbb the kernel returns d^2 / dB^2 as aa
+          hp_b.daa = hp.dbb;
           for (size_t k = 0; k < nx; ++k) {
             const int C = vx[k].atom;
             if (A == B && B == C) continue;  // all centres on one atom: zero by translational invariance
@@ -278,7 +287,20 @@ void coulomb_3c_hessian_general_impl(const Basis& orb, const Basis& aux, const G
               for (size_t f = 0; f < ncol; ++f) st.blk[f * nr + r] = w[f];
             }
             double aa[6] = {0, 0, 0, 0, 0, 0}, ac[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, cc6[6] = {0, 0, 0, 0, 0, 0};
-            kernel::coulomb_3c_hess_general(hp, one[k], st.blk.data(), opt.omega, st.ws, aa, ac, cc6);
+            const bool lone_b = tight && C == A;
+            kernel::coulomb_3c_hess_general(lone_b ? hp_b : hp, one[k], st.blk.data(), opt.omega, st.ws, aa, ac, cc6);
+            if (A == B) {  // two atoms: the lone centre's own block (detail::add_two_atoms)
+              detail::add_two_atoms(acc, slot, C, A, cc6);
+              continue;
+            }
+            if (B == C) {
+              detail::add_two_atoms(acc, slot, A, B, aa);
+              continue;
+            }
+            if (lone_b) {  // aa is d^2 / dB^2
+              detail::add_two_atoms(acc, slot, B, A, aa);
+              continue;
+            }
             const double AA[9] = {aa[0], aa[1], aa[2], aa[1], aa[3], aa[4], aa[2], aa[4], aa[5]};
             const double CC[9] = {cc6[0], cc6[1], cc6[2], cc6[1], cc6[3], cc6[4], cc6[2], cc6[4], cc6[5]};
             double AB[9], BC[9], BB[9];

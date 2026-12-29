@@ -393,17 +393,19 @@ HessPair make_hess_pair(const ShellView& a, const ShellView& b, Angular ang, uns
 }
 
 ContractedHessBra contract_hess_bra(const ShellPairData& B, const ShellView& a, const ShellView& b, const double* w,
-                                    Workspace& ws) {
+                                    Workspace& ws, bool need_bb) {
   check_shell(a);
   check_shell(b);
   const int la = a.l, lb = b.l, L = la + lb, npp = B.nprim;
   const int nh0 = md::nherm(L), nh1 = md::nherm(L + 1), nh2 = md::nherm(L + 2);
   const std::size_t n0 = sz(npp) * sz(nh0), n1 = 3 * sz(npp) * sz(nh1), n2 = 6 * sz(npp) * sz(nh2);
-  double* DE = ws.alloc(n0 + n1 + n2 + 1);
+  const std::size_t n3 = need_bb ? n2 : 0;
+  double* DE = ws.alloc(n0 + n1 + n2 + n3 + 1);
   double* DEA = DE + n0;
   double* DEAA = DEA + n1;
-  std::memset(DE, 0, (n0 + n1 + n2) * sizeof(double));
-  ContractedHessBra cb{&B, DE, DEA, DEAA};
+  double* DEBB = DEAA + n2;
+  std::memset(DE, 0, (n0 + n1 + n2 + n3) * sizeof(double));
+  ContractedHessBra cb{&B, DE, DEA, DEAA, need_bb ? DEBB : nullptr};
   if (npp == 0) return cb;
   const int kca = a.ncontr, kcb = b.ncontr, nfa = B.nfa, nfb = B.nfb, nca = ncart(la), ncb = ncart(lb);
   const std::size_t ncc = sz(nca) * sz(ncb);
@@ -420,7 +422,8 @@ ContractedHessBra contract_hess_bra(const ShellPairData& B, const ShellView& a, 
   double* wk = ws.alloc(ncc);
   double* escr = nullptr;
   Tables tb = make_tables(la, lb, ws, escr);
-  const unsigned km = (1u << kP) | (1u << kA) | (1u << kAA);
+  const unsigned km = (1u << kP) | (1u << kA) | (1u << kAA) | (need_bb ? (1u << kB) | (1u << kBB) : 0u);
+  const CompSet& sBB = kSets[kSetBB];
   const CompSet& sA = kSets[kSetA];
   const CompSet& sAA = kSets[kSetAA];
   const CompSet& sP = kSets[kSetP];
@@ -455,6 +458,9 @@ ContractedHessBra contract_hess_bra(const ShellPairData& B, const ShellView& a, 
         acc_component(tb, sP, 0, pa, pb, L, wv, de, 1);
         for (int x = 0; x < 3; ++x) acc_component(tb, sA, x, pa, pb, L + 1, wv, dea + x, 3);
         for (int e = 0; e < 6; ++e) acc_component(tb, sAA, e, pa, pb, L + 2, wv, deaa + e, 6);
+        if (need_bb)
+          for (int e = 0; e < 6; ++e)
+            acc_component(tb, sBB, e, pa, pb, L + 2, wv, DEBB + sz(k) * sz(nh2) * 6 + e, 6);
       }
     }
   }
