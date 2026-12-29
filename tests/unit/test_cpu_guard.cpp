@@ -41,8 +41,9 @@ int run_self(const char* hide, std::string& out) {
   const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   REQUIRE(n > 0);
   exe[n] = 0;
-  const std::string cmd = std::string(hide ? std::string("BITE_CPU_GUARD_TEST_HIDE=") + hide + " " : "") + "\"" + exe +
-                          "\" --version 2>&1";
+  // exec: otherwise dash (sh on Debian/Ubuntu) adds its own line "Aborted" to the output
+  const std::string cmd = std::string("exec env ") + (hide ? std::string("BITE_CPU_GUARD_TEST_HIDE=") + hide + " " : "") +
+                          "\"" + exe + "\" --version 2>&1";
   FILE* p = popen(cmd.c_str(), "r");
   REQUIRE(p != nullptr);
   char buf[256];
