@@ -356,6 +356,53 @@ TEST_CASE("make_hess_pair kHessNeedR2: the rigid-shift view equals AA + AB + BA 
     }
 }
 
+TEST_CASE("make_hess_pair exponent disparity (W52 Q47): AA + AB + BA + BB of a tight / diffuse pair equals r2") {
+  // the derivative factors of the tight centre are built from the diffuse one (hess_bra.cpp, kHessDisparity), so that
+  // the sum of the four blocks, which is the rigid shift r2 (no arithmetic), keeps its accuracy relative to |r2|
+  // (before: ~ eps x ea / eb ~ 1e-11 for ea / eb = 2e5)
+  for (const int la : {0, 1, 2})
+    for (const int lb : {0, 1, 2})
+      for (const bool tight_first : {true, false}) {
+        Shell s0, s1;
+        s0.l = la;
+        s0.atom = 0;
+        s0.center = {0.0, 0.0, 0.0};
+        s0.exponents = tight_first ? std::vector<double>{790.0, 3.0} : std::vector<double>{0.0034, 0.3};
+        s0.coefficients = {0.7, 0.4};
+        s1.l = lb;
+        s1.atom = 1;
+        s1.center = {0.3, -0.2, 1.1};
+        s1.exponents = tight_first ? std::vector<double>{0.0034, 0.3} : std::vector<double>{790.0, 3.0};
+        s1.coefficients = {0.5, 0.9};
+        const Basis b({s0, s1}, Angular::Cartesian, Normalization::Raw);
+        kernel::Workspace ws;
+        const kernel::HessPair h = kernel::make_hess_pair(
+            b.shell(0), b.shell(1), Angular::Cartesian, kernel::kHessNeedD2 | kernel::kHessNeedR2, ws);
+        const int nr = h.base.nrows;
+        auto at = [&](const kernel::ShellPairData& v, int nc, int k, int hh, int e, int r) {
+          return v.E[static_cast<std::size_t>(k * v.nherm + hh) * static_cast<std::size_t>(v.nrows_pad) +
+                     static_cast<std::size_t>(e * nr + r)];
+        };
+        double scale = 0.0, dev = 0.0;
+        for (int k = 0; k < h.base.nprim; ++k)
+          for (int hh = 0; hh < h.r2.nherm; ++hh)
+            for (int e = 0; e < 6; ++e) {
+              const int x = kernel::kHessComp[e][0], y = kernel::kHessComp[e][1];
+              for (int r = 0; r < nr; ++r) {
+                const double sum = at(h.d2, 21, k, hh, e, r) + at(h.d2, 21, k, hh, 6 + 3 * x + y, r) +
+                                   at(h.d2, 21, k, hh, 6 + 3 * y + x, r) + at(h.d2, 21, k, hh, 15 + e, r);
+                const double r2 = at(h.r2, 6, k, hh, e, r);
+                scale = std::max(scale, std::fabs(r2));
+                dev = std::max(dev, std::fabs(r2 - sum));
+              }
+            }
+        CAPTURE(la);
+        CAPTURE(lb);
+        CAPTURE(tight_first);
+        CHECK(dev <= 1e-14 * scale);
+      }
+}
+
 namespace {
 
 // W52 G2 / Q36 reproducers: one primitive shell on each of two atoms (atom 0 at the origin, atom 1 at (0, 0, R)),

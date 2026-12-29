@@ -128,6 +128,9 @@ Tables make_tables(int la, int lb, Workspace& ws, double*& escratch) {
   return t;
 }
 
+// exponent ratio above which the tight centre's factors are built from the diffuse centre (fill_tables)
+constexpr double kHessDisparity = 16.0;
+
 // Fills the kinds selected by kmask (bit per Kind) for primitive pair (ea, eb), separation XAB = A - B.
 void fill_tables(Tables& tb, unsigned kmask, double ea, double eb, double oo2p, const double XAB[3], double Kab,
                  double* E) {
@@ -143,19 +146,33 @@ void fill_tables(Tables& tb, unsigned kmask, double ea, double eb, double oo2p, 
         double* out[kNKind];
         for (int k = 0; k < kNKind; ++k) out[k] = const_cast<double*>(tb.at(d, k, i, j));
         const double di = i, dj = j;
+        // Direct factors (kA ...) of the tighter centre cancel against each other when the other centre is diffuse
+        // (4 ea^2 E(i+2) - 2 ea (2i+1) E ~ ea E, result ~ eb E: relative rounding ~ eps ea / eb, W52 Q47, the
+        // G1 of the 1e integrals). With R = rigid shift (E index t -> t - 1, kA + kB = R) the tight side is
+        // kA = R - kB, kAA = R^2 - 2 R kB + kBB, kAB = R kB - kBB, built from the diffuse centre only.
+        const bool viaB = ea > kHessDisparity * eb, viaA = eb > kHessDisparity * ea;
+        auto fa = [&](int t) { return t < 0 ? 0.0 : 2.0 * ea * e(i + 1, j, t) - di * e(i - 1, j, t); };
+        auto fb = [&](int t) { return t < 0 ? 0.0 : 2.0 * eb * e(i, j + 1, t) - dj * e(i, j - 1, t); };
+        auto faa = [&](int t) {
+          return 4.0 * ea * ea * e(i + 2, j, t) - 2.0 * ea * (2.0 * di + 1.0) * e(i, j, t) +
+                 di * (di - 1.0) * e(i - 2, j, t);
+        };
+        auto fbb = [&](int t) {
+          return 4.0 * eb * eb * e(i, j + 2, t) - 2.0 * eb * (2.0 * dj + 1.0) * e(i, j, t) +
+                 dj * (dj - 1.0) * e(i, j - 2, t);
+        };
         for (int t = 0; t <= L2; ++t) {
+          const double r1 = t >= 1 ? e(i, j, t - 1) : 0.0, r2 = t >= 2 ? e(i, j, t - 2) : 0.0;
           if (kmask & (1u << kP)) out[kP][t] = e(i, j, t);
-          if (kmask & (1u << kA)) out[kA][t] = 2.0 * ea * e(i + 1, j, t) - di * e(i - 1, j, t);
-          if (kmask & (1u << kB)) out[kB][t] = 2.0 * eb * e(i, j + 1, t) - dj * e(i, j - 1, t);
-          if (kmask & (1u << kAA))
-            out[kAA][t] = 4.0 * ea * ea * e(i + 2, j, t) - 2.0 * ea * (2.0 * di + 1.0) * e(i, j, t) +
-                          di * (di - 1.0) * e(i - 2, j, t);
-          if (kmask & (1u << kBB))
-            out[kBB][t] = 4.0 * eb * eb * e(i, j + 2, t) - 2.0 * eb * (2.0 * dj + 1.0) * e(i, j, t) +
-                          dj * (dj - 1.0) * e(i, j - 2, t);
+          if (kmask & (1u << kA)) out[kA][t] = viaB ? r1 - fb(t) : fa(t);
+          if (kmask & (1u << kB)) out[kB][t] = viaA ? r1 - fa(t) : fb(t);
+          if (kmask & (1u << kAA)) out[kAA][t] = viaB ? r2 - 2.0 * fb(t - 1) + fbb(t) : faa(t);
+          if (kmask & (1u << kBB)) out[kBB][t] = viaA ? r2 - 2.0 * fa(t - 1) + faa(t) : fbb(t);
           if (kmask & (1u << kAB))
-            out[kAB][t] = 4.0 * ea * eb * e(i + 1, j + 1, t) - 2.0 * ea * dj * e(i + 1, j - 1, t) -
-                          2.0 * eb * di * e(i - 1, j + 1, t) + di * dj * e(i - 1, j - 1, t);
+            out[kAB][t] = viaB   ? fb(t - 1) - fbb(t)
+                          : viaA ? fa(t - 1) - faa(t)
+                                 : 4.0 * ea * eb * e(i + 1, j + 1, t) - 2.0 * ea * dj * e(i + 1, j - 1, t) -
+                                       2.0 * eb * di * e(i - 1, j + 1, t) + di * dj * e(i - 1, j - 1, t);
         }
       }
   }
