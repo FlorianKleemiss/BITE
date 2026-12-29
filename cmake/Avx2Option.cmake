@@ -39,7 +39,8 @@ if(BITE_AVX2)
   set(_bite_save_req "${CMAKE_REQUIRED_FLAGS}")
   string(JOIN " " CMAKE_REQUIRED_FLAGS ${_bite_save_req} ${_bite_avx2_flags})
   unset(BITE_AVX2_COMPILER_OK CACHE)
-  check_cxx_source_compiles("#if !defined(__AVX2__) || !defined(__FMA__)\n#error no AVX2 + FMA\n#endif\nint main() { return 0; }" BITE_AVX2_COMPILER_OK)
+  # cl.exe defines no __FMA__: its /arch:AVX2 includes FMA
+  check_cxx_source_compiles("#if !defined(__AVX2__) || (!defined(__FMA__) && !(defined(_MSC_VER) && !defined(__clang__)))\n#error no AVX2 + FMA\n#endif\nint main() { return 0; }" BITE_AVX2_COMPILER_OK)
   set(CMAKE_REQUIRED_FLAGS "${_bite_save_req}")
   if(NOT BITE_AVX2_COMPILER_OK)
     message(FATAL_ERROR "BITE_AVX2=ON: the compiler ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} does not accept "

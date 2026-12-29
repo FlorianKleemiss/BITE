@@ -1111,6 +1111,11 @@ std::unique_ptr<double[]> make_buffer(std::size_t n, int nthreads) {
 }
 
 // ---- memory kept between calls --------------------------------------------------------------------
+drv::detail::SlotRegistry& drv::detail::slot_registry() {
+  static SlotRegistry* r = new SlotRegistry;
+  return *r;
+}
+
 void release_memory() {
   drv::detail::release_thread_states();
   drv::detail::ArenaPool::get().clear();

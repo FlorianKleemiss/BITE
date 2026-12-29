@@ -717,7 +717,7 @@ TEST_CASE("workspace_bytes_max: batched drivers give the same bytes for any envi
       const std::size_t cap = e1 + static_cast<std::size_t>(f * static_cast<double>(e1));
       CAPTURE(cap);
       Vec first;
-      for (int env : envs)
+      for ([[maybe_unused]] int env : envs)
         for (int nt : {0, 1, nmax}) {
 #ifdef _OPENMP
           omp_set_num_threads(env);

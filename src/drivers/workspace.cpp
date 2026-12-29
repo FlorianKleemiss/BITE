@@ -59,6 +59,8 @@ std::string mb(std::size_t bytes) {
 
 }  // namespace
 
+void kernel::add_track_new_workspaces(int d) noexcept { track_new_workspaces += d; }
+
 void kernel::workspace_limit_exceeded(std::size_t request, std::size_t held, std::size_t limit) {
   const drv::detail::Budget* b = drv::detail::current_budget();
   throw workspace_limit_error(std::string(b ? b->where : "bite") + ": a workspace request of " +

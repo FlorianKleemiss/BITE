@@ -45,10 +45,13 @@ namespace bite::kernel {
 
 /// > 0: Workspaces constructed on this thread track their high-water mark (TrackPeaks; the scratch estimate's probe).
 inline thread_local int track_new_workspaces = 0;
-/// RAII: Workspaces (and so ThreadStates and engines) constructed on this thread while it lives track their peak.
+/// Adds d to the library's track_new_workspaces (src/drivers/workspace.cpp; a program using bite.dll has its own copy).
+void add_track_new_workspaces(int d) noexcept;
+/// RAII: Workspaces (and so ThreadStates and engines) the library constructs on this thread while it lives track their
+/// peak.
 struct TrackPeaks {
-  TrackPeaks() noexcept { ++track_new_workspaces; }
-  ~TrackPeaks() { --track_new_workspaces; }
+  TrackPeaks() noexcept { add_track_new_workspaces(1); }
+  ~TrackPeaks() { add_track_new_workspaces(-1); }
   TrackPeaks(const TrackPeaks&) = delete;
   TrackPeaks& operator=(const TrackPeaks&) = delete;
 };

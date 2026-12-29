@@ -138,11 +138,9 @@ struct SlotRegistry {
   std::mutex m;
   std::vector<StateSlot*> slots;
 };
-/// Never destroyed (thread-local slots of threads that exit late unregister themselves from it).
-inline SlotRegistry& slot_registry() {
-  static SlotRegistry* r = new SlotRegistry;
-  return *r;
-}
+/// Never destroyed (thread-local slots of threads that exit late unregister themselves from it). Defined in
+/// drivers.cpp: inline, a program using bite.dll (the unit tests) would have a registry of its own.
+SlotRegistry& slot_registry();
 struct StateSlot {
   std::unique_ptr<ThreadState> st;
   std::atomic<bool> busy{false};

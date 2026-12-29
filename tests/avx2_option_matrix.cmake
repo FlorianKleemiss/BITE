@@ -1,8 +1,9 @@
-# Configure matrix of BITE_AVX2 (run as: cmake -DSRC=<source dir> -DCXX=<compiler> -DWORK=<scratch dir> -P this file).
+# Configure matrix of BITE_AVX2 (run as: cmake -DSRC=<source dir> -DCXX=<compiler> -DWORK=<scratch dir>
+# -DGEN=<generator> -DMAKE=<make program> -P this file; the default generator on Windows, Visual Studio, ignores CXX).
 # Every case configures the project in its own directory (no tests, no BLAS, no OpenMP) and checks the exit status, the
 # messages and the BITE_ARCH the library is built with (generated/bite/config.hpp).
-if(NOT SRC OR NOT CXX OR NOT WORK)
-  message(FATAL_ERROR "usage: cmake -DSRC=... -DCXX=... -DWORK=... -P avx2_option_matrix.cmake")
+if(NOT SRC OR NOT CXX OR NOT WORK OR NOT GEN OR NOT MAKE)
+  message(FATAL_ERROR "usage: cmake -DSRC=... -DCXX=... -DWORK=... -DGEN=... -DMAKE=... -P avx2_option_matrix.cmake")
 endif()
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
@@ -10,7 +11,7 @@ set(_fails 0)
 
 function(configure name expect_ok)   # remaining args: extra -D options; sets _out, _arch in the caller
   set(_bd "${WORK}/${name}")
-  execute_process(COMMAND ${CMAKE_COMMAND} -S "${SRC}" -B "${_bd}" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_COMPILER=${CXX}"
+  execute_process(COMMAND ${CMAKE_COMMAND} -G "${GEN}" "-DCMAKE_MAKE_PROGRAM=${MAKE}" -S "${SRC}" -B "${_bd}" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_COMPILER=${CXX}"
     -DBITE_BUILD_TESTS=OFF -DBITE_OPENMP=OFF -DBITE_BLAS=NONE ${ARGN}
     RESULT_VARIABLE _rc OUTPUT_VARIABLE _o ERROR_VARIABLE _e)
   set(_out "${_o}\n${_e}")

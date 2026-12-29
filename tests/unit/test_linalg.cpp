@@ -284,6 +284,7 @@ TEST_CASE("linalg: triangular and general products on larger sizes (blocked with
     for (std::size_t i = 0; i < un; ++i)
       for (std::size_t j = 0; j < i; ++j) Uz[i * un + j] = 0.0;
     for (int m : {1, 37, 300}) {
+      [[maybe_unused]] const std::size_t um = static_cast<std::size_t>(m);  // used without a BLAS only
       const Vec B = random_matrix(m, n, 9u);
       Vec ref(B.size()), full = B;
       la::fallback::gemm(false, false, m, n, n, 1.0, B.data(), n, Uz.data(), n, 0.0, ref.data(), n);

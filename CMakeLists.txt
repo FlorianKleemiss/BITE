@@ -177,6 +177,9 @@ if(BITE_BUILD_TESTS)
       # the guard with the test hook (tests/unit/test_cpu_guard.cpp); it replaces libbite's copy in this executable
       target_sources(${_name} PRIVATE "${BITE_CPU_GUARD_HOOK_SOURCE}")
       target_compile_definitions(${_name} PRIVATE BITE_CPU_GUARD_HOOK_LINKED)
+      if(WIN32 AND BITE_BUILD_SHARED)  # WINDOWS_EXPORT_ALL_SYMBOLS does not export its const table bite_compiled_isa
+        target_sources(${_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_features.cpp")
+      endif()
     endif()
     target_link_libraries(${_name} PRIVATE bite::bite bite_test_common ${ARGN})
     bite_apply_options(${_name})
@@ -237,6 +240,7 @@ if(BITE_BUILD_TESTS)
   if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     add_test(NAME unit.avx2_option_matrix COMMAND ${CMAKE_COMMAND} "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}"
       "-DCXX=${CMAKE_CXX_COMPILER}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/avx2_option_matrix"
+      "-DGEN=${CMAKE_GENERATOR}" "-DMAKE=${CMAKE_MAKE_PROGRAM}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/avx2_option_matrix.cmake")
     set_tests_properties(unit.avx2_option_matrix PROPERTIES LABELS unit)
   endif()
@@ -435,7 +439,7 @@ if(BITE_BUILD_TESTS)
       target_link_libraries(${_t} PRIVATE bite::bite)
       target_include_directories(${_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs")
       bite_apply_options(${_t})
-      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT BITE_CLANG_CL)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(${_t} PRIVATE "-Wno-unused-variable")
       endif()
     endforeach()
