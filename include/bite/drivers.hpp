@@ -321,8 +321,9 @@ std::unique_ptr<double[]> make_buffer(std::size_t n, int nthreads = 0);
 void release_memory();
 
 /// Bytes held now by the buffers release_memory() frees (thread workspaces, pair-data arena pool, coulomb_4c scratch
-/// buffer; not MKL's). Approximate while drivers run. Engine / DerivEngine and PointPotentialPlan hold their own
-/// memory (Engine::workspace_bytes(), PointPotentialPlan::memory_bytes()). C: bite_retained_bytes.
+/// buffer; not MKL's). Approximate while drivers run. Engine / DerivEngine, PointPotentialPlan and
+/// PointPotentialGrid hold their own memory (Engine::workspace_bytes(), PointPotentialPlan::memory_bytes(),
+/// PointPotentialGrid::memory_bytes()). C: bite_retained_bytes.
 std::size_t retained_bytes();
 
 // ---- scratch estimate -------------------------------------------------------------------------------------------

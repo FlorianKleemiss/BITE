@@ -21,6 +21,11 @@
 // PointPotentialPlan holds the pair data of EVERY shell pair (packed lower triangle) and the pair envelopes; a
 // call with a plan forms the same surviving-pair list and the same chunk boundaries as a call without one and only
 // takes the pair data from the plan instead of building them, so the arithmetic is the same: bit-identical.
+// PointPotentialGrid (W52 Q42) holds, for a fixed point set, the transposed potentials At of selected (pair, block)s
+// for every point of the block (grid_count: the screening of a call with the factor hint; grid_fill: the Hermite
+// and tgemm calls of run()); a grid call is run() with the plan whose kept (pair, block)s take their At columns from
+// the grid. Column j of hermite_r_point_box and of tgemm depends on point j only, so the gathered columns are the
+// bits run() evaluates for the kept points: bit-identical.
 // Portable builds (core/isa.hpp): the drivers (drv::pp, point_potential_impl.hpp) also have an AVX2 + FMA copy; the
 // public functions, the plan's construction and the test hooks are baseline code and call into it.
 #include "bite/point_potential.hpp"
@@ -325,9 +330,14 @@ constexpr unsigned kGradNeed = kernel::kPairNeedA | kernel::kPairNeedB | kernel:
 // density the operations on its G elements are those of the single-density code: nd = 1 is that code. The calls
 // with one density use the instantiation multi = false (nd the constant 1: the density loops fold away; ab.sh: the
 // loops alone made 1-point calls 1.05 times slower).
+// grid (contracted Potential with plan == grid->plan and pts == grid's points, W52 Q42): a kept (pair, block) the
+// grid holds takes its At columns from the grid instead of evaluating them; everything else (screening, schedule,
+// contraction, sums) is unchanged. count (contracted Potential, one density): only the screening runs, and every
+// (pair, block) with a kept point on the small-product path is recorded in *count; out is not touched.
 template <PointMode mode = PointMode::Potential, bool multi = false>
 void run(const Basis& basis, size_t npts, const double* pts, const double* F, double* out, const ExecOptions& opt,
-         const Plan* plan = nullptr, size_t ndens = 1) {
+         const Plan* plan = nullptr, size_t ndens = 1, const PointPotentialGrid::Impl* grid = nullptr,
+         drv::pp::GridCount* count = nullptr) {
   drv::check_exec(opt, mode == PointMode::Potential ? (F ? "bite::contract_point_potential" : "bite::point_potential")
                                                  : (F ? "bite::contract_point_potential_hessian"
                                                       : "bite::point_potential_hessian"));
@@ -343,7 +353,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   const size_t nd = multi && !dense ? ndens : 1;
   const size_t mstride = npts * ldo;  // between the densities' F and G matrices (contracted Potential)
   drv::ctr::require_ptr(pts, npts, "points");
-  drv::ctr::require_ptr(out, nd * npts * ldo, "output");
+  if (!count) drv::ctr::require_ptr(out, nd * npts * ldo, "output");
   if constexpr (contracted_hessian) drv::ctr::require_ptr(F, n * n, "density");
   if (!dense) drv::ctr::require_ptr(F, nd * npts * n, "F");
   double tau = hessian ? 0.0 : drv::ctr::screen_threshold(opt);
@@ -377,7 +387,8 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   std::vector<std::uint8_t> fbad(nblk, 0);  // a NaN or infinite F entry in the block (std::max would drop a NaN)
   drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
     const size_t g0 = b * kBlock, g1 = std::min(npts, g0 + kBlock), nb = g1 - g0;
-    for (size_t s = 0; s < nd; ++s) std::fill(out + s * mstride + g0 * ldo, out + s * mstride + g1 * ldo, 0.0);
+    if (!count)
+      for (size_t s = 0; s < nd; ++s) std::fill(out + s * mstride + g0 * ldo, out + s * mstride + g1 * ldo, 0.0);
     double fm = 0.0;
     bool bad = false;  // local accumulators: a store through the uint8_t flag could alias F
     if (!dense)
@@ -604,7 +615,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
       // matrix per density ([density][function][point]).
       double *Ft = nullptr, *Gt = nullptr;
       const size_t tstride = n * nb;
-      if (!dense) {
+      if (!dense && !count) {
         Ft = ws.alloc(nd * tstride);
         Gt = ws.alloc_zero(nd * tstride);
         for (size_t d = 0; d < nd; ++d)
@@ -628,6 +639,15 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
       }
       st.fit(st.ibuf, kBlock);
       std::uint32_t* idx = st.ibuf.data();
+      // the grid's entries of this block from the task's first pair on (packed indices increase along the pairs)
+      size_t gcur = 0, gend = 0;
+      if (grid && task.q0 < task.q1) {
+        const size_t* ep = grid->epair.data();
+        gend = grid->bstart[b + 1];
+        gcur = static_cast<size_t>(std::lower_bound(ep + grid->bstart[b], ep + gend,
+                                                    packed(pairs[task.q0].i, pairs[task.q0].j)) - ep);
+      }
+      std::vector<size_t> counted;  // count: the packed indices recorded by this task
       for (size_t q = task.q0; q < task.q1; ++q) {
         const PairInfo& pi = pairs[q];
         const double cap = tau > 0.0 ? 2.0 * std::sqrt(pi.env.p / kPi) : 0.0;
@@ -671,27 +691,41 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         const int L = d.L, nh = d.nherm, nk = d.nprim, nrows = d.nrows;
         const int order = L + (hessian ? 2 : 0), nh_full = md::nherm(order);
         const size_t ldh = sz(nk) * sz(nh), ldr = (m + 7) & ~size_t{7};
-        double* Vt = contracted_hessian ? nullptr : ws.alloc(ldh * ldr);
-        double* full = hessian ? ws.alloc(sz(nk) * sz(nh_full) * ldr) : Vt;
-        // Gather once for all primitives. Padding repeats the first point. Each primitive writes its
-        // scaled Hermite rows straight into Vt in box order.
-        // (a whole block of a multiple of 8 points with the per-point rule's coordinates by axis: those directly)
-        const double *rx = bx, *ry = by, *rz = bz;
-        double* scr = ws.alloc(md::hermite_r_point_box_scratch(order, m));
-        if (!(bx && m == nb && ldr == nb)) {
-          double* r3 = ws.alloc(3 * ldr);
-          for (size_t j = 0; j < ldr; ++j) {
-            const double* r = pts + 3 * (g0 + idx[j < m ? j : 0]);
-            r3[j] = r[0];
-            r3[ldr + j] = r[1];
-            r3[2 * ldr + j] = r[2];
-          }
-          rx = r3, ry = r3 + ldr, rz = r3 + 2 * ldr;
+        if (count) {  // the grid caches the (pair, block)s of the small-product path (the column-wise tgemm)
+          if (ldh <= sz(kTgemmMaxK) && sz(nrows) * ldh <= kTgemmMaxWork) counted.push_back(packed(pi.i, pi.j));
+          continue;
         }
-        for (int k = 0; k < nk; ++k) {
-          const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
-          md::hermite_r_point_box(order, m, d.p[k], 2.0 * kPi / d.p[k], omega, P, rx, ry, rz,
-                                  full + sz(k) * sz(nh_full) * ldr, ldr, scr);
+        // the grid's At of this (pair, block), all its points (rows of ld = nb rounded up to 8), if it holds them
+        const double* Ac = nullptr;
+        if (grid) {
+          const size_t pk = packed(pi.i, pi.j);
+          while (gcur < gend && grid->epair[gcur] < pk) ++gcur;
+          if (gcur < gend && grid->epair[gcur] == pk) Ac = grid->data.get() + grid->eoff[gcur];
+        }
+        double *Vt = nullptr, *full = nullptr;
+        if (!Ac) {
+          Vt = contracted_hessian ? nullptr : ws.alloc(ldh * ldr);
+          full = hessian ? ws.alloc(sz(nk) * sz(nh_full) * ldr) : Vt;
+          // Gather once for all primitives. Padding repeats the first point. Each primitive writes its
+          // scaled Hermite rows straight into Vt in box order.
+          // (a whole block of a multiple of 8 points with the per-point rule's coordinates by axis: those directly)
+          const double *rx = bx, *ry = by, *rz = bz;
+          double* scr = ws.alloc(md::hermite_r_point_box_scratch(order, m));
+          if (!(bx && m == nb && ldr == nb)) {
+            double* r3 = ws.alloc(3 * ldr);
+            for (size_t j = 0; j < ldr; ++j) {
+              const double* r = pts + 3 * (g0 + idx[j < m ? j : 0]);
+              r3[j] = r[0];
+              r3[ldr + j] = r[1];
+              r3[2 * ldr + j] = r[2];
+            }
+            rx = r3, ry = r3 + ldr, rz = r3 + 2 * ldr;
+          }
+          for (int k = 0; k < nk; ++k) {
+            const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
+            md::hermite_r_point_box(order, m, d.p[k], 2.0 * kPi / d.p[k], omega, P, rx, ry, rz,
+                                    full + sz(k) * sz(nh_full) * ldr, ldr, scr);
+          }
         }
         if constexpr (contracted_hessian) {
           double* G = ws.alloc_zero(ncomp * ldr);
@@ -756,12 +790,9 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         } else {
           // transposed product At[row][point] = sum_kh E[kh][row] Vt[kh][point]
           // (tgemm writes all ldr columns: the padding columns repeat the first point and are not read)
-          double* A = ws.alloc(sz(nrows) * ldr);
-          if (ldh <= sz(kTgemmMaxK) && sz(nrows) * ldh <= kTgemmMaxWork)
-            tgemm(nrows, ldr, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldr, A, ldr);
-          else  // the BLAS (single-threaded in the task: its result does not depend on the thread count)
-            la::gemm(true, false, nrows, static_cast<int>(m), static_cast<int>(ldh), 1.0, d.E, d.nrows_pad, Vt,
-                     static_cast<int>(ldr), 0.0, A, static_cast<int>(ldr), 1);
+          // From the grid (W52 Q42): the kept points' columns of its At, which grid_fill evaluated by the same calls
+          // for all points of the block. Every column of hermite_r_point_box and tgemm depends on its own point only
+          // (SIMD lanes, one fused multiply-add chain per element), so they are the bits evaluated here.
           // Some points kept (issue #47): gather the kept points' F rows of both shells and each G row once,
           // accumulate along the compact points, scatter the G row back. Each G element receives the same products
           // in the same order as with fma_pts below: bit-identical, with (da + db) instead of da db indexed rows.
@@ -771,9 +802,43 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           // kept points: a G element never holds -0 (it starts at +0, and a rounded sum is -0 only if both terms
           // are), so adding 0 * f = +-0 leaves it unchanged (F is finite whenever points are screened, see above).
           const bool spread = i47 && m < nb && !gathered;
-          const double* Ap = A;  // the A rows fma_pts reads, stride lda_p
+          const double* A = nullptr;
+          const double* Ap = nullptr;  // the A rows fma_pts reads, stride lda_p
           size_t lda_p = ldr;
-          if (spread) {
+          if (Ac) {
+            const size_t ldc = (nb + 7) & ~size_t{7};
+            if (m == nb) {  // ldr == ldc
+              A = Ac;
+            } else if (spread) {  // the kept columns of the grid's rows in place, zeros elsewhere
+              double* As = ws.alloc(sz(nrows) * nb);
+              for (int r = 0; r < nrows; ++r) {
+                double* dst = As + sz(r) * nb;
+                const double* src = Ac + sz(r) * ldc;
+                std::fill_n(dst, nb, 0.0);
+                for (size_t j = 0; j < m; ++j) dst[idx[j]] = src[idx[j]];
+              }
+              Ap = As;
+              lda_p = nb;
+            } else {
+              double* Ag = ws.alloc(sz(nrows) * ldr);
+              for (int r = 0; r < nrows; ++r) {
+                const double* src = Ac + sz(r) * ldc;
+                double* dst = Ag + sz(r) * ldr;
+                for (size_t j = 0; j < m; ++j) dst[j] = src[idx[j]];
+              }
+              A = Ag;
+            }
+          } else {
+            double* Aw = ws.alloc(sz(nrows) * ldr);
+            if (ldh <= sz(kTgemmMaxK) && sz(nrows) * ldh <= kTgemmMaxWork)
+              tgemm(nrows, ldr, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldr, Aw, ldr);
+            else  // the BLAS (single-threaded in the task: its result does not depend on the thread count)
+              la::gemm(true, false, nrows, static_cast<int>(m), static_cast<int>(ldh), 1.0, d.E, d.nrows_pad, Vt,
+                       static_cast<int>(ldr), 0.0, Aw, static_cast<int>(ldr), 1);
+            A = Aw;
+          }
+          if (!Ap) Ap = A;
+          if (spread && A) {
             double* As = ws.alloc(sz(nrows) * nb);
             for (int r = 0; r < nrows; ++r) {
               double* dst = As + sz(r) * nb;
@@ -834,6 +899,13 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           else
             for (size_t den = 0; den < nd; ++den) contract(Ft + den * tstride, Gt + den * tstride);
         }
+      }
+      if (count) {
+        if (!counted.empty()) {
+          std::lock_guard<std::mutex> lk(count->m[b]);
+          count->blk[b].insert(count->blk[b].end(), counted.begin(), counted.end());
+        }
+        return;  // no output, no statistics
       }
       if (!dense) {
         // += (out was zeroed): with more than one pair chunk every chunk adds its pairs (an = kept only the last)
@@ -1500,6 +1572,10 @@ void contracted_hessian(const Basis& basis, size_t npts, const double* points, c
 void gradient(const Basis& basis, std::span<const double> points, std::span<const double> left,
               std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
               const ExecOptions& opt, const Plan* plan, size_t nd);
+void potential_grid(const PointPotentialGrid::Impl& grid, const double* F, double* out, const ExecOptions& opt,
+                    size_t ndens);
+void grid_count(const PointPotentialGrid::Impl& grid, const double* F, const ExecOptions& opt, GridCount& gc);
+void grid_fill(PointPotentialGrid::Impl& grid, const ExecOptions& opt);
 }  // namespace drv::pp::avx2
 #endif
 
@@ -1540,6 +1616,73 @@ void contracted_hessian(const Basis& basis, size_t npts, const double* points, c
                         const ExecOptions& opt) {
   BITE_ISA_TRY_AVX2(contracted_hessian(basis, npts, points, D, out, opt));
   run<PointMode::ContractedHessian>(basis, npts, points, D, out, opt);
+}
+// PointPotentialGrid (W52 Q42): the calls of the plan with the grid's entries; ndens = 1 takes the single-density
+// instantiation (bit-identical to the multi-density one with one density, see the header)
+void potential_grid(const PointPotentialGrid::Impl& grid, const double* F, double* out, const ExecOptions& opt,
+                    size_t ndens) {
+  BITE_ISA_TRY_AVX2(potential_grid(grid, F, out, opt, ndens));
+  const Plan* plan = grid.plan;
+  if (ndens == 1)
+    run(plan->basis, grid.npts, grid.pts.data(), F, out, opt, plan, 1, &grid);
+  else
+    run<PointMode::Potential, true>(plan->basis, grid.npts, grid.pts.data(), F, out, opt, plan, ndens, &grid);
+}
+void grid_count(const PointPotentialGrid::Impl& grid, const double* F, const ExecOptions& opt, GridCount& gc) {
+  BITE_ISA_TRY_AVX2(grid_count(grid, F, opt, gc));
+  run(grid.plan->basis, grid.npts, grid.pts.data(), F, nullptr, opt, grid.plan, 1, nullptr, &gc);
+}
+// Every entry: At of all points of its block by the calls of run() for a (pair, block) whose points are all kept
+// (hermite_r_point_box per primitive pair into Vt, then tgemm; coordinates by axis, padded with the block's first
+// point to a multiple of 8 as run() pads with its first kept point). Blocks in parallel, entries of a block in order.
+void grid_fill(PointPotentialGrid::Impl& grid, const ExecOptions& opt) {
+  BITE_ISA_TRY_AVX2(grid_fill(grid, opt));
+  const Plan& plan = *grid.plan;
+  const Shells& S = plan.S;
+  const size_t nblk = grid.nblocks(), npts = grid.npts;
+  const double* pts = grid.pts.data();
+  const drv::WorkspaceBudget budget(opt, "bite::PointPotentialGrid", [&] {
+    return drv::thread_need(Workload::PointPotential, plan.basis, opt, WorkspaceArgs{});
+  });
+  drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState& st) {
+    const size_t e0 = grid.bstart[b], e1 = grid.bstart[b + 1];
+    if (e0 == e1) return;
+    Workspace& ws = st.ws;
+    Workspace::Scope scope(ws);
+    const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0, ldc = (nb + 7) & ~size_t{7};
+    double* r3 = ws.alloc(3 * ldc);
+    for (size_t j = 0; j < ldc; ++j) {
+      const double* r = pts + 3 * (g0 + (j < nb ? j : 0));
+      r3[j] = r[0];
+      r3[ldc + j] = r[1];
+      r3[2 * ldc + j] = r[2];
+    }
+    for (size_t e = e0; e < e1; ++e) {
+      Workspace::Scope s2(ws);
+      const size_t pk = grid.epair[e];
+      size_t i = static_cast<size_t>((std::sqrt(8.0 * static_cast<double>(pk) + 1.0) - 1.0) / 2.0);
+      while (i > 0 && packed(i, 0) > pk) --i;
+      while (packed(i + 1, 0) <= pk) ++i;
+      const size_t j = pk - packed(i, 0);
+      kernel::ShellPairData own;
+      const kernel::ShellPairData* dp = plan.pd_at(pk);
+      if (!dp) {
+        own = kernel::make_shell_pair_data(S.v[i], S.v[j], S.ang, ws);
+        dp = &own;
+      }
+      const kernel::ShellPairData& d = *dp;
+      const int nh = d.nherm, nk = d.nprim;
+      const size_t ldh = sz(nk) * sz(nh);
+      double* Vt = ws.alloc(ldh * ldc);
+      double* scr = ws.alloc(md::hermite_r_point_box_scratch(d.L, nb));
+      for (int k = 0; k < nk; ++k) {
+        const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
+        md::hermite_r_point_box(d.L, nb, d.p[k], 2.0 * kPi / d.p[k], grid.omega, P, r3, r3 + ldc, r3 + 2 * ldc,
+                                Vt + sz(k) * sz(nh) * ldc, ldc, scr);
+      }
+      tgemm(d.nrows, ldc, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldc, grid.data.get() + grid.eoff[e], ldc);
+    }
+  });
 }
 BITE_ISA_END
 }  // namespace drv::pp
@@ -2222,7 +2365,7 @@ PointPotentialPlan::Impl::Impl(const Basis& b, bool with_gradient, const ExecOpt
 
 PointPotentialPlan::PointPotentialPlan(const Basis& basis, bool with_gradient, const ExecOptions& opt,
                                        std::size_t budget_bytes)
-    : impl_(std::make_unique<const Impl>(basis, with_gradient, opt, budget_bytes)) {}
+    : impl_(std::make_shared<const Impl>(basis, with_gradient, opt, budget_bytes)) {}
 PointPotentialPlan::~PointPotentialPlan() = default;
 PointPotentialStore::PointPotentialStore(std::size_t max_bytes) : impl(std::make_unique<Impl>()) { impl->max_bytes = max_bytes; }
 PointPotentialStore::~PointPotentialStore() = default;
@@ -2306,6 +2449,146 @@ void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span
   if (!p.gradient)
     throw std::invalid_argument("bite::contract_point_potential_gradient: plan built without with_gradient");
   drv::pp::gradient(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p, ndens);
+}
+
+// ---- PointPotentialGrid (W52 Q42) ----
+// Construction: grid_count runs the screening of a contract call with the factor hint (ones without one) and records
+// the (pair, block)s it would evaluate on the small-product path; per block those sorted by packed index; the entries
+// in block order, then pair order, are kept while the bytes (data plus two index words per entry) fit the budget (a
+// prefix: depends on the points, the hint, the threshold and the budget only); grid_fill evaluates them.
+PointPotentialGrid::Impl::Impl(std::shared_ptr<const Plan> sp, size_t n, const double* points, const double* hint,
+                               const ExecOptions& opt, size_t budget_bytes)
+    : plan(sp.get()), keep(std::move(sp)), npts(n), omega(opt.omega) {
+  const Plan& p = *plan;
+  drv::check_exec(opt, "bite::PointPotentialGrid");
+  drv::ctr::require_ptr(points, n, "points");
+  const size_t nbf = p.S.nbf, nblk = (n + kBlock - 1) / kBlock;
+  pts.assign(points, points + detail::result_size({n, 3}));
+  bstart.assign(nblk + 1, 0);
+  if (n == 0 || nbf == 0) return;
+  std::vector<double> ones;
+  if (!hint) {
+    ones.assign(detail::result_size({n, nbf}), 1.0);
+    hint = ones.data();
+  }
+  drv::pp::GridCount gc;
+  gc.blk.resize(nblk);
+  gc.m.reset(new std::mutex[nblk]);
+  drv::pp::grid_count(*this, hint, opt, gc);
+  const auto unpack = [](size_t pk) {
+    size_t i = static_cast<size_t>((std::sqrt(8.0 * static_cast<double>(pk) + 1.0) - 1.0) / 2.0);
+    while (i > 0 && packed(i, 0) > pk) --i;
+    while (packed(i + 1, 0) <= pk) ++i;
+    return std::pair<size_t, size_t>{i, pk - packed(i, 0)};
+  };
+  const auto ld_of = [n](size_t b) { return ((std::min(n, (b + 1) * kBlock) - b * kBlock) + 7) & ~size_t{7}; };
+  const auto bytes_of = [&](size_t pk, size_t b) {
+    const auto [i, j] = unpack(pk);
+    return p.S.dim[i] * p.S.dim[j] * ld_of(b) * sizeof(double) + 2 * sizeof(size_t);
+  };
+  size_t total = 0;
+  for (size_t b = 0; b < nblk; ++b) {
+    std::sort(gc.blk[b].begin(), gc.blk[b].end());
+    requested += gc.blk[b].size();
+    for (size_t pk : gc.blk[b]) total += bytes_of(pk, b);
+  }
+  if (total > budget_bytes) {
+    // Over the budget: keep the entries that save the most evaluation per byte, i.e. in order of decreasing static
+    // cost per row nprim_a nprim_b (kCostBoys + nherm (2 + rows)) / rows (contracted pairs first; the estimate of
+    // the schedule), then packed pair index, then block, while they fit (a prefix of that order).
+    struct Cand {
+      double w;
+      size_t pk, b;
+    };
+    std::vector<Cand> cand;
+    cand.reserve(requested);
+    for (size_t b = 0; b < nblk; ++b)
+      for (size_t pk : gc.blk[b]) {
+        const auto [i, j] = unpack(pk);
+        const double rows = static_cast<double>(p.S.dim[i] * p.S.dim[j]);
+        const double w = static_cast<double>(p.S.v[i].nprim * p.S.v[j].nprim) *
+                         (kCostBoys + static_cast<double>(md::nherm(p.S.v[i].l + p.S.v[j].l)) * (2.0 + rows)) / rows;
+        cand.push_back({w, pk, b});
+      }
+    std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& c) {
+      return a.w != c.w ? a.w > c.w : a.pk != c.pk ? a.pk < c.pk : a.b < c.b;
+    });
+    for (auto& v : gc.blk) v.clear();
+    size_t bytes = 0;
+    for (const Cand& c : cand) {
+      const size_t eb = bytes_of(c.pk, c.b);
+      if (eb > budget_bytes - bytes) break;  // bytes <= budget_bytes always
+      bytes += eb;
+      gc.blk[c.b].push_back(c.pk);
+    }
+    for (auto& v : gc.blk) std::sort(v.begin(), v.end());
+  }
+  size_t doubles = 0;
+  for (size_t b = 0; b < nblk; ++b) {
+    for (size_t pk : gc.blk[b]) {
+      epair.push_back(pk);
+      eoff.push_back(doubles);
+      doubles += (bytes_of(pk, b) - 2 * sizeof(size_t)) / sizeof(double);
+    }
+    bstart[b + 1] = epair.size();
+    std::vector<size_t>().swap(gc.blk[b]);
+  }
+  ndata = doubles;
+  if (ndata) data.reset(new double[ndata]);  // first touched by grid_fill's threads
+  drv::pp::grid_fill(*this, opt);
+}
+
+const PointPotentialGrid::Impl& grid_impl(const PointPotentialGrid& g) {
+  if (!g.impl_) throw std::invalid_argument("bite::PointPotentialGrid: empty (moved-from) grid");
+  return *g.impl_;
+}
+
+PointPotentialGrid::PointPotentialGrid(const PointPotentialPlan& plan, std::size_t npts, const double* points,
+                                       std::size_t budget_bytes, const double* factor_hint, const ExecOptions& opt)
+{
+  (void)plan_impl(plan);  // std::invalid_argument for a moved-from plan
+  impl_ = std::make_unique<const Impl>(plan.impl_, npts, points, factor_hint, opt, budget_bytes);
+}
+PointPotentialGrid::~PointPotentialGrid() = default;
+PointPotentialGrid::PointPotentialGrid(PointPotentialGrid&&) noexcept = default;
+PointPotentialGrid& PointPotentialGrid::operator=(PointPotentialGrid&&) noexcept = default;
+
+std::size_t PointPotentialGrid::npts() const noexcept { return impl_ ? impl_->npts : 0; }
+std::span<const double> PointPotentialGrid::points() const noexcept {
+  return impl_ ? std::span<const double>(impl_->pts) : std::span<const double>();
+}
+std::size_t PointPotentialGrid::nbf() const noexcept { return impl_ ? impl_->plan->S.nbf : 0; }
+std::size_t PointPotentialGrid::num_entries() const noexcept { return impl_ ? impl_->epair.size() : 0; }
+std::size_t PointPotentialGrid::requested_entries() const noexcept { return impl_ ? impl_->requested : 0; }
+std::size_t PointPotentialGrid::memory_bytes() const noexcept {
+  if (!impl_) return 0;
+  return sizeof(double) * (impl_->ndata + impl_->pts.size()) +
+         sizeof(size_t) * (impl_->epair.size() + impl_->eoff.size() + impl_->bstart.size());
+}
+
+namespace {
+const PointPotentialGrid::Impl& grid_for_call(const PointPotentialGrid& grid, const ExecOptions& opt) {
+  const PointPotentialGrid::Impl& g = grid_impl(grid);
+  if (!(opt.omega == g.omega))
+    throw std::invalid_argument("bite::contract_point_potential: ExecOptions::omega differs from the grid's");
+  return g;
+}
+}  // namespace
+
+void contract_point_potential(const PointPotentialGrid& grid, const double* F, double* G, const ExecOptions& opt) {
+  const PointPotentialGrid::Impl& g = grid_for_call(grid, opt);
+  if (F == nullptr && g.npts * g.plan->basis.nbf() != 0) throw std::invalid_argument("bite: F pointer is null");
+  if (g.npts * g.plan->basis.nbf() == 0) return;
+  drv::pp::potential_grid(g, F, G, opt, 1);
+}
+
+void contract_point_potential(const PointPotentialGrid& grid, std::size_t ndens, const double* F, double* G,
+                              const ExecOptions& opt) {
+  const PointPotentialGrid::Impl& g = grid_for_call(grid, opt);
+  const size_t total = detail::result_size({ndens, g.npts, g.plan->basis.nbf()});
+  if (F == nullptr && total != 0) throw std::invalid_argument("bite: F pointer is null");
+  if (total == 0) return;
+  drv::pp::potential_grid(g, F, G, opt, ndens);
 }
 
 void drv::set_point_potential_chunk_doubles(std::size_t doubles) {

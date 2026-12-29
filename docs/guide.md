@@ -883,7 +883,9 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 
 Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
-(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffers of `contract_point_potential` with 2 to 47 point blocks, which keep the G rows of a block's second pair segment when it ends before the first (`ndens` x nbf x 128 doubles each, at most 64 MiB at a time; beyond that the second segment waits for the first, so the bytes never exceed that and the results do not change). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+(`memory_bytes()`), the potentials a `PointPotentialGrid` keeps (`memory_bytes()`, capped by its `budget_bytes`;
+its construction and its calls use the `PointPotential` estimate and cap like `contract_point_potential`) and MKL's
+buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffers of `contract_point_potential` with 2 to 47 point blocks, which keep the G rows of a block's second pair segment when it ends before the first (`ndens` x nbf x 128 doubles each, at most 64 MiB at a time; beyond that the second segment waits for the first, so the bytes never exceed that and the results do not change). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
 
 Drivers that honour `workspace_bytes_max` (`Workload` is the value for `bite::workspace_bytes` / `args`; `shared` is
 counted once in the estimate and taken off the cap before the threads, the rest is per thread):
@@ -1187,6 +1189,46 @@ With `with_gradient` the budget covers both kinds of pair data. Building a plan 
 without it, an 8-point call 0.59, a 64-point call 0.86 and a 512-point call 0.98 (benzene / def2-SVP, one
 thread; `docs/benchmarks.md`, issue #29). From C: `bite_point_potential_plan_create`, `_evaluate`, `_contract`,
 `_memory_bytes` and `_destroy`, and `_create_with_budget` for the cap (section 2.1; no gradient data).
+
+### The same grid in every SCF iteration
+
+A COSX K build contracts the same grid batches with a new density in every SCF iteration: the point potentials of
+a shell pair and a point block never change, only `F`. `bite::PointPotentialGrid` (W52 Q42) evaluates them once
+per batch and keeps them; `contract_point_potential(grid, F, G, opt)` (and the `ndens` overload) then reads them
+instead of evaluating the Boys function, the Hermite integrals and their product with the pair data again:
+
+```cpp
+const bite::PointPotentialPlan plan(orb);
+const std::vector<double> pts = {0.0, 0.0, 0.0,   0.0, 0.5, -0.5};  // one batch of the grid, x y z per point
+const std::size_t nb = 2;
+std::vector<double> F(nb * n, 1.0), G(nb * n);       // this iteration's F = w X D of the batch
+const std::vector<double> hint(nb * n, 10.0);        // e.g. 10 |F| of the first iteration
+const std::size_t budget = std::size_t{1} << 30;     // bytes this batch's grid may keep (required)
+const bite::PointPotentialGrid grid(plan, nb, pts.data(), budget, hint.data());  // once per batch and geometry
+bite::contract_point_potential(grid, F.data(), G.data());                 // every iteration
+```
+
+The results are bit-identical to `contract_point_potential(plan, nb, pts.data(), F.data(), G.data(), opt)` for every
+`F`, screening threshold, thread count and number of densities: an entry holds exactly the bits the call evaluates
+(every point's column of the Hermite integrals and of their product with the pair data depends on that point only;
+the test `unit.test_point_potential_grid` compares with `memcmp`), and a (pair, block) the call keeps but the grid
+does not hold is evaluated as without it. The grid keeps the (pair, block)s that a call with the factors `hint`
+would evaluate at one point or more (all points of such a block; `nullptr`: factor 1 everywhere, which covers
+calls whose `|F| <= 1`), on the small-product path only (every def2-SVP pair of H to Ne; larger products go through the
+BLAS and are always evaluated). Pass the first iteration's `F` scaled up (x 10) so that later factors stay covered;
+a call with larger factors only takes longer. The fourth argument, `budget_bytes` (required: without a cap a grid
+grows as `npts nbf^2`), caps the bytes kept: over the budget the entries with the most evaluation work per byte
+(contracted pairs) are kept first, the rest is evaluated per call. The sixth argument `opt` sets the threads of the
+construction, the threshold of the selection and `omega` (every call must use the same `omega`, else
+`std::invalid_argument`). Memory: `n_a n_b` doubles per point for every
+kept (pair, block) (`memory_bytes()`, `num_entries()`, `requested_entries()`); at threshold 1e-12 most pairs
+survive, about `0.75 * npts * nbf^2 / 2` doubles: decane / def2-SVP (nbf 250) 1.45 GB per 8192 points, 16 GB for
+D5's 89600 points. On that grid (16 threads) a K build takes 0.30 of the time with the plan (1.34 s -> 0.41 s; UHF
+0.30), with a 3 GB budget 0.67; building the grids costs as much as the time saved in 2.4 iterations (16 threads;
+1 thread 2.7), so the grid pays off from the third iteration on (`docs/benchmarks.md`, W52 Q42). The grid shares the
+plan's state: the plan may be destroyed first. Gradient calls are not covered
+(their integrals of one order higher round differently in the low orders).
+From C: `bite_point_potential_grid_create`, `_contract`, `_contract_multi`, `_npts`, `_memory_bytes`, `_destroy`.
 
 Examples for water / def2-SVP with `n = 24` basis functions.
 

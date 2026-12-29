@@ -337,6 +337,30 @@ BITE_API int bite_point_potential_plan_contract_multi(const bite_point_potential
                                                       const double* xyz, int64_t ndens, const double* F, int64_t nF,
                                                       double* G, int64_t nG, const bite_exec_options* opts);
 
+/* Point-potential grid (bite::PointPotentialGrid, W52 Q42): a fixed point set whose potentials are evaluated once
+ * and kept for repeated contractions (a COSX K build per SCF iteration on the same grid batch). create takes the
+ * plan (the grid shares its state: the plan may be destroyed before the grid), the points, an optional factor hint (NULL with nhint = 0, or npts*nbf doubles
+ * like F: the grid keeps the (pair, block)s a contraction with these factors would evaluate; NULL: factor 1
+ * everywhere, covering factors |F| <= 1) and budget_bytes (>= 0; INT64_MAX: no cap) for the kept potentials; opts of create: nthreads, screening (selection) and omega (every
+ * contract call must use the same omega). contract / contract_multi on the grid's points are BIT-IDENTICAL to
+ * bite_point_potential_plan_contract / _contract_multi with the same points, for every hint, budget and thread
+ * count. memory_bytes: bytes held (kept potentials, their index, the point copy). destroy(NULL) is a no-op; a destroyed
+ * grid used again is undefined (robustness.md section 4). */
+typedef struct bite_point_potential_grid bite_point_potential_grid; /* opaque, immutable */
+BITE_API int bite_point_potential_grid_create(bite_point_potential_grid** out, const bite_point_potential_plan* plan,
+                                              int64_t npts, const double* xyz, const double* factor_hint,
+                                              int64_t nhint, int64_t budget_bytes, const bite_exec_options* opts);
+BITE_API int bite_point_potential_grid_destroy(bite_point_potential_grid* grid);
+BITE_API int bite_point_potential_grid_npts(const bite_point_potential_grid* grid, int64_t* npts);
+BITE_API int bite_point_potential_grid_memory_bytes(const bite_point_potential_grid* grid, int64_t* bytes);
+/* G[point][mu] (nF = npts*nbf exactly, nG >= npts*nbf); F and G must not overlap. */
+BITE_API int bite_point_potential_grid_contract(const bite_point_potential_grid* grid, const double* F, int64_t nF,
+                                                double* G, int64_t nG, const bite_exec_options* opts);
+/* ndens densities [s][point][mu] (nF = ndens*npts*nbf exactly, nG >= that). */
+BITE_API int bite_point_potential_grid_contract_multi(const bite_point_potential_grid* grid, int64_t ndens,
+                                                      const double* F, int64_t nF, double* G, int64_t nG,
+                                                      const bite_exec_options* opts);
+
 /* ---- effective core potentials -------------------------------------------------------------- */
 typedef struct bite_ecp_set bite_ecp_set;
 typedef struct bite_ecp_centers bite_ecp_centers;

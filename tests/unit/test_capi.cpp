@@ -964,6 +964,77 @@ TEST_CASE("capi: point-potential plan with a budget is bit-identical to the unli
   CHECK(bite_point_potential_plan_create_with_budget(nullptr, cb.h, 0, nullptr) == BITE_ERR_INVALID_ARGUMENT);
 }
 
+TEST_CASE("capi: point-potential grid equals the plan contraction bit for bit (W52 Q42); error paths") {
+  const BasisSet svp = load("def2-svp");
+  const Basis basis = make_basis(water(), svp, Angular::Spherical);
+  const std::size_t nbf = basis.nbf();
+  constexpr int64_t npts = 200;
+  Vec xyz(3 * npts), F(npts * nbf), F2(2 * npts * nbf);
+  for (int64_t i = 0; i < npts; ++i) {
+    const double t = 0.37 * static_cast<double>(i), r = 0.3 + 4.0 * static_cast<double>(i) / npts;
+    xyz[3 * i] = r * std::cos(t), xyz[3 * i + 1] = r * std::sin(t), xyz[3 * i + 2] = 0.4 * std::sin(1.3 * t);
+  }
+  for (std::size_t i = 0; i < F.size(); ++i) F[i] = static_cast<double>(i % 17) / 7.0 - 0.9;
+  for (std::size_t i = 0; i < F2.size(); ++i) F2[i] = static_cast<double>(i % 11) / 5.0 - 1.1;
+  CBasis cb;
+  REQUIRE(create_basis(cb, basis) == BITE_OK);
+  bite_point_potential_plan* praw = nullptr;
+  REQUIRE(bite_point_potential_plan_create(&praw, cb.h, nullptr) == BITE_OK);
+  const std::unique_ptr<bite_point_potential_plan, decltype(&bite_point_potential_plan_destroy)> plan(
+      praw, bite_point_potential_plan_destroy);
+  bite_exec_options co;
+  REQUIRE(bite_exec_options_init(&co) == BITE_OK);
+  co.nthreads = 3;
+  co.threshold = 1e-10;
+  Vec G0(F.size()), G20(F2.size());
+  REQUIRE(bite_point_potential_plan_contract(plan.get(), npts, xyz.data(), F.data(), len(F), G0.data(), len(G0), &co) == BITE_OK);
+  REQUIRE(bite_point_potential_plan_contract_multi(plan.get(), npts, xyz.data(), 2, F2.data(), len(F2), G20.data(), len(G20),
+                                                   &co) == BITE_OK);
+  for (int64_t budget : {INT64_MAX, int64_t{0}, int64_t{20000}}) {
+    for (bool hint : {true, false}) {
+      CAPTURE(budget);
+      CAPTURE(hint);
+      bite_point_potential_grid* graw = nullptr;
+      REQUIRE(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), hint ? F.data() : nullptr,
+                                               hint ? len(F) : 0, budget, &co) == BITE_OK);
+      const std::unique_ptr<bite_point_potential_grid, decltype(&bite_point_potential_grid_destroy)> grid(
+          graw, bite_point_potential_grid_destroy);
+      int64_t np = -1, bytes = -1;
+      REQUIRE(bite_point_potential_grid_npts(grid.get(), &np) == BITE_OK);
+      CHECK(np == npts);
+      REQUIRE(bite_point_potential_grid_memory_bytes(grid.get(), &bytes) == BITE_OK);
+      CHECK(bytes > 0);
+      Vec G(F.size()), G2(F2.size());
+      REQUIRE(bite_point_potential_grid_contract(grid.get(), F.data(), len(F), G.data(), len(G), &co) == BITE_OK);
+      REQUIRE(bite_point_potential_grid_contract_multi(grid.get(), 2, F2.data(), len(F2), G2.data(), len(G2), &co) == BITE_OK);
+      CHECK(std::memcmp(G.data(), G0.data(), G.size() * sizeof(double)) == 0);
+      CHECK(std::memcmp(G2.data(), G20.data(), G2.size() * sizeof(double)) == 0);
+      // another omega than the grid's
+      bite_exec_options cw = co;
+      cw.omega = 0.3;
+      CHECK(bite_point_potential_grid_contract(grid.get(), F.data(), len(F), G.data(), len(G), &cw) ==
+            BITE_ERR_INVALID_ARGUMENT);
+      CHECK(bite_point_potential_grid_contract(grid.get(), F.data(), len(F) - 1, G.data(), len(G), &co) ==
+            BITE_ERR_INVALID_ARGUMENT);
+    }
+  }
+  bite_point_potential_grid* graw = reinterpret_cast<bite_point_potential_grid*>(0x1);
+  CHECK(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), nullptr, 0, -1, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(graw == nullptr);
+  CHECK(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), F.data(), len(F) - 1, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), nullptr, 5, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_create(&graw, nullptr, npts, xyz.data(), nullptr, 0, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_create(nullptr, plan.get(), npts, xyz.data(), nullptr, 0, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  int64_t np = 0;
+  CHECK(bite_point_potential_grid_npts(nullptr, &np) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_destroy(nullptr) == BITE_OK);
+}
+
 TEST_CASE("capi: point-potential plan equals the C++ plan and the basis calls bit for bit; error paths") {
   const BasisSet svp = load("def2-svp");
   const Basis basis = make_basis(water(), svp, Angular::Spherical);

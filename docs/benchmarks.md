@@ -3632,3 +3632,49 @@ benzene/def2-TZVP 1.097 [1.029, 1.170] and `int1e_kin` def2-SVP 1.108 [1.051, 1.
 noise). Earlier states of the same change: before the pair ordering and the fixed-size kinetic derivative, `int1e_ipkin` 2.31
 and `1e` kinetic 1.10 (AKL028); with run-time side extents (not kept) `1e` kinetic 1.21 (AKL050). Nuclear attraction and all
 Coulomb / erf / erfc kernels are unchanged (no source change; nuclear and 2c sweep blocks bit-identical).
+
+## AKL011 (shared), 2026-12-26: COSX potentials kept across SCF iterations, `PointPotentialGrid` (W52 Q42, backlog row 45)
+
+Question (W52 Q42): which part of a COSX call are the R tables, and are they recomputed across densities, between
+the value and gradient calls and across SCF iterations? Profile (scratch driver `scratch/w52-q42/cosxprof.cpp`:
+decane / def2-SVP, 2800 points per atom = 89600 points as D5, threshold 1e-12, calls of 8192 points with a plan;
+gperftools, samples by full stack; AKL005 / AKL046, Xeon 8160):
+
+| call | Boys | Hermite R | Hermite-to-AO product | contraction, screening | MKL | OpenMP |
+|---|---|---|---|---|---|---|
+| K build (11 calls), 1 thread, 15.4 s | 37 % | 19 % | 19 % | 19 % | - | 5 % |
+| K build, 16 threads, 1.34 s | 33 % | 18 % | 18 % | 21 % | - | 4 % |
+| gradient step (3072-point batches), 1 thread: value 16.3 s + gradient 54.8 s; gradient call alone | 19 % | 12 % | 5 % | 31 % (derivative contraction) | 25 % | - |
+| gradient step, 16 threads: value 1.36 s + gradient 4.15 s | 17 % | 11 % | 4 % | 32 % | 22 % | 10 % |
+
+Within a call nothing is recomputed: one R table and product per kept (pair, 128-point block) for all densities
+(#46) and, in the gradient, for all derivative components. The value and gradient calls of a gradient step cannot
+share R bit for bit (order L with the value E against order L+1 with the derivative E; the Boys values of another
+mmax round differently). Every K build of an SCF evaluates the same R tables and products again; only F changes.
+Change: `PointPotentialGrid(plan, npts, points, factor_hint, opt, budget_bytes)` keeps the products (At columns, all
+points of a block) of the (pair, block)s a call with the hint keeps; `contract_point_potential(grid, ...)` takes them
+instead of evaluating Boys, Hermite and tgemm. Memory decane / def2-SVP at 1e-12: 1.45 GB per 8192 points (93 % of
+the stored columns are kept by the hint itself); a budget keeps the entries with the most evaluation work per byte
+(20 % of the bytes hold 51 % of the static cost).
+
+New bench case `bench/scf_cases_cosxgrid.hpp`: one K build on decane / def2-SVP, 22400 points (700 per atom) in
+8192-point calls, 1e-12; old = plan (A/B reference tree `w52-q42-base` fe9936a, same case with the plan), new = grids
+built outside the timed region with hint 10 |F|. `ab.sh` n = 10, shared AKL011 (FALLBACK, load about 70),
+`bench/20261226-024243-q42-pp16`:
+
+| case | new / old (95 % interval) | old -> new (median) |
+|---|---|---|
+| COSX SCF iteration decane 22400 points 1e-12, 1 thread | 0.270 [0.258, 0.283] | 3.92 s -> 1.09 s |
+| same, 16 threads | 0.323 [0.296, 0.353] | 0.370 s -> 0.118 s |
+| same, UHF (two calls per batch), 16 threads | 0.332 [0.313, 0.351] | 0.715 s -> 0.246 s |
+
+All other `pointpot` cases (32, the plan path with the new defaulted arguments): no difference inside the interval
+except COSX K sucrose non-symmetric UHF nd 4, 1.045 [1.006, 1.086]; rerun n = 12 (shared AKL018, `bench/20261226-031601-q42-sucrose16`): 0.972 [0.933, 1.013], the other three sucrose cases 0.996 .. 1.016, all no difference (noise of the loaded shared node; the plan path only gained null-pointer branches).
+
+Scratch driver on D5's 89600 points (interleaved plan / grid, memcmp of every G): 16 threads grid / plan 0.304
+[0.296, 0.312] (1.34 s -> 0.41 s per K build, 16.0 GB, build of the 11 grids 2.2 s = 1.7 K builds), UHF 0.302, budget
+3 GB 0.674 [0.663, 0.686]; 1 thread 0.297 (15.0 s -> 4.7 s, build 27 s), budget 3 GB 0.652. Break-even (grid build / time saved
+per K build): 2.4 iterations at 16 threads (2.2 / (1.34 - 0.41)), 2.7 at 1 thread (27.4 / (15.03 - 4.74)). memcmp mismatches 0 in every run.
+
+Accuracy: every grid call is bit-identical to the plan call (memcmp; unit tests over thresholds 1e-14 / 1e-10 / off,
+1 / 3 / 8 threads, ndens 1 / 3 / 12, budgets, omega, NaN in F, hint and coordinates; configurations A-E).

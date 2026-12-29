@@ -254,8 +254,9 @@ class PointPotentialPlan {
   struct Impl;  ///< implementation detail (opaque)
 
  private:
-  std::unique_ptr<const Impl> impl_;
+  std::shared_ptr<const Impl> impl_;  // shared with the PointPotentialGrids built from the plan
   friend const Impl& plan_impl(const PointPotentialPlan&);
+  friend class PointPotentialGrid;
 };
 
 /// point_potential with the plan's basis and pair data. Same layout and results as the overload with a Basis.
@@ -272,6 +273,80 @@ std::vector<double> contract_point_potential(const PointPotentialPlan& plan, std
 /// The ndens-density contract_point_potential with the plan's basis and pair data (same layout and results).
 void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, const double* points,
                               std::size_t ndens, const double* F, double* G, const ExecOptions& opt = {});
+
+/// Potentials of a FIXED point set kept for repeated contractions (W52 Q42): a COSX K build per SCF iteration
+/// contracts the same grid batch with a new density every time, so the potentials of a (shell pair, point block)
+/// never change. The grid evaluates the transposed potentials At[mu nu][point] of the (pair, block)s it selects once,
+/// for every point of the block, and the overloads below take them from memory instead of evaluating the Boys
+/// function, the Hermite integrals and their product with the pair data again; screening, schedule, contraction and
+/// sums are those of contract_point_potential(plan, ...).
+///
+/// RESULTS. contract_point_potential(grid, F, G, opt) is BIT-IDENTICAL to
+/// contract_point_potential(plan, grid.npts(), points, F, G, opt) (and the ndens overloads likewise) for every F,
+/// screening threshold, thread count, hint and budget: an entry holds exactly the bits the call would evaluate (each
+/// point's column of the Hermite integrals and of the product depends on that point only), and a kept (pair, block)
+/// the grid does not hold is evaluated as without it. Hence the rules of the plan overloads hold unchanged
+/// (thread-count independence, ndens = 1 equal to the single-density call, #46, NaN propagation).
+///
+/// SELECTION. The grid holds the (pair, block)s that contract_point_potential(plan, ..., factor_hint, opt) would
+/// evaluate at one point or more (the screening of opt.screening with the hint's factor maxima; all points of such a
+/// block are stored), restricted to the small-product path (K = nprim nherm <= 256, rows K <= 1024: every pair of
+/// def2-SVP for H to Ne; larger products, evaluated by the BLAS whose bits may depend on the number of points, are
+/// always evaluated per call). factor_hint is an npts x nbf matrix like F, e.g. the first SCF iteration's F
+/// scaled up (x 10) to cover later factors that grow; nullptr takes factor 1 everywhere (covers calls whose
+/// |F| <= 1; it builds a transient npts x nbf array of ones). A call whose factors keep a (pair, block) the grid does not hold evaluates it: only the time
+/// changes. MEMORY: an entry holds n_a n_b x (block points rounded up to 8) doubles; at threshold 1e-12 most
+/// (pair, point)s survive the screening, so a grid holds about 0.75 x npts x nbf^2 / 2 doubles (decane / def2-SVP,
+/// nbf 250: 1.4 GB per 8192 points; audit/w52/Q42_COSX_RCACHE.md). budget_bytes caps the bytes of the entries (data
+/// plus 16 bytes of index each; required: a grid without a cap grows as npts nbf^2); over the budget the entries are kept in order of decreasing evaluation cost per
+/// byte (static estimate nprim_a nprim_b (24 + nherm (2 + n_a n_b)) / (n_a n_b): contracted pairs first), then pair
+/// index, then block, while they fit (a prefix of that order; the rest is evaluated per call). memory_bytes() and the
+/// selection depend on the inputs and the budget only, not on opt.nthreads. Construction costs about two calls (it
+/// evaluates every point of a selected block).
+///
+/// opt of the construction: nthreads, screening (selection) and omega (the operator of the entries; every call must
+/// use the same omega, else std::invalid_argument). The per-thread scratch of construction and calls is that of
+/// contract_point_potential (Workload::PointPotential estimate, ExecOptions::workspace_bytes_max honoured).
+/// The grid keeps a copy of the points and shares the plan's state (its pair data stay alive with the grid): the
+/// plan may be destroyed or moved before the grid. Construction also holds 32 bytes per selected entry while it
+/// runs. Immutable after construction (several threads may call with one grid). Move-only; a
+/// moved-from grid is empty (npts() 0, the overloads throw std::invalid_argument). Gradient calls are not covered:
+/// contract_point_potential_gradient uses integrals of one more order whose low orders round differently.
+/// C ABI: bite_point_potential_grid_* (bite.h).
+class PointPotentialGrid {
+ public:
+  PointPotentialGrid(const PointPotentialPlan& plan, std::size_t npts, const double* points,
+                     std::size_t budget_bytes, const double* factor_hint = nullptr, const ExecOptions& opt = {});
+  ~PointPotentialGrid();
+  PointPotentialGrid(PointPotentialGrid&&) noexcept;
+  PointPotentialGrid& operator=(PointPotentialGrid&&) noexcept;
+
+  bool valid() const noexcept { return impl_ != nullptr; }
+  explicit operator bool() const noexcept { return valid(); }
+  /// Number of points and the grid's copy of them (3 npts); 0 / empty for a moved-from grid.
+  std::size_t npts() const noexcept;
+  std::span<const double> points() const noexcept;
+  /// nbf of the plan's basis (the columns of F and G); 0 for a moved-from grid.
+  std::size_t nbf() const noexcept;
+  /// Bytes held: entries, their index, the point copy. 0 for a moved-from grid.
+  std::size_t memory_bytes() const noexcept;
+  /// (pair, block) entries held, and selected by the hint before the budget (num_entries() <= requested_entries()).
+  std::size_t num_entries() const noexcept;
+  std::size_t requested_entries() const noexcept;
+
+  struct Impl;  ///< implementation detail (opaque)
+
+ private:
+  std::unique_ptr<const Impl> impl_;
+  friend const Impl& grid_impl(const PointPotentialGrid&);
+};
+
+/// contract_point_potential on the grid's points with its plan and entries: F and G npts x nbf (G overwritten, must
+/// not alias F). Bit-identical to contract_point_potential(plan, grid.npts(), points, F, G, opt).
+void contract_point_potential(const PointPotentialGrid& grid, const double* F, double* G, const ExecOptions& opt = {});
+/// ndens densities ([s][point][mu], as the ndens overload with a plan; bit-identical to it).
+void contract_point_potential(const PointPotentialGrid& grid, std::size_t ndens, const double* F, double* G,
+                              const ExecOptions& opt = {});
 
 /// contract_point_potential_gradient with the plan's basis and pair data; the plan must have been built with
 /// with_gradient = true (else std::invalid_argument). Same layout and results as the overload with a Basis.

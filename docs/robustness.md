@@ -71,7 +71,7 @@ the libFuzzer harness `tests/fuzz/fuzz_capi.cpp` (`-DBITE_BUILD_FUZZ=ON`, sectio
 ## 4. Undefined (the library cannot detect it)
 
 1. **A destroyed handle used again** (C: any handle after `*_destroy`; C++: a moved-from object other than
-   `PointPotentialPlan`, which reports it with `std::invalid_argument`). Double destroy is a double free.
+   `PointPotentialPlan` and `PointPotentialGrid`, which report it with `std::invalid_argument`). Double destroy is a double free.
 2. **Arrays shorter than the call declares.** Every C array has an explicit or implied length; the library trusts that
    the memory is there (NULL and wrong *declared* lengths are errors, section 2). Entity arrays (`shell_atom[nshell]`,
    `charge[ncharge]`, `xyz[3 ncharge]`, `pairs[2 npair]`, `atoms[natoms_list]`) must have the number of entries their
@@ -81,7 +81,8 @@ the libFuzzer harness `tests/fuzz/fuzz_capi.cpp` (`-DBITE_BUILD_FUZZ=ON`, sectio
    debug builds). The C accessors (`bite_basis_shell_*`) check the index and return `INVALID_ARGUMENT`.
 4. **Lifetime in C++.** `PointPotentialPlan`, `DensityFitter` and `StoredJK` keep their own copy of the basis: they are
    usable after the `Basis` they were built from is destroyed (tested). In C the same holds for `bite_point_potential_plan`,
-   `bite_fitter` and `bite_stored_jk` (tested under ASan). A `ShellView`, the span returned by `Engine`, and an
+   `bite_fitter` and `bite_stored_jk` (tested under ASan). `PointPotentialGrid` (C `bite_point_potential_grid`) shares
+   its plan's state: it stays usable after the plan is destroyed or moved (tested, also under ASan). A `ShellView`, the span returned by `Engine`, and an
    `Engine` that is fed views of a destroyed basis are undefined: the view points into its `Basis`. The C engine functions
    take the basis on every call and are safe; the caches of the engines never return the blocks of an earlier basis that
    happened to live at the same address (tested with 400 recycled bases).
