@@ -11,6 +11,22 @@
 
 #include "capi/capi_common.hpp"
 
+#include "core/cpu_features.h"
+BITE_CPU_GUARD_ANCHOR  // pulls cpu_guard.cpp (load-time CPU check) into every static link of this file
+// The layout of the option structs is part of the ABI (bindings such as examples/python_ctypes declare it, and old
+// binaries pass their own copies): it must not change. New options go elsewhere (e.g. bite_set_workspace_bytes_max).
+// Checked where double and int64_t are 8-byte aligned (x86-64, AArch64; not 32-bit x86 Linux).
+static_assert(alignof(double) != 8 || alignof(int64_t) != 8 ||
+                  (sizeof(bite_exec_options) == 40 && offsetof(bite_exec_options, nthreads) == 0 &&
+                   offsetof(bite_exec_options, omega) == 8 && offsetof(bite_exec_options, screening) == 16 &&
+                   offsetof(bite_exec_options, threshold) == 24 && offsetof(bite_exec_options, buffer_bytes) == 32),
+              "bite_exec_options layout changed: this breaks the C ABI");
+static_assert(alignof(double) != 8 || alignof(int64_t) != 8 ||
+                  (sizeof(bite_fit_options) == 64 && offsetof(bite_fit_options, exec) == 0 &&
+                   offsetof(bite_fit_options, metric) == 40 && offsetof(bite_fit_options, conserve_charge) == 44 &&
+                   offsetof(bite_fit_options, solver) == 48 && offsetof(bite_fit_options, max_condition) == 56),
+              "bite_fit_options layout changed: this breaks the C ABI");
+
 using namespace bite::capi;
 
 namespace {
@@ -71,10 +87,60 @@ int bite_version(int* major, int* minor, int* patch) {
   });
 }
 const char* bite_version_string(void) { return bite::version_string(); }
+int bite_cpu_supported(void) { return bite::cpu_supported() ? 1 : 0; }
 const char* bite_build_info(void) { return bite::build_info(); }
 const char* bite_last_error(void) { return last_error().c_str(); }
 int bite_release_memory(void) {
   return guard([&] { bite::release_memory(); });
+}
+int bite_retained_bytes(int64_t* bytes) {
+  return guard([&] {
+    require(bytes != nullptr, "bytes is NULL");
+    *bytes = static_cast<int64_t>(bite::retained_bytes());
+  });
+}
+
+int bite_workspace_bytes(int workload, const bite_basis* orb, const bite_basis* aux, const bite_exec_options* opts,
+                         int64_t ndens, int deriv, int gradient, const int64_t* nmo, int64_t* bytes) {
+  return guard([&] {
+    require(bytes != nullptr, "bytes is NULL");
+    require(workload >= BITE_WORKLOAD_ENGINE && workload <= BITE_WORKLOAD_B_TENSOR_Q_SLICE, "invalid workload");
+    const bool q_slice = workload == BITE_WORKLOAD_B_TENSOR_Q_SLICE;
+    const auto w = q_slice ? bite::Workload::ThreeCenter : static_cast<bite::Workload>(workload);
+    bite::WorkspaceArgs a;
+    a.q_slice = q_slice;
+    if (aux) a.aux = &B(aux, "aux");
+    a.ndens = ndens < 1 ? 1 : static_cast<std::size_t>(ndens);
+    a.deriv = deriv;
+    a.gradient = gradient != 0;
+    if (w == bite::Workload::MoEri) {
+      require(nmo != nullptr, "nmo is NULL");
+      for (int k = 0; k < 4; ++k) a.nmo[static_cast<std::size_t>(k)] = count(nmo[k], "nmo");
+    }
+    *bytes = static_cast<int64_t>(bite::workspace_bytes(w, B(orb), exec_of(opts), a));
+  });
+}
+
+int bite_workspace_bytes_atoms(int workload, const bite_basis* orb, const bite_basis* aux, const bite_exec_options* opts,
+                               int64_t ndens, int64_t natoms, int order, const int64_t* nmo, int64_t* bytes) {
+  return guard([&] {
+    require(bytes != nullptr, "bytes is NULL");
+    require(workload >= BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS && workload <= BITE_WORKLOAD_MULTIPOLE_HESSIAN,
+            "invalid workload");
+    const auto w = static_cast<bite::Workload>(workload);
+    bite::WorkspaceArgs a;
+    if (aux) a.aux = &B(aux, "aux");
+    a.ndens = ndens < 1 ? 1 : static_cast<std::size_t>(ndens);
+    a.natoms = natoms < 1 ? 1 : static_cast<std::size_t>(natoms);
+    require(order >= 0 && order <= 4, "order must be in 0..4");
+    a.order = order;
+    if (w == bite::Workload::CoulombDerivAtomsMo) {
+      require(nmo != nullptr, "nmo is NULL");
+      a.nmo[0] = count(nmo[0], "nmo");
+      a.nmo[1] = count(nmo[1], "nmo");
+    }
+    *bytes = static_cast<int64_t>(bite::workspace_bytes(w, B(orb), exec_of(opts), a));
+  });
 }
 
 int bite_exec_options_init(bite_exec_options* opts) {
@@ -86,6 +152,19 @@ int bite_exec_options_init(bite_exec_options* opts) {
     opts->screening = BITE_SCREEN_RIGOROUS;
     opts->threshold = d.screening.threshold;
     opts->buffer_bytes = static_cast<int64_t>(d.buffer_bytes);
+  });
+}
+
+int bite_set_workspace_bytes_max(int64_t bytes) {
+  return guard([&] {
+    require(bytes >= 0, "workspace_bytes_max must be >= 0");
+    c_workspace_bytes_max() = static_cast<std::size_t>(bytes);
+  });
+}
+int bite_get_workspace_bytes_max(int64_t* bytes) {
+  return guard([&] {
+    require(bytes != nullptr, "bytes is NULL");
+    *bytes = static_cast<int64_t>(c_workspace_bytes_max());
   });
 }
 
@@ -395,6 +474,13 @@ int bite_engine_create(bite_engine** out, int spherical) {
 int bite_engine_destroy(bite_engine* engine) {
   delete engine;
   return BITE_OK;
+}
+int bite_engine_workspace_bytes(const bite_engine* e, int64_t* held, int64_t* peak) {
+  return guard([&] {
+    require(e != nullptr, "engine is NULL");
+    if (held) *held = static_cast<int64_t>(e->engine.workspace_bytes());
+    if (peak) *peak = static_cast<int64_t>(e->engine.workspace_peak_bytes());
+  });
 }
 
 int bite_engine_overlap(bite_engine* e, const bite_basis* ba, int64_t ia, const bite_basis* bb, int64_t ib,

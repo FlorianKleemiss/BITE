@@ -13,5 +13,8 @@ Pritchard et al., J. Chem. Inf. Model. 2019, 59, 4814). Please cite the original
   def2-svp, def2-tzvp, cc-pvdz, cc-pvtz, cc-pvqz, def2-universal-jkfit, def2-svp-rifit,
   def2-tzvp-rifit, cc-pv6z-rifit.
 - def2-qzvpp: no orbital-basis CSV available, not bundled.
+- def2-qzvppd.gbs (H-Ar): copied from DUSK data/basis (converted there from the PySCF 2.15.1 basis library,
+  Apache License 2.0, by DUSK tools/gen_lindep_refs.py; provenance in the file header); used by the bench case
+  ao_q4 (g functions on C, f on H).
 - The converted def2-SVP (H,C,O) was cross-checked against BSE: exponents identical, coefficients
   agree to < 5e-10.

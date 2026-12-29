@@ -216,15 +216,15 @@ void ecp_hessian(const Basis& basis, std::span<const EcpCenter> centers, const d
       // weights: D_mn + D_nm off the diagonal, D_mn on diagonal shell pairs (as ecp_gradient)
       std::vector<double>& w = st.w;
       w.resize(di * dj);
-      double wmax = 0.0;
+      bool nz = false;  // any weight != 0 (a NaN counts: it must not be skipped)
       for (size_t x = 0; x < di; ++x)
         for (size_t y = 0; y < dj; ++y) {
           const size_t mu = a.offset + x, nu = b.offset + y;
           const double v = i == j ? D[mu * n + nu] : D[mu * n + nu] + D[nu * n + mu];
           w[x * dj + y] = v;
-          wmax = std::max(wmax, std::abs(v));
+          nz |= v != 0.0;
         }
-      if (wmax == 0.0) continue;
+      if (!nz) continue;
       const size_t B = cdim(a) * cdim(b);
       std::vector<double>& wc = wk.h[10];
       std::vector<double>& tmp = wk.h[11];

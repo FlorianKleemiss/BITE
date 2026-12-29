@@ -2,7 +2,8 @@
 // every chunk must ADD its pairs. Until b114e70 contract_point_potential wrote each chunk's G over the previous
 // one (only the last chunk's pairs survived) for bases whose pair data exceed 256 MiB. Compared here against the
 // single-chunk default on a small basis: contract (to rounding, the chunk sums are added in another order),
-// point_potential (bit-identical: every element belongs to one pair), the COSX gradient and the contracted Hessian.
+// point_potential (bit-identical: every element belongs to one pair), the COSX gradient and the contracted Hessian;
+// several densities per call (issue #46) give each density the single call's bits under the same chunks.
 #include <doctest.h>
 
 #include <algorithm>
@@ -62,7 +63,17 @@ TEST_CASE("point potentials with many pair-data chunks equal the single-chunk re
     for (std::size_t cap : {std::size_t{1}, std::size_t{3000}}) {  // one pair per chunk; a few pairs per chunk
       CAPTURE(cap);
       const ChunkOverride guard(cap);
-      CHECK(max_rel(contract_point_potential(b, pts, F, o), G1) < 1e-13);
+      const Vec Gc = contract_point_potential(b, pts, F, o);
+      CHECK(max_rel(Gc, G1) < 1e-13);
+      // several densities (issue #46) with the same |F|: every chunk adds its pairs to each density's G
+      Vec F3 = F, G3(3 * np * n);
+      for (double x : F) F3.push_back(-x);
+      F3.insert(F3.end(), F.begin(), F.end());
+      contract_point_potential(b, np, pts.data(), 3, F3.data(), G3.data(), o);
+      bool same = true;
+      for (std::size_t k = 0; k < np * n; ++k)
+        same = same && G3[k] == Gc[k] && G3[np * n + k] == -Gc[k] && G3[2 * np * n + k] == Gc[k];
+      CHECK(same);
       CHECK(bit_equal(point_potential(b, few, o), A1));
       CHECK(max_rel(contract_point_potential_hessian(b, pts, D, o), H1) < 1e-13);
       contract_point_potential_gradient(b, pts, F, F, ga2, gp2, o);

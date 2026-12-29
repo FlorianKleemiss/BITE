@@ -22,7 +22,7 @@ std::size_t grid_size(int64_t npts, const double* xyz) {
 }
 
 std::size_t grid_components(int deriv) {
-  require(deriv >= 0 && deriv <= 3, "deriv must be in [0, 3]");
+  require(deriv >= 0 && deriv <= 4, "deriv must be in [0, 4]");
   return static_cast<std::size_t>(bite::ao_ncomp(deriv));
 }
 
@@ -35,7 +35,7 @@ int bite_ao_values(const bite_basis* basis, int64_t npts, const double* xyz, int
   return guard([&] {
     const bite::Basis& b = B(basis);
     const std::size_t n = grid_size(npts, xyz), nc = grid_components(deriv);
-    (void)exec_of(opts);
+    require(exec_of(opts).nthreads <= bite::max_nthreads, "nthreads exceeds bite::max_nthreads");
     check_out(out, nout, mul(nc, n, b.nbf()));
     bite::ao_values(b, n, xyz, deriv, out);
   });
@@ -48,7 +48,7 @@ int bite_ao_values_subset(const bite_basis* basis, int64_t nshell, const int64_t
     const bite::Basis& b = B(basis);
     const std::size_t ns = count(nshell, "nshell"), n = grid_size(npts, xyz), nc = grid_components(deriv);
     if (ns != 0) require(shells != nullptr, "shells is NULL");
-    (void)exec_of(opts);
+    require(exec_of(opts).nthreads <= bite::max_nthreads, "nthreads exceeds bite::max_nthreads");
     std::vector<std::size_t> indices;
     indices.reserve(ns);
     for (std::size_t s = 0; s < ns; ++s) {
@@ -65,7 +65,7 @@ int bite_ao_shell_radii(const bite_basis* basis, double threshold, int deriv,
   return guard([&] {
     const bite::Basis& b = B(basis);
     (void)grid_components(deriv);
-    (void)exec_of(opts);
+    require(exec_of(opts).nthreads <= bite::max_nthreads, "nthreads exceeds bite::max_nthreads");
     check_out(out, nout, b.nshell());
     const auto radii = bite::ao_shell_radii(b, threshold, deriv);
     if (!radii.empty()) std::copy(radii.begin(), radii.end(), out);
@@ -117,6 +117,19 @@ int bite_contract_point_potential(const bite_basis* basis, int64_t npts, const d
     check_in(F, nF, needed, "F");
     check_out(G, nG, needed, "G buffer");
     if (needed != 0) bite::contract_point_potential(b, n, xyz, F, G, op);
+  });
+}
+
+int bite_contract_point_potential_multi(const bite_basis* basis, int64_t npts, const double* xyz, int64_t ndens,
+                                        const double* F, int64_t nF, double* G, int64_t nG,
+                                        const bite_exec_options* opts) {
+  return guard([&] {
+    const bite::Basis& b = B(basis);
+    const std::size_t n = grid_size(npts, xyz), nd = count(ndens, "ndens"), needed = mul(nd, n, b.nbf());
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(F, nF, needed, "F");
+    check_out(G, nG, needed, "G buffer");
+    if (needed != 0) bite::contract_point_potential(b, n, xyz, nd, F, G, op);
   });
 }
 
@@ -198,6 +211,19 @@ int bite_point_potential_plan_contract(const bite_point_potential_plan* plan, in
     check_in(F, nF, needed, "F");
     check_out(G, nG, needed, "G buffer");
     if (needed != 0) bite::contract_point_potential(p, n, xyz, F, G, op);
+  });
+}
+
+int bite_point_potential_plan_contract_multi(const bite_point_potential_plan* plan, int64_t npts, const double* xyz,
+                                             int64_t ndens, const double* F, int64_t nF, double* G, int64_t nG,
+                                             const bite_exec_options* opts) {
+  return guard([&] {
+    const bite::PointPotentialPlan& p = plan_of(plan);
+    const std::size_t n = grid_size(npts, xyz), nd = count(ndens, "ndens"), needed = mul(nd, n, p.basis().nbf());
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(F, nF, needed, "F");
+    check_out(G, nG, needed, "G buffer");
+    if (needed != 0) bite::contract_point_potential(p, n, xyz, nd, F, G, op);
   });
 }
 

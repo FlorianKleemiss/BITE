@@ -8,10 +8,16 @@
 // Third derivatives (deriv 3) also use R3 = sum_p c_p (-8 a_p^3) e_p; for axes i, j, k (u = x, y, z, d = Kronecker):
 //   d_ijk chi = S_ijk R0 + (S_ij u_k + S_ik u_j + S_jk u_i + S_i d_jk + S_j d_ik + S_k d_ij) R1
 //             + (S_i u_j u_k + S_j u_i u_k + S_k u_i u_j + S (d_ij u_k + d_ik u_j + d_jk u_i)) R2 + S u_i u_j u_k R3
-// (d3_out in ao_grid_kernels.hpp). The polynomial and its derivatives are transformed to spherical once per point and shell; the
-// contractions then only differ in R0 .. R3. Orders 0 to 2 are compiled without any of the deriv-3 code
+// (d3_out in ao_grid_kernels.hpp). Fourth derivatives (deriv 4) also use R4 = sum_p c_p (16 a_p^4) e_p, generally
+// (R_n = sum_p c_p (-2 a_p)^n e_p; Leibniz over the angular part S and the radial part g):
+//   d^alpha chi = sum_{beta <= alpha} prod_i binom(alpha_i, beta_i) d^beta S d^(alpha - beta) g,
+//   d^gamma g   = sum_{j <= gamma/2} prod_i gamma_i! / (j_i! (gamma_i - 2 j_i)! 2^j_i) u^(gamma - 2j) R_(|gamma| - |j|)
+// (d4_one / dg_one in ao_grid_kernels.hpp, term tables built at compile time; the 35 d^gamma g once per contraction
+// and batch). The polynomial and its derivatives are transformed to spherical once per point and shell; the
+// contractions then only differ in R0 .. R4. Orders 0 to 2 are compiled without any of the deriv-3 code
 // (if constexpr; the radial sums keep three entries per contraction there), so their results and code are
-// those of before deriv 3 existed.
+// those of before deriv 3 existed; likewise orders 0 to 3 without the deriv-4 code, and components 0..19 of
+// deriv 4 are computed by the deriv-3 code (bit-identical prefix).
 //
 // Vectorised over points: batches of simd::width points in the outer loop (the output rows of a batch are
 // written front to back), shells inner, exp by the vector exp of simd_exp.hpp. Every output element is the
@@ -22,8 +28,9 @@
 // and leave it once per batch, row by row, through 4 x 4 register transposes (store_block). Writing the
 // per-shell results to a stack array and extracting them lane by lane into the rows was half the run time
 // at deriv 1 and 2 (sections switched off in turn, 2026-11-28); the transposes alone, without writing
-// straight into the buffer, were neutral (2026-11-26 and 2026-11-28). Also measured neutral: skipping
-// primitives whose exponential underflows in every lane.
+// straight into the buffer, were neutral (2026-11-26 and 2026-11-28). Also measured neutral (2026-11-26, scalar-era
+// code): skipping primitives whose exponential underflows in every lane; deciding it from the argument, before the
+// exp, is kept since 2026-12-24 (EXPONENTIALS below).
 // ANGULAR PART, l <= kLt = 6 (shell_ang<D, L>): compiled per l, so the cartesian polynomial and its
 // derivatives are straight-line code (exponents i, j, k known at compile time, no branches), and cart->sph is
 // unrolled from compile-time sparse rows of math/cart2sph_tables.inc (sph_ct: the non-zeros of each row in
@@ -36,7 +43,12 @@
 // point but 216 distinct (centre, exponent) pairs) evaluated the same exp several times. Per call, plan_exp
 // maps every primitive of the shell list to its first occurrence (same centre and exponent bit for bit, so the
 // same x, y, z, r^2 and a r^2): the first one computes and keeps it, the later ones load it. Bit-identical to
-// computing it again; a list without any repeat runs the plain loop. Profile before (2026-12-11, gperftools,
+// computing it again; a list without any repeat runs the plain loop. Exact zeros (W52 Q4, 2026-12-24): a primitive
+// with a r^2 > kernel::kExpNegZero in every lane of the batch has exp_neg exactly +0 there, so it is skipped with its
+// radial-sum updates; those would add +0 or -0 to sums that start at +0 and cannot become -0, so every bit is unchanged
+// (memcmp against the code before, orders 0..4); it pays for tight primitives on distant centres (docs/benchmarks.md,
+// W52 Q4). The shells of the list are also taken from Basis::shell once per call (plan_exp,
+// AoWork::views), not once per shell and batch. Profile before (2026-12-11, gperftools,
 // 1 thread, deriv 2): exp 19 % (benzene def2-TZVP, no repeats) and 27 % (benzene cc-pVQZ) of the ao_values
 // time; stores 39 / 33 %, shell_out 19 / 16 %, the other radial work about 15 %, cart->sph 4.5 / 5.8 %,
 // cartesian polynomial 3 / 4 %.
@@ -45,9 +57,17 @@
 // shortcut: deriv 3 (third derivatives, 2026-12-12, for a GGA XC Hessian) shares the d0-d2 machinery and had no
 // speed pass of its own: known-zero cartesian third derivatives (l < 3) are multiplied out, cart->sph runs over all
 // 20 components, d3_out recomputes the Kronecker sums per function.
+// deriv 4 (fourth derivatives, 2026-12-23, issue #48, for Hessians of Laplacian meta-GGAs): since W52 Q4 (2026-12-24)
+// shells of one primitive with 1 <= l <= 6 form components 20..34 from the separable form c e P_i(x) P_j(y) P_k(z)
+// (shell_ang_d4sep in ao_grid_kernels.hpp; within 5e-15 of the component maximum of the Leibniz sum, components 0..19
+// unchanged), d4 0.83 to 0.87 of the time before at 1 thread, 0.95 at 16 threads (docs/benchmarks.md).
+// shortcut: deriv 4 for s shells, contracted shells and l > 6 keeps the Leibniz sum: the 35 radial derivatives
+// d^gamma g per contraction also for shells whose functions need only some of them (only the Leibniz terms of zero
+// angular derivatives, |beta| > l, are left out, for l <= 6); cart->sph over all 35 components; the l > 6 path keeps
+// about 100 KB of stack (cart and sbuf of 35 components).
 // FILES. The kernels (angular part, shell_out, the batch loop) are in ao_grid_kernels.hpp; deriv 3 is evaluated in
 // its own translation unit, ao_grid_d3.cpp, entered from the public functions below for deriv > 2 (not from the
-// dispatcher eval). In this file, with the deriv-3 path inlined into the dispatcher or referenced from it as an
+// dispatcher eval), and deriv 4 in ao_grid_d4.cpp, entered from ao_grid_d3.cpp. In this file, with the deriv-3 path inlined into the dispatcher or referenced from it as an
 // internal function, the d0-d2 functions of this object moved by 15.7 KB (48 bytes modulo 64; the compiler places
 // internal functions in the order of first reference) and the dispatcher's d0/d1 code changed its block layout;
 // the d0-d2 bench cases then measured 1 to 3 % slower (Skylake-SP, AKL008/AKL011, 2026-12-12, same instructions
@@ -78,13 +98,14 @@ struct AoWork final : drv::Retained {
     std::uint32_t pos, stamp;
   };
   std::vector<vd> radial, obuf, ecache;
+  std::vector<ShellView> views;       // the shells of the list (plan_exp)
   std::vector<int> eplan;             // per primitive of the shell list, see plan_exp
   std::vector<unsigned char> sreuse;  // per shell of the list: 1 if eplan has a non-zero entry for it
   std::vector<ExpKey> etab;           // open-addressing hash table of plan_exp, entries valid when stamp matches
   std::uint32_t stamp = 0;
   std::size_t doubles() const noexcept override {
     return (radial.capacity() + obuf.capacity() + ecache.capacity()) * W +
-           (eplan.capacity() * sizeof(int) + sreuse.capacity() + etab.capacity() * sizeof(ExpKey) + sizeof(double) -
+           (views.capacity() * sizeof(ShellView) + eplan.capacity() * sizeof(int) + sreuse.capacity() + etab.capacity() * sizeof(ExpKey) + sizeof(double) -
             1) / sizeof(double);
   }
 };
@@ -104,8 +125,9 @@ std::size_t plan_exp(const Basis& basis, const std::size_t* shells, std::size_t 
   const std::size_t mask = w.etab.size() - 1;
   std::size_t nslot = 0, q = 0;
   w.eplan.clear();
+  w.views.resize(nsh);
   for (std::size_t s = 0; s < nsh; ++s) {
-    const ShellView sh = basis.shell(shells ? shells[s] : s);
+    const ShellView sh = w.views[s] = basis.shell(shells ? shells[s] : s);
     if (2 * (q + static_cast<std::size_t>(sh.nprim)) > w.etab.size()) {  // load factor 1/2: grow, start again
       w.etab.assign(2 * w.etab.size(), AoWork::ExpKey{});
       w.stamp = 0;
@@ -181,7 +203,7 @@ void eval(const Basis& basis, const std::size_t* shells, std::size_t nsh, std::s
     case 0: return eval<0>(basis, shells, nsh, nbf_out, npts, pts, out);
     case 1: return eval<1>(basis, shells, nsh, nbf_out, npts, pts, out);
     case 2: return eval<2>(basis, shells, nsh, nbf_out, npts, pts, out);
-    default: throw std::invalid_argument("bite::ao_values: deriv must be 0, 1, 2 or 3");
+    default: throw std::invalid_argument("bite::ao_values: deriv must be 0, 1, 2, 3 or 4");
   }
 }
 
@@ -216,11 +238,14 @@ void ao_values(const Basis& basis, std::span<const std::size_t> shells, std::siz
 // the cart->sph table spherical), and q_m bounds every |d^gamma G / G|, |gamma| = m, with |x_i| <= r: the
 // derivative of exp(-a x^2) is (-sqrt a)^k H_k(sqrt a x) G, and |H_k| is below the polynomial with absolute
 // coefficients, giving q_0 = 1, q_1 = 2 a r, q_2 = 4 a^2 r^2 + 2 a, q_3 = 8 a^3 r^3 + 12 a^2 r (H_3 = 8t^3 - 12t; the
-// mixed orders give products of lower ones, (4 a^2 r^2 + 2 a) 2 a r and (2 a r)^3, both below q_3). All terms are
+// mixed orders give products of lower ones, (4 a^2 r^2 + 2 a) 2 a r and (2 a r)^3, both below q_3),
+// q_4 = 16 a^4 r^4 + 48 a^3 r^2 + 12 a^2 (H_4 = 16t^4 - 48t^2 + 12; the mixed orders q_3 q_1 = 16 a^4 r^4 + 24 a^3 r^2,
+// q_2^2 = 16 a^4 r^4 + 16 a^3 r^2 + 4 a^2, q_2 q_1^2 = 16 a^4 r^4 + 8 a^3 r^2 and q_1^4 are below q_4). All terms are
 // c a^j r^m G_p, which decrease beyond sqrt(m / 2a) <= sqrt((l + deriv) / 2 amin), and are at most
-// c a^j (m/2a)^(m/2) e^(-m/2) everywhere. The terms of orders 0..2 are those of before deriv 3 (same radii).
+// c a^j (m/2a)^(m/2) e^(-m/2) everywhere. The terms of orders 0..2 are those of before deriv 3 and those of order 3
+// those of before deriv 4 (same radii).
 std::vector<double> ao_shell_radii(const Basis& basis, double threshold, int deriv) {
-  if (deriv < 0 || deriv > 3) throw std::invalid_argument("bite::ao_shell_radii: deriv must be 0, 1, 2 or 3");
+  if (deriv < 0 || deriv > 4) throw std::invalid_argument("bite::ao_shell_radii: deriv must be 0, 1, 2, 3 or 4");
   // the outward search below only ends once the bound drops under threshold
   if (!(threshold > 0.0) || !std::isfinite(threshold))
     throw std::invalid_argument("bite::ao_shell_radii: threshold must be finite and > 0");
@@ -231,7 +256,7 @@ std::vector<double> ao_shell_radii(const Basis& basis, double threshold, int der
   };
   std::vector<double> radii(basis.nshell());
   std::vector<double> cmax;
-  std::vector<Term> terms[4];
+  std::vector<Term> terms[5];
   for (std::size_t s = 0; s < basis.nshell(); ++s) {
     const ShellView sh = basis.shell(s);
     cmax.assign(static_cast<std::size_t>(sh.nprim), 0.0);
@@ -268,17 +293,22 @@ std::vector<double> ao_shell_radii(const Basis& basis, double threshold, int der
         else if (mq == 2) {
           terms[n].push_back({binom * sk * 4.0, 2, sh.l - k + 2});
           terms[n].push_back({binom * sk * 2.0, 1, sh.l - k});
-        } else {
+        } else if (mq == 3) {
           terms[n].push_back({binom * sk * 8.0, 3, sh.l - k + 3});
           terms[n].push_back({binom * sk * 12.0, 2, sh.l - k + 1});
+        } else {
+          terms[n].push_back({binom * sk * 16.0, 4, sh.l - k + 4});
+          terms[n].push_back({binom * sk * 48.0, 3, sh.l - k + 2});
+          terms[n].push_back({binom * sk * 12.0, 2, sh.l - k});
         }
       }
     }
     const auto bound = [&](double r) {
-      double V[4] = {0.0, 0.0, 0.0, 0.0};  // sum_p cmax a^j exp(-a r^2)
+      double V[5] = {0.0, 0.0, 0.0, 0.0, 0.0};  // sum_p cmax a^j exp(-a r^2)
       for (int p = 0; p < sh.nprim; ++p) {
-        const double e = std::exp(-sh.exps[p] * r * r), a = sh.exps[p], pa[4] = {1.0, a, a * a, a * a * a};
-        for (int j = 0; j <= 3; ++j) V[j] += cmax[p] * pa[j] * e;
+        const double e = std::exp(-sh.exps[p] * r * r), a = sh.exps[p];
+        const double pa[5] = {1.0, a, a * a, a * a * a, a * a * a * a};
+        for (int j = 0; j <= 4; ++j) V[j] += cmax[p] * pa[j] * e;
       }
       double best = 0.0;
       for (int n = 0; n <= deriv; ++n) {
@@ -298,7 +328,7 @@ std::vector<double> ao_shell_radii(const Basis& basis, double threshold, int der
         for (const Term& t : terms[n]) {
           double v = 0.0;
           for (int p = 0; p < sh.nprim; ++p) {
-            const double a = sh.exps[p], pa[4] = {1.0, a, a * a, a * a * a};
+            const double a = sh.exps[p], pa[5] = {1.0, a, a * a, a * a * a, a * a * a * a};
             v += cmax[p] * pa[t.j] * std::pow(std::sqrt(t.m / (2.0 * a)), t.m) * std::exp(-0.5 * t.m);
           }
           acc += t.coef * v;
@@ -327,8 +357,8 @@ ao_detail::Work ao_detail::prepare(drv::ThreadState& st, const Basis& basis, con
   work.obuf.resize(static_cast<std::size_t>(ncomp) * nbf_out);
   const std::size_t nslot = plan_exp(basis, shells, nsh, work);
   if (nslot > 0) work.ecache.resize(nslot);
-  return {{work.radial.data()}, {work.obuf.data()}, {work.ecache.data()}, {work.eplan.data()}, {work.sreuse.data()},
-          nslot};
+  return {{work.radial.data()}, {work.obuf.data()}, {work.ecache.data()}, {work.views.data()}, {work.eplan.data()},
+          {work.sreuse.data()}, nslot};
 }
 
 }  // namespace bite

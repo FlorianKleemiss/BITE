@@ -50,6 +50,17 @@ against `erfc_boys_ref.py` (>= 40 digits, 1618 points, m <= 40, T in [0, 1e9], u
 Each case depends only on (seed, class, case, maxl); failures print a one-line reproduction; the summary lists
 per route the failures and the worst error per total-L band.
 
+## Test time scaling (slow builds)
+Sanitizer, valgrind and emulator runs are 3-10 times slower than the normal build. Two knobs, no source edits:
+- `BITE_TEST_TIME_SCALE` (environment, float > 0, default 1; invalid values count as 1) multiplies the limit of the
+  in-test watchdogs: `unit.test_jk_window_stress` (900 s, above its ctest TIMEOUT of 600 s, so ctest decides on a loaded machine; slow builds also raise the ctest TIMEOUT property, see below) and `unit.test_robustness` (240 s without progress). Helper:
+  `tests/common/time_scale.hpp`. Example: `BITE_TEST_TIME_SCALE=4 ctest -R test_jk_window_stress`.
+- The ctest `TIMEOUT` properties (CMake, unchanged) are not scaled by `ctest --timeout` (that only sets the default for
+  tests without a property; `CTEST_TEST_TIMEOUT` likewise). To scale them, set the property again from a file listed in
+  the directory property `TEST_INCLUDE_FILES` (read by ctest after the tests are defined), as `scripts/san.sh` does:
+  `set_tests_properties(stress.smoke PROPERTIES TIMEOUT 600)`.
+A hang is still caught: the limits are only longer, never off. `scripts/verify.sh` leaves both at their defaults.
+
 ## Error metric
 Errors are max|difference| / scale with scale = max(natural scale, max|reference block|): Cauchy-Schwarz
 (sqrt of the diagonal maxima of the positive operator: S, T, sum |q|/r, (ab|ab)(c|c) ...; overlap times
@@ -153,15 +164,25 @@ element unless said otherwise.
 | `coulomb_2c_hessian` (omega 0 / erf / erfc, spherical and Cartesian, contracted, l = 0..8) | libcint `int2c2e_ipip1` (both centres) and `int2c2e_ip1ip2`, every ordered shell pair, contracted in the test; 5-point central differences (h = 1e-3 bohr) of `coulomb_2c_gradient` | `ref.test_ref_hessian_2c`, `properties.test_hessian_coulomb_2c` | libcint 1.6e-12, FD 1.1e-11 (below) |
 | `coulomb_3c_hessian` (omega 0 / erf / erfc, spherical and Cartesian, contracted, orbital s-g, aux to l = 8, coincident atoms) and its (ab\|c) second-derivative blocks (internal) | libcint `int3c2e_ipip1` / `ipvip1` / `ip1ip2` / `ipip2`, every ordered pair and aux shell, contracted in the test; 5-point central differences of `coulomb_3c_gradient`; blocks: libcint per block (l <= 4/4/5) and 5-point FD of `DerivEngine::coulomb` (l = 5..8) | `ref.test_ref_hessian_3c`, `ref.test_ref_hess_3c_blocks`, `properties.test_hessian_coulomb_3c`, `properties.test_hess_3c_blocks_fd` | libcint 1.7e-13, FD 1.4e-11; blocks 1.1e-12 / 2.2e-10 (below) |
 | `coulomb_3c_hessian` screening (default 1e-14, 1e-10, 1e-7, 1e-4; off) | the unscreened result of the same driver; screening off also against the code before screening (3b5a79f), bit for bit | `properties.test_hessian_3c_screening` | <= skipped triples x threshold per element (measured 0.002 to 1.9 threshold); off: identical bits |
-| `coulomb_4c_hessian` (J, K, J+K, omega 0 / erf / erfc, spherical and Cartesian, contracted, coincident atoms; screening 1e-14 .. 1e-4, off) and its (ab\|cd) second-derivative blocks (internal) | 5-point central differences (h = 1e-3 bohr) of `coulomb_4c_gradient`; plain-loop contraction of the 78-component blocks over every ordered quartet; blocks: libcint `int2e_ipip1` / `ipvip1` / `ip1ip2` per block (l <= 3), 5-point FD of `DerivEngine::coulomb` (l = 4..8); screening: the unscreened driver | `properties.test_hessian_coulomb_4c`, `ref.test_ref_hess_4c_blocks`, `properties.test_hess_4c_blocks_fd` | FD 6.7e-12, blocks contraction 1.1e-14; blocks libcint 1.4e-12 / FD 8.2e-11; screening <= skipped quartets x threshold (below) |
+| `coulomb_3c_hessian_general`, `coulomb_2c_hessian_general` (general weights, BITE #50; omega 0 / erf / erfc, spherical and Cartesian, dense and callback form, screening 1e-14 .. 1e-4, off) | rank 1 against `coulomb_3c_hessian` / `coulomb_2c_hessian`; rank-3 non-symmetric weights against 5-point central differences of the sum of factorised gradients; random dense weights against the plain-loop contraction of the 45-component blocks (3c) and against `sum_P coulomb_2c_hessian(e_P, G[P])` (2c); callback against dense; screened against unscreened | `properties.test_hessian_general_weights` | rank 1: 3c 4.3e-15, 2c identical bits; FD 2.5e-12; blocks 1.2e-14; callback identical bits (off); screening <= skipped x threshold (below) |
+| `coulomb_4c_hessian` (J, K, J+K, omega 0 / erf / erfc, spherical and Cartesian, contracted, coincident atoms; screening 1e-14 .. 1e-4, off) and its (ab\|cd) second-derivative blocks (internal) | 5-point central differences (h = 1e-3 bohr) of `coulomb_4c_gradient`; plain-loop contraction of the 78-component blocks over every ordered quartet; blocks: libcint `int2e_ipip1` / `ipvip1` / `ip1ip2` per block (l <= 3), 5-point FD of `DerivEngine::coulomb` (l = 4..8); screening: the unscreened driver | `properties.test_hessian_coulomb_4c`, `ref.test_ref_hess_4c_blocks`, `properties.test_hess_4c_blocks_fd` | FD 6.7e-12, blocks contraction 1.1e-14; blocks libcint 1.4e-12 / FD 8.2e-11; screening <= skipped quartets x threshold (below); the fused kernel `contract_coulomb_4c_hess` against the three `contract_coulomb_4c_deriv*` calls on every ordered quartet of the synthetic l <= 3 basis (both view layouts, omega 0 / +-0.3): <= 5.1e-14 of the quartet's largest value; exponent disparity (W52 G2 / Q36: two atoms, one s or p primitive each, exponent ratio up to 1e6, against mpmath at 70 digits, 14 cases): <= 8.4e-16 of max\|H\| (before the rigid-shift view of pairs on one atom 7.4e-10), the view `kHessNeedR2` against AA + AB + BA + BB: 4.0e-15 |
+| `multipole_hessian` (orders 0..4; spherical and Cartesian, l = 0..8) | 5-point central differences (h = 1e-3 bohr) of the gradient contracted from `multipole_deriv` (ip1, l+-1 method); row sums against the gradient of the order - 1 multipole (origin derivative); order 0 against `overlap_hessian`; dipole: libcint `int1e_ipipr`, `int1e_iprip` with the common origin, every block directly; see the section below | `properties.test_hessian_multipole`, `ref.test_ref_hessian_multipole` | FD: 5.3e-11; row sums 4.2e-14; libcint molecules 9.9e-14, l <= 8: 1.2e-10 |
+| `multipole_deriv_atoms` (orders 0..4) | 5-point central differences (h = 1e-3 bohr) of `multipole()`; `multipole_deriv` (ip1) + transpose; sum over atoms against `e_x(c) multipole(order - 1)`; `sum D out` against the `multipole_deriv` gradient | `properties.test_hessian_multipole` | FD: 3.5e-11; ip1 3.0e-14; origin term 7.3e-14 |
 | `nuclear_deriv_atoms` | 5-point central differences (h = 1e-3 bohr) of `nuclear()`, shells and charges moved with their atom; `sum D out` against `nuclear_gradient`; sum over atoms against 0 or `-DerivEngine::nuclear_all` of the fixed charges; all charges fixed against `nuclear_deriv` (ip1) + transpose; see the section below | `properties.test_deriv_atoms_nuclear` | FD: 2.4e-11; gradient 1.7e-14; invariance 2.5e-15; `nuclear_deriv` 1.6e-15 |
+| `pnucp_deriv_atoms`, `pnucp_gradient` (BITE #45) | 5-point central differences (h = 1e-3 bohr) of `pnucp()`, shells and charges moved with their atom (l <= 8, every pair la, lb <= 5, sph and cart, contracted); libcint `int1e_ippnucp` (function centres) and `int1e_ipprinvp` per charge (operator centres, by invariance of each charge's term); `sum D out` against `pnucp_gradient`; sum over atoms; see the section below | `properties.test_pnucp_deriv`, `ref.test_pnucp_deriv` | FD: 5.2e-11; libcint 1.5e-12 (la + lb <= 7), 3.0e-9 above (libcint-limited); gradient 1.3e-14; invariance 2.1e-14 |
+
+| `coulomb_3c_deriv_atoms_density`, `coulomb_3c_deriv_atoms_coefficients`, `coulomb_2c_deriv_atoms` (omega 0 / erf / erfc, spherical and Cartesian, l <= 9, an auxiliary-only atom) | plain-loop contraction of the dense `coulomb_3c_deriv_orb/aux` and `coulomb_2c_deriv` tensors (screening off); 5-point central differences (h = 1e-3 bohr) of `sum D (mn\|P)`, `sum c (mn\|P)` and `(P\|Q) c` from `coulomb_3c` / `coulomb_2c`; contraction against `coulomb_3c_gradient` / `coulomb_2c_gradient`; sum over atoms; see the section below | `properties.test_deriv_atoms_coulomb` | dense 5.9e-15 (l <= 9: 1.6e-13); FD 3.8e-12 (l <= 9: 1.7e-10); gradient 1.3e-14; invariance 2.1e-15 |
+| `coulomb_4c_deriv_jk` (J, K, two densities one non-symmetric, omega 0 / 0.3 / -0.3, spherical and Cartesian, all atoms, subsets with repeats, single atoms, an atom without shells) | a loop over every ordered shell quartet of `DerivEngine::coulomb(a, b, c, d)` blocks (all four centres) contracted in the test; `tr(D' J)`, `tr(D' K)` against `coulomb_4c_gradient`; 5-point central differences (h = 1e-3 bohr) of the `build_jk` matrices; sum over atoms; screening 1e-14 .. 1e-6 against off; see the section below | `properties.test_deriv_jk_atoms`, `unit.test_capi` | loop 2.3e-14 relative; gradient 4.4e-15; FD 5.7e-12 (max \|K\| 0.81); screening <= threshold x skipped quartets; one skipped quartet (R12 shared-shell reproducer) <= 0.98 threshold |
+| `coulomb_3c_deriv_atoms_mo`, `coulomb_3c_deriv_atoms_half` (omega 0 / erf / erfc, spherical and Cartesian, l <= 9, an auxiliary-only atom, non-contiguous atom shells) | plain-loop contraction of the dense `coulomb_3c_deriv_orb/aux` tensors with c1, c2 (screening off); 5-point central differences (h = 1e-3 bohr) of the half- and fully transformed `coulomb_3c`; sum over atoms; mo = c1^T half; see the section below | `properties.test_deriv_atoms_mo` | dense 6.0e-14 (real bases 1.1e-15); FD 2.4e-11 (real bases 1.1e-12); invariance 2.7e-15 |
 | `build_jk` (both overloads, several densities, non-symmetric density, J only / K only, erf, erfc, screening off / 1e-14 / 1e-9), `StoredJK` | libcint `int2e`, contracted in the test | `ref.test_ref_jk` | about 1e-13 |
 | `contract_3c_density`, `contract_3c_coefficients`, `DensityFitter::fit` / `solve`, `fit_density`, `coulomb_matrix`, `coulomb_matrix_ri` (Coulomb and overlap metric; solver Auto, Cholesky, Eigen) | libcint `int3c2e`, `int2c2e`, overlaps; long-double Gauss-Jordan in the test | `ref.test_ref_fitting` | contractions 2e-14; c 1.3e-9 (metric condition 5.5e7); J 1.8e-11 |
 | `inverse_root`, `apply_inverse_root`, `b_tensor_packed`, `b_tensor_pairs` (also a Q range) | the same; compared are X X^T with V^-1 and B B^T with (ab\|P) V^-1 (Q\|cd), since B is unique only up to a rotation | `ref.test_ref_fitting` | X X^T 2.4e-10; B B^T 3.2e-11 |
 | `point_potential`, `contract_point_potential` (omega 0, erf, erfc; points on, 1e-6 bohr off and 50 bohr from nuclei) | libcint `int1e_rinv` with the origin on each point; erf through `PTR_RINV_ZETA` = omega^2 | `ref.test_ref_point_potential` | 1.5e-13 |
 | `point_potential_hessian` (Coulomb, erf, erfc; Cartesian and spherical) | libcint `int1e_ipiprinv` and `int1e_iprinvip` combined by translational invariance; erf via `PTR_RINV_ZETA` | `ref.test_ref_point_potential` | 1e-11 absolute + 1e-10 relative per element |
+| `point_potential`, `contract_point_potential` block tests of the screening (issue #47) | The per-point rule alone with the indexed contraction (test hook `drv::set_point_potential_block_tests(false)`) and, on the sucrose bench data of issue #47 (97830 points, factors w X D and w X dD, thresholds 1e-14 to 1e-8), the code before the change | `properties.test_point_potential`; scratch driver for the bench data (`benchmarks.md`, issue #47) | bit-identical (memcmp): butane / def2-SVP, compact and scattered point blocks, factors X D at scale 1 and 1e-6, thresholds 1e-14 to 1e-4, omega 0 and erfc, plan and no plan, dense tensor, NaN and infinite point coordinates (review R8 reproducer); every block outcome taken. Bench data: 10 G arrays of 4.2e7 doubles identical to the code before |
+| `contract_point_potential`, `contract_point_potential_gradient` with several densities (issue #46) | The single-density calls (same binary and the tree before the change), `Screening::off()`, the kept (pair, point) counts (test hook `drv::point_potential_block_stats`) | `properties.test_point_potential`, `unit.test_point_potential_chunks`, `unit.test_capi`; scratch driver on the sucrose bench data (`benchmarks.md`, issue #46) | `ndens = 1` bit-identical (memcmp) to the single call (tests; bench data 4.2e7 doubles against the tree before); kept set = union (counts between the largest single count and the sum); `F, -F, 0.5 F` give exactly the single, negated and halved bits; each density within `nbf * threshold` of `Screening::off()` (butane / def2-SVP, nd 1..8, thresholds 1e-14..1e-8, omega 0 / erfc; bench data: max |G - G(off)| / (nbf tau) <= 0.024 for nd 1..8, 1e-14..1e-8); against separate calls at most 0.022 nbf tau; threads 1 / 3 / 16 and plan / no plan identical; gradient: `ndens = 1` and threshold 0 bit-identical, each density within the point-gradient bound, negated left factor exactly negated |
 | `contract_point_potential_hessian` (same operators and bases) | Plain contraction with an AO density after assembling the Hessian from the same libcint integrals | `ref.test_ref_point_potential` | 1e-11 absolute + 1e-10 relative per component |
-| `contract_point_potential_gradient` (Coulomb, erf, erfc; Cartesian and spherical) | libcint `int1e_iprinv` and translational invariance. A moving-grid COSX assembly also checks AO-value and weight response against finite differences. | `ref.test_ref_point_potential`, `properties.test_point_potential` | 1e-11 absolute + 1e-10 relative against libcint, 3e-10 absolute against finite differences |
+| `contract_point_potential_gradient` (Coulomb, erf, erfc; Cartesian and spherical) | libcint `int1e_iprinv` and translational invariance. A moving-grid COSX assembly also checks AO-value and weight response against finite differences. Screening (issue #42): the derivative envelope bound against every derivative element of random shell pairs (l <= 4, one-hot factors); screened against `Screening::off()` within the per-(pair, point) contract of the header (water dimer / def2-SVP and a random basis, thresholds 1e-14, 1e-10, 1e-7); threshold 0 bit-identical to `Screening::off()` | `ref.test_ref_point_potential`, `properties.test_point_potential` | 1e-11 absolute + 1e-10 relative against libcint, 3e-10 absolute against finite differences; bound: largest true/bound 0.056 (no element above it); screened: largest difference / allowed 0.012 |
 | `pnucp` | libcint `int1e_pnucp` and 50-digit nuclear-attraction differences | `ref.test_pnucp`, `properties.test_pnucp_high_l` | sampled Cartesian elements of the (6,6) and (9,8) blocks agree to 1e-11 relative |
 | `ao_values` (derivative order 0-3, spherical and Cartesian, l up to 7, general contraction), `ao_shell_radii` (order 0-3), `ao_shells_in_block` | plain-loop evaluation from the libcint environment arrays with libcint's cart->sph (`CINTc2s_ket_sph`); order 3 also 5-point differences of order 2 and closed forms (see below) | `ref.test_ref_ao_values`, `properties.test_ao_grid` | 3.9e-14 (orders 0-2) and 1.0e-13 (order 3) of the column maximum. Values and derivatives of skipped shells are below the cutoff. |
 | Fourier shell blocks, density contraction and real adjoint | Closed form for 100,000 Gaussian reflections, real-space quadrature at nonzero wave vectors, libcint overlap at zero frequency | `properties.test_fourier`, `ref.test_ref_mo_fourier` | up to 2e-15 absolute per reflection in the large-batch test |
@@ -175,7 +196,8 @@ element unless said otherwise.
 Not covered by an independent reference inside `ref.test_ref_fitting`: `conserve_charge` and the `charges`
 argument of `solve`, the eigen path with dropped eigenvectors, a range-separated metric, Cartesian orbital
 bases. `ao_shell_radii` is tight, not generous: the largest reference value outside a reported radius was
-0.999998 of the threshold for values, 0.997 for first, 0.90-0.97 for second and 0.77-0.89 for third derivatives.
+0.999998 of the threshold for values, 0.997 for first, 0.90-0.97 for second, 0.77-0.89 for third and 0.61-0.84 for
+fourth derivatives.
 
 ### `ao_values` third derivatives (AKL007, 2026-12-12)
 
@@ -203,6 +225,38 @@ order 2. Checks (`properties.test_ao_grid`, `ref.test_ref_ao_values`, `unit.test
   (`cmp`).
 - `ao_shell_radii(deriv = 3)` (Hermite bound q_3 = 8 a^3 r^3 + 12 a^2 r): largest reference value outside the
   radius 0.77-0.89 of the threshold; radii for orders 0-2 unchanged.
+
+### `ao_values` fourth derivatives (AKL007, 2026-12-23, issue #48)
+
+Order 4 appends the fifteen unique fourth derivatives (xxxx xxxy xxxz xxyy xxyz xxzz xyyy xyyz xyzz xzzz yyyy yyyz
+yyzz yzzz zzzz) after the twenty components of order 3, for analytic Hessians of Laplacian meta-GGAs. Checks
+(`properties.test_ao_grid`, `ref.test_ref_ao_values`, `unit.test_capi`):
+
+- libcint-convention reference (as for order 3, the closed-form 1D derivatives extended to order 4: d^4/dx^4 x^i
+  exp(-a x^2) written out by hand), the same molecules and random shells l = 0..7, spherical and Cartesian, full and
+  shell-list form: at most 4.0e-13 of the column maximum (random Cartesian shells; molecules 2.1e-15 to 9.2e-15;
+  criterion 1e-12).
+- 5-point central differences of order 3, random shells l = 0..8 (l = 7, 8: runtime-l path), 1-3 primitives,
+  general contraction, spherical and Cartesian; points random around the centres and, for every shell, on its centre,
+  1e-3 and 0.3 bohr off it, and 4 and 7 bohr away. Every (third-derivative component, direction) pair, so each mixed
+  component is compared with the difference of each of its parents. Criterion 1e-8 of the largest analytic value of
+  the component over the functions of one l; measured, largest over l: 1.8e-11 / 6.3e-11 (spherical / Cartesian,
+  h = 1e-4), 3.2e-11 / 9.4e-11 (5e-5), 5.1e-11 / 2.4e-10 (2.5e-5), so round-off limited. With near points for only
+  five shells, the steps of the order-3 test (5e-4 .. 1e-4) left 1.4e-5 .. 2.2e-8 for a spherical l = 6 shell,
+  falling as h^4 (truncation), hence the shorter steps.
+- Closed forms for single primitives (Raw normalisation), spherical s / p / d and Cartesian s to g, all 35
+  components: 3.9e-15 of the component maximum (criterion 1e-13); s also against d_xxxx, d_xxyy, d_xxyz, d_yzzz of
+  exp(-a r^2) written out. `ao_comp` against the written-out component table (all 35).
+- Orders 0-3 are bit-identical prefixes of order 4 (memcmp), also in the shell-list form (with repeats). Blocks
+  evaluated from 1 and from 8 OpenMP threads equal the serial result bit for bit (memcmp, orders 0-4). Orders 0-3
+  against the library before the change (a442c42, `$B/wt/w52-base`), through the C API of both shared builds (one
+  dump program, `audit/w52/i48/aodump.cpp`): benzene def2-TZVP and cc-pVQZ, water cc-pV6Z, random shells l = 0..10,
+  spherical and Cartesian, 410 to 428 points (random, on and 1e-3 off every centre, four far points), full and
+  shell-list form, `ao_shell_radii` (1e-6, 1e-12) for each order: 586,288,288 bytes identical (`cmp`). Order 4 is
+  evaluated in its own translation unit (`src/core/ao_grid_d4.cpp`); orders 0-3 compile without its code
+  (`if constexpr`).
+- `ao_shell_radii(deriv = 4)` (Hermite bound q_4 = 16 a^4 r^4 + 48 a^3 r^2 + 12 a^2): largest reference value
+  outside the radius 0.61-0.84 of the threshold (water cc-pVTZ); radii for orders 0-3 unchanged (in the `cmp` above).
 
 PySCF's ECP code drops small blocks: in AuHCl it returns exactly 0 for three shell-pair blocks (H f with Cl p,
 H g with Cl s and with Cl p, about 6.8 bohr from Au) where BITE gives 5.6e-11 to 1.4e-10 and gradient
@@ -446,6 +500,49 @@ unscreened one by at most (skipped triples) x threshold. `properties.test_hessia
   49.5 % of 22.8 M triples, 4.1e-13 (max|H| 97), of which the summation order alone (threshold 1e-300, which only cuts
   the chunks differently) gives 4.2e-13; decane with random D and c: 14.2 %, 1.4e-14.
 
+### Low-rank weights and the C callback form (W52 q7, AKL007, 2026-12-24)
+
+`properties.test_hessian_general_weights`, relative to max|H|:
+
+* `coulomb_3c_hessian_lowrank` (every route forced: factorised, fused, general, and Auto) against the dense
+  `coulomb_3c_hessian_general` of the same Gamma and against the sum of `rank` factorised calls: water def2-SVP +
+  jkfit, RI-K factors of the first 1, 2, 3 and all occupied orbitals (rank 1, 3, 6, 15), spherical and cartesian,
+  omega 0 / -0.3, screening off (<= 1e-13 asserted) and default (<= 1e-11 asserted): largest measured 2.2e-14.
+  Random non-symmetric factors on the synthetic system (orb l <= 4, aux l <= 8, coincident atoms), rank 1, 2, 4, 7, both
+  routes, omega 0 / -0.3, spherical and cartesian: <= 1e-13 asserted.
+* 1 / 3 / 16 threads: bit-identical for every route, rank 3 and 10, screening off and default; zero factors, a rank of
+  zeros, rank 0 (zero result), argument errors (null pointers, wrong span sizes, bad omega, wrong natom).
+* C ABI: `bite_coulomb_3c_hessian_lowrank` bit-identical to the C++ call (rank 3 and 10), size / null / negative-rank errors;
+  `bite_coulomb_3c_hessian_general_cb` bit-identical to the C++ callback form (symmetric flag 1) and within 1e-13 for
+  flag 0, with and without `bound`, screening off / default; a failing `block` (first or fifth call, code 7) and a
+  failing `bound` give `BITE_ERR_INTERNAL` with the message and leave the output array unchanged; NULL block, NULL
+  handle, NULL out and a too small `nout` give the argument / buffer errors.
+
+### General weights: `coulomb_3c_hessian_general`, `coulomb_2c_hessian_general` (W52 i50, AKL007, 2026-12-23)
+
+`properties.test_hessian_general_weights`, relative to max|H|:
+
+* rank 1, `Gamma = D (x) c` against `coulomb_3c_hessian`: water def2-SVP + jkfit (omega 0 / 0.3 / -0.3, spherical and
+  cartesian, screening off and default) 1.3e-15 to 1.8e-15; synthetic contracted orb l <= 4 / aux l <= 8 with two
+  coincident atoms 1.0e-15 (spherical), 4.3e-15 (cartesian). `G = c c2^T` against `coulomb_2c_hessian`: identical bits
+  (water jkfit, synthetic aux l <= 8, omega 0 / 0.3 / -0.3, 1 / 3 / 8 threads).
+* non-factorisable weights: rank-3 non-symmetric `Gamma = sum_t D_t (x) c_t` against a 5-point central difference
+  (h = 1e-3 bohr) of `sum_t coulomb_3c_gradient` (screening off): 1.1e-12 to 2.5e-12 (water def2-SVP + jkfit, omega
+  0 / 0.3 / -0.3, spherical and cartesian), against `sum_t coulomb_3c_hessian` 1.2e-15 to 3.8e-15; rank-3 `G` against
+  FD of `sum_t coulomb_2c_gradient` 5.4e-13 to 1.1e-12. Random dense `Gamma` against the 45-component blocks of
+  `kernel::coulomb_3c_hess` over every ordered pair (synthetic system) 8.1e-15 / 1.2e-14 (spherical omega 0 / cartesian
+  omega -0.3); random dense `G` against `sum_P coulomb_2c_hessian(e_P, G[P][.])` 3.7e-16 to 8.6e-16.
+* callback form: identical bits to the dense form without screening (symmetric RI-K weights through
+  `symmetric = true`, random non-symmetric weights through `symmetric = false`, 1 / 3 / 8 threads); screened with and
+  without a pair bound within (skipped triples) x tau of the unscreened result (water dimer RI-K: 74 / 932 / 5322 of
+  21006 triples skipped at 1e-14 / 1e-8 / 1e-5, max deviation 5.6e-17 / 2.2e-9 / 3.7e-6); a zero bound never calls
+  `block`; exceptions of `block` propagate.
+* screening with RI-K weights (butane def2-SVP + jkfit, core-guess orbitals, fitted `d_ij`): see
+  implementation.md part 2 section 5.5; 1 / 3 / 8 threads identical bits at every threshold.
+* the existing `coulomb_2c_hessian` and `coulomb_3c_hessian` against the base a442c42 (installed libraries, one consumer
+  program, (H2O)6 def2-SVP + jkfit, spherical and cartesian, omega 0 / -0.3, 1 / 8 threads, 3c screened and off):
+  identical bytes (cmp).
+
 ### `coulomb_4c_hessian` and the (ab|cd) second-derivative blocks (S6-15/16, AKL007, 2026-12-12)
 
 `sum_t sum_mnkl W^t_mnkl d^2(mn|kl) / dR_A dR_B` with the weights of `coulomb_4c_gradient` (two terms, Da != Db,
@@ -521,6 +618,158 @@ plus its transpose restricted to the functions of `A` to 1.6e-15 / 9.2e-16 (COFN
 matrix is exactly symmetric; 1, 3 and 8 threads give bit-identical results, and so does a subset of the atoms in
 another order with repeats (benzene/def2-TZVP). `bite_nuclear_deriv_atoms` returns the C++ result bit for bit, with
 and without `charge_atom` (water/def2-SVP).
+
+### `multipole_hessian` and `multipole_deriv_atoms` (BITE #43, AKL007, 2026-12-23)
+
+`tests/properties/test_hessian_multipole.cpp`, `tests/ref/test_ref_hessian_multipole.cpp`; origin (0.31, -0.74,
+0.52) bohr (on no atom), random non-symmetric `D`, max |difference| relative to the largest element over all
+components. `multipole_hessian` against the 5-point central difference (h = 1e-3 bohr, criterion 1e-9) of the gradient
+`sum D dM/dR` contracted in the test from the ip1 tensor `multipole_deriv` (l+-1 method over the cartesian multipole
+kernels, independent of the Gauss-Hermite second-derivative kernel), every shell of an atom moved, the origin fixed.
+Row sums `sum_B H^c[A x][B y]` against `e_y(c)` times the gradient of the order - 1 component `c - e_y` (criterion
+1e-11). `multipole_deriv_atoms` against the 5-point central difference of `multipole()` (criterion 1e-9), against
+`multipole_deriv` plus its transpose restricted to the functions of the atom, and the sum over every atom against
+`e_x(c) multipole(order - 1)[c - e_x]` (criterion 1e-12). Worst over orders 0..4 (synthetic: `hessian_test_basis`,
+four atoms, l = 0..8, general contractions):
+
+| System | H: FD of the `multipole_deriv` gradient | H: row sums | `deriv_atoms`: FD of `multipole()` | ip1 | sum over atoms |
+|---|---|---|---|---|---|
+| water/cc-pVQZ sph | 1.1e-11 | 5.0e-15 | 6.6e-12 | 9.3e-16 | 7.1e-15 |
+| water/cc-pVQZ cart | 6.2e-12 | 3.4e-15 | 2.6e-12 | 1.0e-15 | 9.9e-15 |
+| synthetic l <= 8 sph | 5.3e-11 | 4.2e-14 | 3.5e-11 | 3.0e-14 | 7.3e-14 |
+| synthetic l <= 8 cart | 5.7e-12 | 6.7e-15 | 4.8e-12 | 5.3e-15 | 2.0e-14 |
+
+Dipole (order 1) against libcint's second-derivative dipole integrals with the common origin, `int1e_ipipr`
+(components `[u][v][c]`) for AA and BB and `int1e_iprip` (`[u][c][v]`) for AB, every ordered shell pair, pairs on one
+atom included: water/cc-pVQZ 2.0e-14 / 1.4e-14 (sph / cart), COFNH2/cc-pVTZ 6.0e-14 / 9.9e-14, synthetic l <= 8
+1.1e-10 / 1.2e-10 (libcint's digit loss at high l, as for the overlap); in libcint's sum the pairs on one atom (which
+`multipole_hessian` skips for order <= 1) cancel to 2.3e-15 of the magnitude of their terms. Order 0 equals
+`overlap_hessian` within 1e-13 (benzene/def2-TZVP). Every Hessian component and every derivative matrix is exactly
+symmetric; 1, 3 and 8 threads give bit-identical results (benzene/def2-TZVP, orders 1, 2), `H(D) = H((D + D^T)/2)`
+to 1e-13; a subset of atoms in another order with repeats and a shell-less atom gives the same doubles;
+`sum D out` matches the `multipole_deriv` gradient to 1e-12. One atom: dipole Hessian exactly zero, quadrupole
+`H^xx[x][x] = 2 sum D S`, `H^xy[x][y] = sum D S`. The C entry points return the C++ result bit for bit (water/def2-SVP,
+orders 1 and 2). Timing (skipped test case "timing:", Slurm node, decane/def2-SVP, 250 functions): `multipole_hessian`
+order 1 42 ms at 1 thread (6.2 ms at 8; `overlap_hessian` 5.1 / 1.0 ms, `multipole_deriv` order 1 22 / 4.0 ms), order
+2 84 / 12.7 ms; `multipole_deriv_atoms` for all 32 atoms (144 MB output) 318 / 89 ms. Single runs, not `ab.sh`.
+
+### `pnucp_deriv_atoms` and `pnucp_gradient` (AKL007, 2026-12-23, BITE #45)
+
+`out[A][x]` for every atom against the 5-point central difference of the matrix `pnucp()` when every shell and charge
+of atom `A` moves along `x` (h = 1e-3 bohr, criterion 1e-9 max |out|); `sum_mn D_mn out[A x]` against
+`pnucp_gradient` with a random non-symmetric `D` (criterion 1e-12 max |g|); `sum_A out[A x]` against zero (criterion
+1e-12 max |out|), with a fixed charge moved onto an extra atom for the cases that have one (the other atoms' matrices
+are then unchanged bit for bit). `properties.test_pnucp_deriv`:
+
+| System (charges) | FD of `pnucp()` | gradient | sum over atoms |
+|---|---|---|---|
+| water/cc-pVQZ sph / cart (nuclei) | 1.3e-11 / 3.3e-11 | 2.5e-15 / 4.3e-15 | 1.5e-14 / 2.1e-14 |
+| COFNH2/def2-SVP sph / cart (nuclei, one on a shell-less atom, one fixed) | 1.5e-11 / 1.7e-11 | 4.7e-15 / 1.3e-14 | 3.6e-15 / 7.0e-15 |
+| synthetic l <= 8 sph / cart (general contractions; 5 charges: two on one atom, one on a shell-less atom, one zero) | 4.4e-11 / 2.8e-11 | 1.4e-15 / 1.1e-14 | 1.8e-15 / 2.1e-15 |
+| every shell pair la, lb = 0..5, sph and cart (2 primitives, 2 contractions each; charges on both atoms, a shell-less atom, a fixed one) | 5.2e-11 (sph, la = 4, lb = 5) | 5.4e-15 | 1.4e-15 |
+| benzene/def2-TZVP sph (nuclei) | | 7.3e-15 | 1.9e-15 (gradient: 1.1e-14) |
+
+The finite differences are limited by their own truncation and rounding (about 1e-11 at this step).
+
+Independent reference (`ref.test_pnucp_deriv`): libcint `int1e_ippnucp` gives `<nabla p mu| V . p |nu>` (V of all
+charges, the electron gradient on the bra = minus the centre derivative) and `int1e_ipprinvp` with the rinv origin at
+charge `c` gives the same with `1/|r - C_c|`; the charge derivative of each charge's term follows from its own
+translational invariance, `dW^c/dC = -(dW^c/dA + dW^c/dB)`. Per atom `K`:
+`ref = -([mu on K] ip[mu nu] + [nu on K] ip[nu mu]) - sum_{c on K} q_c (iprv_c[mu nu] + iprv_c[nu mu])`. libcint takes
+`-|Z|` of every charge (g1e.c), so the charges there are positive integers. Largest deviation relative to max |ref|:
+water/def2-SVP and cc-pVTZ 8.3e-14, ammonia/def2-TZVP with a charge on a shell-less atom and a fixed one 2.3e-13
+(sph and cart); random contracted shells (up to 3 primitives, 2 contractions, exponents 0.08 to 60) for every la, lb
+<= 5, sph and cart: 1.5e-12 for la + lb <= 7 and 3.0e-9 above (cart la = 4, lb = 5). The latter is libcint's: its own
+translational sum of these reference matrices is up to 9.7e-10 there, ours 1e-15, and the 5-point difference of
+bite's `pnucp` agrees with bite at 5e-11 for the same shell pair classes. `pnucp_gradient` against the reference
+contracted with a random `D`: the same orders. 1, 3 and 8 threads give bit-identical results for both functions,
+and a subset of atoms in another order with repeats gives the same matrices bit for bit (benzene/def2-TZVP).
+`bite_pnucp_deriv_atoms` / `bite_pnucp_gradient` return the C++ results bit for bit (water/def2-SVP, with and without
+`charge_atom`) and reject what `bite_nuclear_deriv_atoms` / `bite_nuclear_gradient` reject.
+
+### Per-atom contracted RI derivatives (AKL007, 2026-12-23, BITE #51)
+
+`tests/properties/test_deriv_atoms_coulomb.cpp`, two random non-symmetric densities and two random vectors per case,
+every atom listed, screening off unless stated. Reference: the dense tensors `coulomb_3c_deriv_orb` (d/dA_mu, also
+read transposed for the nu centre), `coulomb_3c_deriv_aux` and `coulomb_2c_deriv` (both index orders), contracted by
+plain loops, as an independent code path (block kernel with full blocks, no contraction inside the kernel). Values
+are max |out - ref| / max |ref|, the largest over omega 0, 0.3 and -0.3. The criterion is 1e-13, and 1e-12 for the
+synthetic shells: with generally contracted l <= 9 shells, the derived centre B = -(A + C) carries rounding at the
+scale of the larger A and C pieces.
+
+| System | density form | coefficient form | 2c form | sum over atoms | vs gradient helpers |
+|---|---|---|---|---|---|
+| water/def2-SVP + jkfit sph / cart | 1.5e-15 / 1.5e-15 | 1.9e-15 / 9.9e-16 | 6.3e-16 / 7.1e-16 | 1.3e-15 | 2.5e-15 |
+| COFNH2/def2-SVP + jkfit sph / cart | 5.9e-15 / 4.7e-15 | 2.1e-15 / 1.5e-15 | 1.2e-15 / 1.8e-15 | 2.1e-15 | 4.1e-15 |
+| synthetic l <= 9 sph / cart (aux l <= 9, aux-only atom) | 7.6e-14 / 1.7e-14 | 1.6e-13 / 1.0e-14 | 6.8e-16 / 8.5e-16 | 7.7e-16 | 1.3e-14 |
+
+5-point central differences (h = 1e-3 bohr, every shell of the atom moved, omega 0 and -0.3) of the contracted
+integrals from `coulomb_3c` / `coulomb_2c`, criterion 1e-9 max |out|: water 3.8e-12, synthetic l <= 9 1.7e-10
+(coefficient form, cartesian). The bench program `audit/w52/i51/bench_deriv_atoms.cpp` (under the BITE root,
+outside the repository) compared all atoms of alanine and decane against the same dense contraction, with 1 and 4
+densities and vectors at the default screening: at most 9.0e-15. With 1, 3 and 8 threads (benzene/def2-SVP + jkfit, three densities and three vectors,
+screening off and default), the results are bit-identical. They are also bit-identical for a subset of the atoms in
+another order with repeats and a shell-less atom, and for one density or vector per call against three in one call.
+Each coefficient-form matrix is exactly symmetric. Default screening against off differs by 3.6e-15 (density form)
+and 8.3e-15 (coefficient form) absolute, against max |out| 22 and 11. The C entry points return the C++ result bit
+for bit (water, omega -0.3, explicit shell atoms).
+### `coulomb_4c_deriv_jk` (AKL007, 2026-12-24)
+
+`tests/properties/test_deriv_jk_atoms.cpp`, random generally contracted shells (l <= 3, two or three per atom, three
+atoms), spherical and Cartesian, two densities (a random symmetric one and a random non-symmetric one, which enters
+symmetrised). Reference: every ordered shell quartet, the four centre blocks of `DerivEngine::coulomb(a, b, c, d)` each
+added to the atom of its centre (`J[a][b] += g D_cd`, `K[a][c] += g D_bd`; DUSK's former way without its symmetry
+shortcuts). Largest deviation over omega 0, 0.3, -0.3, screening default and off: 2.3e-14 relative to max |J|, max |K|
+(criterion 1e-12); the same for an atom list `{2, 0, 2, 7}` (atom 7 has no shells: exact zeros; repeats bit-identical)
+and for every single-atom list (single-centre kernel calls). `sum_mn D'_mn J[k][x]_mn` and the same with `K` against
+`coulomb_4c_gradient(D', D, cj = 1)` / `(ck = 1)`, screening off, D' != D and D' = D, omega 0 / 0.3 / -0.3: 4.4e-15
+relative. 5-point central differences of `build_jk` (h = 1e-3 bohr, screening off) for every atom and direction: max
+|d| 3.4e-12 / 5.7e-12 (J / K, max |J| 0.83, max |K| 0.81; omega -0.3: 1.9e-12 / 3.4e-12). Sum over all atoms below
+1e-12 max |J| (criterion), every matrix exactly symmetric. Screening on the water dimer 10 A apart, def2-SVP, core
+density and a random density (rigorous bound: below threshold x skipped quartets per element):
+
+| threshold | max \|J - J_off\| sph / cart (max \|J\| 3.9) | max \|K - K_off\| sph / cart (max \|K\| 1.7 / 1.8) |
+|---|---|---|
+| 1e-14 (default) | 3.7e-15 / 3.6e-15 | 9.3e-16 / 1.1e-15 |
+| 1e-10 | 9.8e-12 / 8.4e-12 | 4.7e-12 / 1.2e-11 |
+| 1e-8 | 1.0e-9 / 1.2e-9 | 9.8e-11 / 1.1e-10 |
+| 1e-6 | 1.7e-9 / 1.7e-9 | 1.3e-10 / 1.1e-10 |
+
+(Values after the K bound fix below, 77b5c04.) Single skipped quartet (review R12): three s shells on atoms 0, 1, 2,
+D nonzero only in the (1, 2) block, so K[0][0] is reached only by the orbit of (s1 s0|s2 s0), whose members
+(s1 s0|s2 s0) and (s2 s0|s1 s0) both add D_12. The first K weight `S_ac + S_ad + S_bc + S_bd` counted it once: up to
+1.97 tau from one quartet. Since 77b5c04 the K weight is doubled when the bra and ket pairs share a shell; over 81
+geometries and tau = 1.0001, 1.9999, 2.0001, 4.0001 x 2M the largest change of any J or K element is 0.98 tau
+(test case "one skipped quartet changes no element by more than the threshold").
+1, 3 and 4 threads and `buffer_bytes = 1` (one accumulation buffer at a time) give bit-identical results (omega 0 and
+-0.3, both angular types). `bite_coulomb_4c_deriv_jk` returns the C++ result bit for bit (J and K; K alone).
+alanine/def2-SVP (bench case `scf/derivjk`, default screening): `J - K/2` against DUSK's loop (`add_jk_deriv_exact`,
+ported into the bench) agrees to 6.1e-14 at max |F| 8.94 (6.9e-15 relative; every one of 24 runs, 1 and 8 threads).
+
+### MO-transformed per-atom RI derivatives (AKL007, 2026-12-24, follow-up of BITE #51)
+
+`tests/properties/test_deriv_atoms_mo.cpp`, random coefficient matrices (c1: nbf x (nbf - 3), c2: nbf x 5), every
+atom listed, screening off unless stated. Reference: the dense tensors `coulomb_3c_deriv_orb` (also read transposed for
+the nu centre) and `coulomb_3c_deriv_aux`, assigned to atoms and contracted with c2, then c1, by plain loops. Values are
+max |out - ref| / max |ref|, the largest over omega 0, 0.3 and -0.3; criterion 1e-12.
+
+| System | mo form | half form | sum over atoms (mo / half) | mo against c1^T half |
+|---|---|---|---|---|
+| water/def2-SVP + jkfit sph / cart | 4.4e-16 / 4.7e-16 | 3.5e-16 / 4.1e-16 | 3.8e-16 / 4.9e-16 | 4.3e-16 |
+| COFNH2/def2-SVP + jkfit sph / cart | 8.8e-16 / 1.1e-15 | 9.8e-16 / 8.8e-16 | 7.5e-16 / 8.1e-16 | 1.2e-15 |
+| synthetic l <= 9 sph / cart (aux-only atom, atom 0 shells not contiguous) | 2.5e-14 / 2.5e-15 | 6.0e-14 / 6.5e-15 | 2.7e-15 | 1.7e-15 |
+
+5-point central differences (h = 1e-3 bohr, every shell of the atom moved, omega 0 and -0.3) of
+`sum_n c2_ni (mu n|P)` and `sum_mn c1_mp c2_ni (mn|P)` from `coulomb_3c`, criterion 1e-9 max |out|: water 1.1e-12,
+synthetic l <= 9 2.4e-11 (half form, cartesian). With 1, 3 and 8 threads (COFNH2, list with a repeat and a shell-less
+atom, screening off and default, omega 0 and -0.3, both Angular types), the results are bit-identical; the streamed
+form returns the same bits in list order; a subset of the atoms equals the full list bit for bit here; buffer_bytes
+of three output blocks and of one byte (one auxiliary shell per block, one atom per batch) agree with the default to
+6.6e-16. Screening (water dimer 10 A, tau 1e-8 / 1e-10 / 1e-12, omega 0 and -0.3): the error stays below the sum of
+bound x weight over the skipped triples (2.4e-9 against 9.1e-7 at 1e-8, with 48 % of the triples skipped). The C
+entry points return the C++ result bit for bit. The bench program (`audit/w52/i51b/bench_mo.cpp` under the BITE root)
+compares all atoms of decane against DUSK's dense route (dense tensors, transformations and per-atom assembly):
+at most 8.0e-14 relative (default screening).
 
 ### `ecp_hessian` and `ecp_deriv_atoms` (AKL007, 2026-12-11)
 

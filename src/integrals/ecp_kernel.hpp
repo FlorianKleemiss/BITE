@@ -8,6 +8,7 @@
 
 #include "bite/basis.hpp"
 #include "bite/ecp.hpp"
+#include "core/isa.hpp"
 #include "integrals/workspace.hpp"
 
 namespace bite::ecpk {
@@ -15,9 +16,11 @@ namespace bite::ecpk {
 inline constexpr int kMaxLmax = 5;   ///< EcpPotential::lmax limit (projectors l <= 4)
 inline constexpr int kMaxShellL = 11;  ///< cartesian l the kernel accepts (basis l <= 10, plus one for derivatives)
 
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 /// Real orthonormal spherical harmonics at the unit vector (x, y, z): out[l*l + l + m], l <= L <= 22, m = -l..l.
 /// (Phases differ from the library's solid harmonics; only used where the phase cancels.)
 void real_ylm(int L, double x, double y, double z, double* out);
+BITE_ISA_END
 
 /// Key of a cached angular table: frame axis (bit pattern of n = (P - C)/|P - C|), channel l, degree D, number of
 /// Gauss-Legendre points in w.
@@ -34,6 +37,15 @@ struct AngKeyHash {
     return static_cast<std::size_t>(h ^ (h >> 29));
   }
 };
+
+#ifdef BITE_ISA_AVX2_TU
+}  // namespace bite::ecpk (an explicit instantiation of a std template is made at global scope)
+// The AVX2 copy of ecp_kernel.cpp (core/isa.hpp) must not emit the weak std::unordered_map<AngKey, ...> functions: the
+// linker could keep them for the baseline too. extern template: no implicit instantiation is emitted; the one
+// instantiation (baseline code) is in ecp_kernel.cpp. Checked by tests/isa_dispatch_objs.sh.
+extern template class std::unordered_map<bite::ecpk::AngKey, std::vector<double>, bite::ecpk::AngKeyHash>;
+namespace bite::ecpk {
+#endif
 
 /// Per-thread work space. ang caches the angular tables of the semi-local projections (points and Y_lm values,
 /// a pure function of the key, so results do not depend on what is cached); it lives across kernel calls, i.e. is
@@ -53,6 +65,10 @@ struct Scratch {
   kernel::Workspace local;
   std::unordered_map<AngKey, std::vector<double>, AngKeyHash> ang;
   std::size_t ang_doubles = 0;
+  /// The kernel copy (core/isa.hpp: 1 baseline, 2 AVX2 + FMA) that built the tables in ang: their layout (rows padded
+  /// to the SIMD width) and rounding belong to it, so the other copy clears them first (only isa::set_mode switches
+  /// copies within a process).
+  int ang_copy = 0;
   AngFast ang_fast[kAngFastSlots];
   unsigned ang_fast_next = 0;
   Scratch() = default;
@@ -60,6 +76,16 @@ struct Scratch {
   Scratch& operator=(const Scratch&) = delete;
 };
 
+/// s.ang.emplace(key, std::move(t)).first->second and s.ang.find(key), compiled once as baseline code (ecp_kernel.cpp): emplace is a member
+/// template that extern template does not cover, and its weak instantiation in the AVX2 copy would be a symbol the
+/// linker may keep for the baseline (SIGILL if a compiler ever vectorises it).
+const std::vector<double>& ang_insert(Scratch& s, const AngKey& key, std::vector<double>&& t);
+const std::vector<double>* ang_find(const Scratch& s, const AngKey& key);
+
+// The kernels below have AVX2 + FMA copies in portable builds (core/isa.hpp). The types above stay outside the avx2
+// namespace (shared by both copies); the wrapper cmake/isa_avx2_tu.cpp.in includes this header before its target
+// region, so their inline members (AngKeyHash, AngKey::operator==, the implicit Scratch members) are baseline code.
+BITE_ISA_BEGIN
 /// Adds <a|U|b> over the UNNORMALISED cartesian primitives times the internal coefficients of a and b
 /// (ShellView fields used: l, nprim, ncontr, center, exps, coefs) to
 ///     out[(ka*ncart(la) + ca) * (ncontr_b*ncart(lb)) + kb*ncart(lb) + cb].
@@ -94,5 +120,6 @@ void cart_block_deriv(const ShellView& a, const ShellView& b, const ShellView& a
 /// cart_block_shifted / cart_block per pair of degrees two apart. Shells l + 2 <= kMaxShellL.
 void cart_block_hess(const ShellView& a, const ShellView& b, const ShellView* va, const ShellView* vb, int mask,
                      const EcpPotential& pot, const double* C, double* const* out, Scratch& s);
+BITE_ISA_END
 
 }  // namespace bite::ecpk

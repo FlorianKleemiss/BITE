@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -27,6 +28,7 @@
 
 #include "drivers/parallel.hpp"
 #include "drivers/screening.hpp"
+#include "drivers/options_check.hpp"
 #include "bite/basis.hpp"
 #include "bite/drivers.hpp"
 #include "integrals/kernels.hpp"
@@ -72,6 +74,14 @@ inline void require_ptr(const void* p, size_t n, const char* what) {
 inline double screen_threshold(const ExecOptions& opt) {
   const Screening& s = opt.screening;
   return (s.enabled && s.threshold > 0.0 && std::isfinite(s.threshold)) ? s.threshold : 0.0;
+}
+
+/// screen_threshold, but 0 (screening off) if the density / factor p[0, n) has a NaN or infinite entry: the screening
+/// maxima are formed with std::max, which ignores a NaN, so the value would be screened away instead of reaching the
+/// output as in an unscreened call. Finite input: identical to screen_threshold.
+inline double screen_threshold_finite(const ExecOptions& opt, const double* p, size_t n) {
+  const double tau = screen_threshold(opt);
+  return tau > 0.0 && !all_finite(p, n) ? 0.0 : tau;
 }
 
 struct PairIJ {
@@ -194,7 +204,8 @@ inline bool nonsymmetric(const double* D, size_t n) {
 }
 
 // The first ndens planes hold the symmetric parts. Additional planes hold only the nonzero
-// antisymmetric parts, in density order. J uses the first ndens planes and K uses all of them.
+// antisymmetric parts, in density order. J uses the first ndens planes and K uses all of them. `pad` zeros follow
+// the last plane (for kernels that load whole vectors at row ends; StoredJK's k_block).
 // shortcut: a non-symmetric density costs a second K plane and four more K updates per integral (backlog row 3;
 // one loop over the block for both parts was tried on 2026-12-11 and gave no speed-up).
 struct JKDensityParts {
@@ -203,7 +214,7 @@ struct JKDensityParts {
   std::vector<double> values;
   std::vector<size_t> antisymmetric_planes;
 
-  JKDensityParts(const double* D, size_t ndens, size_t n, bool need_antisymmetric) : count(ndens) {
+  JKDensityParts(const double* D, size_t ndens, size_t n, bool need_antisymmetric, size_t pad = 0) : count(ndens) {
     const size_t n2 = n * n;
     if (need_antisymmetric)
       for (size_t d = 0; d < ndens; ++d)
@@ -211,7 +222,7 @@ struct JKDensityParts {
           if (antisymmetric_planes.empty()) antisymmetric_planes.assign(ndens, symmetric_only);
           antisymmetric_planes[d] = count++;
         }
-    values.resize(count * n2);
+    values.resize(count * n2 + pad);
     for (size_t d = 0; d < ndens; ++d) {
       const size_t plane = antisymmetric_plane(d);
       double* const symmetric = values.data() + d * n2;

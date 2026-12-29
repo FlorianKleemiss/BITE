@@ -46,7 +46,16 @@ enum : unsigned {
   kHessNeedBB = 16u, ///< dbb: L + 2, 6 components as daa
   kHessNeedAll = 31u,  ///< the five views above (coulomb_3c_hess)
   kHessNeedD1 = 32u,   ///< d1: L + 1, rows [A x, y, z | B x, y, z][row] (6; four-centre class, hess_4c.hpp)
-  kHessNeedD2 = 64u    ///< d2: L + 2, rows [AA (6, kHessComp) | AB (9, 3 x + y) | BB (6)][row] (21; hess_4c.hpp)
+  kHessNeedD2 = 64u,   ///< d2: L + 2, rows [AA (6, kHessComp) | AB (9, 3 x + y) | BB (6)][row] (21; hess_4c.hpp)
+  /// layout flag, not a view: every derivative view with component-minor rows [row][comp] instead of
+  /// [comp][row] (HessPair::comp_minor; read only by contract_coulomb_4c_hess, which is told per view)
+  kHessCompMinor = 128u,
+  /// r2: second derivative under a rigid shift of BOTH centres, (d/dA + d/dB)_x (d/dA + d/dB)_y = AA + AB + BA + BB,
+  /// L + 2, 6 components (kHessComp) laid out as daa. Shifting both centres by d moves P by d and leaves E unchanged,
+  /// so the view is the plain E with the Hermite index raised by e_x + e_y: copied, no arithmetic. For a pair on one
+  /// atom (coulomb_4c_hessian) it replaces AA + 2 AB + BB, whose O(mu) terms (mu = ab/p) cancel only in exact
+  /// arithmetic (relative rounding ~ eps x the largest exponent, W52 Q36).
+  kHessNeedR2 = 256u
 };
 
 /// Second-derivative pair: ordinary pair data (with E) and the requested derivative views (Eu / wc / E1 null).
@@ -56,7 +65,9 @@ struct HessPair {
   ShellPairData base{};
   ShellPairData da{}, db{}, daa{}, dab{}, dbb{};
   ShellPairData d1{}, d2{};
+  ShellPairData r2{};  ///< kHessNeedR2
   ShellView a{}, b{};
+  bool comp_minor = false;  ///< derivative views built with kHessCompMinor (rows [row][comp])
 };
 /// Arrays live in ws (lifetime rules of ShellPairData). Both shells must have l <= hess_max_l
 /// (std::invalid_argument otherwise). Memory per view: nprim x nherm(L + order) x round4(ncomp x nrows) doubles
@@ -89,5 +100,23 @@ ContractedHessBra contract_hess_bra(const ShellPairData& base, const ShellView& 
 /// y on C) and CC (cc[6]). cvec: [ncontr x nf] of c.
 void coulomb_3c_hess_contracted(const ContractedHessBra& cb, const ShellPairData& c, const double* cvec, double omega,
                                 Workspace& ws, double aa[6], double ac[9], double cc[6]);
+
+/// Sum of nrank contracted terms with ONE R evaluation per bra primitive pair: adds
+/// sum_t sum_{r, f} w_t[r] cvecs[t][f] d^2 (ab|c)[r][f] for AA, AC, CC, where cbs[t] = contract_hess_bra(base, a, b,
+/// w_t, ...) of the SAME base (pair data) for every t and cvecs[t] is [ncontr x nf] of c. Ranks whose ket groups are
+/// all zero are skipped. Equals nrank coulomb_3c_hess_contracted calls up to the summation order (coulomb_3c_hessian_lowrank).
+void coulomb_3c_hess_contracted_multi(const ContractedHessBra* cbs, int nrank, const ShellPairData& c,
+                                      const double* const* cvecs, double omega, Workspace& ws, double aa[6],
+                                      double ac[9], double cc[6]);
+
+/// General-weight form (coulomb_3c_hessian_general, BITE #50): adds sum_{r, col} G[col][r] d^2 (ab|c)[r][col] for the
+/// centre pairs AA (aa[6]), AC (ac[3 x + y]) and CC (cc[6]) as coulomb_3c_hess_contracted, with a weight that need not
+/// factorise into a pair part and a ket part. ab: make_hess_pair with at least kHessNeedA | kHessNeedAA (and the base
+/// E); c: one-centre data, same Angular; G: [ncol][nr], ncol = c.ncontr_a * c.nfa (the ket functions in shell
+/// order), nr = ab.base.nrows (pair rows in E order). Per bra primitive pair one R evaluation of order L + 2 + lc, the
+/// ket gather per column into W2[col][h] (h in box(L + 2)), V[h][r] = sum_col G[col][r] W2[col][h], then
+///   AA_e = E^AA_e . V,   AC_xy = -E^A_x . V[h + e_y],   CC_e = E . V[h + e_x + e_y]   (sums over h and r).
+void coulomb_3c_hess_general(const HessPair& ab, const ShellPairData& c, const double* G, double omega, Workspace& ws,
+                             double aa[6], double ac[9], double cc[6]);
 
 }  // namespace bite::kernel

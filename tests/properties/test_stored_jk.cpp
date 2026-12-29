@@ -154,9 +154,12 @@ TEST_CASE("StoredJK: separated fragments drop pairs; results within the screenin
       CHECK(max_diff(r->J, ref.J) <= bound(orb, tau, D));
       CHECK(max_diff(r->K, ref.K) <= bound(orb, tau, D));
     }
-    const JKResult bj = build_jk(orb, D, true, true, o);
+    // build_jk (J + K) forms K only from quartets whose K bound passes tau (the others take its J-engine path, J
+    // only); StoredJK adds K for every computed quartet: the K matrices agree within the screening bound
+    const JKResult bj = build_jk(orb, D, true, true, o), bk = build_jk(orb, D, false, true, o);
     CHECK(rel_err(x.J, bj.J) <= 1e-12);
-    CHECK(rel_err(x.K, bj.K) <= 1e-12);
+    CHECK(max_diff(x.K, bj.K) <= bound(orb, tau, D));
+    CHECK(rel_err(run(s, D, false, true, o).K, bk.K) <= 1e-12);
   }
 }
 
@@ -269,7 +272,9 @@ TEST_CASE("StoredJK: partly screened difference densities fold exactly the parts
             CHECK(max_abs(a.K) == 0.0);
           } else {
             if (wj) CHECK(rel_err(a.J, ref.J) <= 1e-12);
-            if (wk) CHECK(rel_err(a.K, ref.K) <= 1e-12);
+            // J + K: build_jk forms K only from quartets whose K bound passes tau (see above), StoredJK from all
+            if (wk && !wj) CHECK(rel_err(a.K, ref.K) <= 1e-12);
+            if (wk && wj) CHECK(max_diff(a.K, ref.K) <= bound(orb, 1e-11, D));
           }
         }
       }

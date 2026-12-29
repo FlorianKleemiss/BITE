@@ -44,9 +44,11 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <span>
 #include <type_traits>
 #include <vector>
 
+#include "core/isa.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/pair_data.hpp"
 #include "math/boys.hpp"
@@ -512,6 +514,267 @@ const int* lane_r(int L, int nl, double* alpha, double* PCx, double* PCy, double
   return plan.idx.data();
 }
 
+// ---- small classes: both pairs with L <= kSmallL (s, p, d, f pairs), compile-time Hermite sizes -----------
+// Most quartets of def2-SVP / TZVP molecules have s / p / d pairs and a few primitive quartets each; for them the
+// generic steps 3 and 4 were dominated by their bookkeeping (runtime index plans, row-block dispatch, segment
+// lists), not by the FMAs. This path keeps the lanes, the screening, the batches and the R tables of the generic
+// path and replaces steps 3 + 4 per outer primitive k by one fused step with compile-time Hermite counts:
+//   W[h][j] = (-1)^{|h|} sum_{h' (outer), s (inner)} R[idx(h, h')][s] E_Y[l_s][h'][j]      (gemm1's order)
+//   C[i][j] += sum_h E_X[k][h][i] W[h][j]                                                    (k, then h)
+// Every element is accumulated in the same sequence of FMAs as gemm1 / gemm_seg (fma(a, b, c) == fma(b, a, c), and
+// zero-initialised C equals the first non-accumulating GEMM), so the results are bit-identical to the generic path.
+// s-type single-row inner pairs (ys1): W[h] = sgn[h] sum_s R[idx(h)][s], D[i] += sum_h W[h] E_X[k][h][i] as before.
+constexpr int kSmallL = 3;
+
+// coulomb_4c_core's lane cap min(256, max(8, kRBudget / nherm(L))) per total L (a table: no division per call)
+struct LaneCap {
+  int v[kMaxLTotal + 1] = {};
+  constexpr LaneCap() {
+    for (int L = 0; L <= kMaxLTotal; ++L) {
+      const int c = 16384 / md::nherm(L);
+      v[L] = c < 8 ? 8 : (c > 256 ? 256 : c);
+    }
+  }
+};
+constexpr LaneCap kLaneCap{};
+
+template <int LX, int LY>
+struct SmallPlan {
+  static constexpr int NHX = md::nherm(LX), NHY = md::nherm(LY);
+  int idx[NHX][NHY] = {};   // herm_index layout (SIMD batch R)
+  int idxb[NHX][NHY] = {};  // box(LX + LY) layout (scalar R path)
+  bool neg[NHX] = {};       // (-1)^{|h|} == -1
+  constexpr SmallPlan() {
+    int h = 0;
+    for (int t = 0; t <= LX; ++t)
+      for (int u = 0; u <= LX - t; ++u)
+        for (int v = 0; v <= LX - t - u; ++v, ++h) {
+          neg[h] = ((t + u + v) & 1) != 0;
+          int h2 = 0;
+          for (int t2 = 0; t2 <= LY; ++t2)
+            for (int u2 = 0; u2 <= LY - t2; ++u2)
+              for (int v2 = 0; v2 <= LY - t2 - u2; ++v2, ++h2) {
+                idx[h][h2] = md::herm_index(t + t2, u + u2, v + v2);
+                idxb[h][h2] = md::box_index(LX + LY, t + t2, u + u2, v + v2);
+              }
+        }
+  }
+};
+template <int LX, int LY>
+inline constexpr SmallPlan<LX, LY> kSmallPlan{};
+
+// W rows [H0, H0 + CW), columns [j0, j0 + 4 RW): the arithmetic of gemm1_tile with compile-time counts and indices
+template <int LX, int LY, bool Box, int H0, int CW, int RW>
+BITE_SIMD_INLINE void small_w_tile(int nl, const double* __restrict R, std::size_t ldr, const int* __restrict ls,
+                                   const double* __restrict EY, std::size_t estride, std::size_t nrp, std::size_t j0,
+                                   double* __restrict W) noexcept {
+  constexpr const SmallPlan<LX, LY>& P = kSmallPlan<LX, LY>;
+  constexpr int NHY = md::nherm(LY);
+  T4 c[CW][RW];
+  BITE_UNROLL_FULL for (int x = 0; x < CW; ++x)
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) c[x][q] = t4_zero();
+  BITE_UNROLL_FULL for (int h2 = 0; h2 < NHY; ++h2) {
+    const double* __restrict rx[CW];
+    BITE_UNROLL_FULL for (int x = 0; x < CW; ++x)
+      rx[x] = R + sz(Box ? P.idxb[H0 + x][h2] : P.idx[H0 + x][h2]) * ldr;
+    const double* __restrict Bh = EY + sz(h2) * nrp + j0;
+    for (int s = 0; s < nl; ++s) {
+      const double* __restrict B = Bh + sz(ls[s]) * estride;
+      T4 b[RW];
+      BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) b[q] = t4_load(B + 4 * sz(q));
+      BITE_UNROLL_FULL for (int x = 0; x < CW; ++x) {
+        const double a = rx[x][s];
+        BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) t4_fma(a, b[q], c[x][q]);
+      }
+    }
+  }
+  BITE_UNROLL_FULL for (int x = 0; x < CW; ++x) {
+    if constexpr (true) {
+      if (P.neg[H0 + x]) {
+        BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) {
+          T4 z = t4_zero();
+          t4_fma(-1.0, c[x][q], z);
+          c[x][q] = z;
+        }
+      }
+    }
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) t4_store(W + sz(H0 + x) * nrp + j0 + 4 * sz(q), c[x][q]);
+  }
+}
+
+// all W rows for one column block: near-equal row blocks of at most kRowCap<RW> (compile time; any blocking gives
+// the same bits)
+template <int LX, int LY, bool Box, int RW, int B = 0, int H0 = 0>
+BITE_SIMD_INLINE void small_w_cols(int nl, const double* R, std::size_t ldr, const int* ls, const double* EY,
+                                   std::size_t estride, std::size_t nrp, std::size_t j0, double* W) noexcept {
+  constexpr int M = md::nherm(LX), cap = kRowCap<RW>, nb = (M + cap - 1) / cap;
+  if constexpr (B < nb) {
+    constexpr int h = (M - H0 + (nb - B) - 1) / (nb - B);
+    small_w_tile<LX, LY, Box, H0, h, RW>(nl, R, ldr, ls, EY, estride, nrp, j0, W);
+    small_w_cols<LX, LY, Box, RW, B + 1, H0 + h>(nl, R, ldr, ls, EY, estride, nrp, j0, W);
+  }
+}
+
+// C rows [i0, i0 + CW), columns [j0, j0 + 4 RW) += sum_h E_X[k][h][i] W[h][j]
+template <int NHX, int CW, int RW>
+BITE_SIMD_INLINE void small_c_tile(const double* __restrict EXk, std::size_t nrXp, std::size_t i0,
+                                   const double* __restrict W, std::size_t nrp, std::size_t j0,
+                                   double* __restrict C) noexcept {
+  T4 c[CW][RW];
+  BITE_UNROLL_FULL for (int x = 0; x < CW; ++x)
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) c[x][q] = t4_load(C + (i0 + sz(x)) * nrp + j0 + 4 * sz(q));
+  BITE_UNROLL_FULL for (int h = 0; h < NHX; ++h) {
+    T4 b[RW];
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) b[q] = t4_load(W + sz(h) * nrp + j0 + 4 * sz(q));
+    BITE_UNROLL_FULL for (int x = 0; x < CW; ++x) {
+      const double a = EXk[sz(h) * nrXp + i0 + sz(x)];
+      BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) t4_fma(a, b[q], c[x][q]);
+    }
+  }
+  BITE_UNROLL_FULL for (int x = 0; x < CW; ++x)
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) t4_store(C + (i0 + sz(x)) * nrp + j0 + 4 * sz(q), c[x][q]);
+}
+
+template <int NHX, int RW>
+BITE_SIMD_INLINE void small_c_cols(const double* EXk, std::size_t nrXp, int nrX, const double* W, std::size_t nrp,
+                                   std::size_t j0, double* C) noexcept {
+  constexpr int cap = RW == 1 ? 8 : 4;
+  int i0 = 0;
+  for (; i0 + cap <= nrX; i0 += cap) small_c_tile<NHX, cap, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C);
+  switch (nrX - i0) {
+    case 1: small_c_tile<NHX, 1, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C); break;
+    case 2: small_c_tile<NHX, 2, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C); break;
+    case 3: small_c_tile<NHX, 3, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C); break;
+    case 4: small_c_tile<NHX, 4, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C); break;
+    case 5: if constexpr (cap > 5) small_c_tile<NHX, 5, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C); break;
+    case 6: if constexpr (cap > 6) small_c_tile<NHX, 6, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C); break;
+    case 7: if constexpr (cap > 7) small_c_tile<NHX, 7, RW>(EXk, nrXp, sz(i0), W, nrp, j0, C); break;
+    default: break;
+  }
+}
+
+// transposed accumulation D[j][i] (rows j of the inner pair, stride nrXp): rows [j0, j0 + CW), columns
+// [i0, i0 + 4 RW) += sum_h W[h][j] E_X[k][h][i]  (the same FMA chain per element as C, operands swapped)
+template <int NHX, int CW, int RW>
+BITE_SIMD_INLINE void small_d_tile(const double* __restrict EXk, std::size_t nrXp, std::size_t i0,
+                                   const double* __restrict W, std::size_t nrp, std::size_t j0,
+                                   double* __restrict D) noexcept {
+  T4 c[CW][RW];
+  BITE_UNROLL_FULL for (int x = 0; x < CW; ++x)
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) c[x][q] = t4_load(D + (j0 + sz(x)) * nrXp + i0 + 4 * sz(q));
+  BITE_UNROLL_FULL for (int h = 0; h < NHX; ++h) {
+    T4 b[RW];
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) b[q] = t4_load(EXk + sz(h) * nrXp + i0 + 4 * sz(q));
+    BITE_UNROLL_FULL for (int x = 0; x < CW; ++x) {
+      const double a = W[sz(h) * nrp + j0 + sz(x)];
+      BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) t4_fma(a, b[q], c[x][q]);
+    }
+  }
+  BITE_UNROLL_FULL for (int x = 0; x < CW; ++x)
+    BITE_UNROLL_FULL for (int q = 0; q < RW; ++q) t4_store(D + (j0 + sz(x)) * nrXp + i0 + 4 * sz(q), c[x][q]);
+}
+
+template <int NHX, int RW>
+BITE_SIMD_INLINE void small_d_rows(const double* EXk, std::size_t nrXp, std::size_t i0, const double* W,
+                                   std::size_t nrp, int nrY, double* D) noexcept {
+  constexpr int cap = RW == 1 ? 8 : 4;
+  int j0 = 0;
+  for (; j0 + cap <= nrY; j0 += cap) small_d_tile<NHX, cap, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D);
+  switch (nrY - j0) {
+    case 1: small_d_tile<NHX, 1, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D); break;
+    case 2: small_d_tile<NHX, 2, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D); break;
+    case 3: small_d_tile<NHX, 3, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D); break;
+    case 4: small_d_tile<NHX, 4, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D); break;
+    case 5: if constexpr (cap > 5) small_d_tile<NHX, 5, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D); break;
+    case 6: if constexpr (cap > 6) small_d_tile<NHX, 6, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D); break;
+    case 7: if constexpr (cap > 7) small_d_tile<NHX, 7, RW>(EXk, nrXp, i0, W, nrp, sz(j0), D); break;
+    default: break;
+  }
+}
+
+// One outer primitive (lanes R[.][0..nl), inner primitives ls): W, then C += E_X[k]^T W (C: [nrX][nrYp]) or, DT,
+// D += W^T E_X[k] (D: [nrY][nrXp], the output layout when the outer pair is the ket).
+template <int LX, int LY, bool Box, bool DT>
+void small_step(int nl, const double* R, std::size_t ldr, const int* ls, const double* EY, std::size_t estride,
+                int nrYp, int nrY, const double* EXk, int nrXp, int nrX, double* W, double* C) noexcept {
+  constexpr int NHX = md::nherm(LX);
+  const std::size_t nrp = sz(nrYp);
+  const int n8 = nrYp & ~7;
+  for (int j0 = 0; j0 < n8; j0 += 8) small_w_cols<LX, LY, Box, 2>(nl, R, ldr, ls, EY, estride, nrp, sz(j0), W);
+  if (n8 < nrYp) small_w_cols<LX, LY, Box, 1>(nl, R, ldr, ls, EY, estride, nrp, sz(n8), W);
+  if constexpr (DT) {
+    const int m8 = nrXp & ~7;
+    for (int i0 = 0; i0 < m8; i0 += 8) small_d_rows<NHX, 2>(EXk, sz(nrXp), sz(i0), W, nrp, nrY, C);
+    if (m8 < nrXp) small_d_rows<NHX, 1>(EXk, sz(nrXp), sz(m8), W, nrp, nrY, C);
+  } else {
+    (void)nrY;
+    for (int j0 = 0; j0 < n8; j0 += 8) small_c_cols<NHX, 2>(EXk, sz(nrXp), nrX, W, nrp, sz(j0), C);
+    if (n8 < nrYp) small_c_cols<NHX, 1>(EXk, sz(nrXp), nrX, W, nrp, sz(n8), C);
+  }
+}
+
+// ys1 (inner pair s-type, one row; E_Y folded into the lane scale): D[i] += sum_h W[h] E_X[k][h][i], i < nrXp
+template <int LX, bool Box>
+void small_step_s1(int nl, const double* R, std::size_t ldr, const double* __restrict EXk, int nrXp,
+                   double* __restrict D) noexcept {
+  constexpr const SmallPlan<LX, 0>& P = kSmallPlan<LX, 0>;
+  constexpr int NHX = md::nherm(LX);
+  double w[NHX];
+  BITE_UNROLL_FULL for (int h = 0; h < NHX; ++h) {
+    const double* __restrict r = R + sz(Box ? P.idxb[h][0] : P.idx[h][0]) * ldr;
+    double acc = 0.0;
+    for (int s = 0; s < nl; ++s) acc += r[s];
+    w[h] = (P.neg[h] ? -1.0 : 1.0) * acc;
+  }
+  int i0 = 0;
+  for (; i0 + 8 <= nrXp; i0 += 8) {
+    T4 d0 = t4_load(D + i0), d1 = t4_load(D + i0 + 4);
+    BITE_UNROLL_FULL for (int h = 0; h < NHX; ++h) {
+      t4_fma(w[h], t4_load(EXk + sz(h) * sz(nrXp) + sz(i0)), d0);
+      t4_fma(w[h], t4_load(EXk + sz(h) * sz(nrXp) + sz(i0) + 4), d1);
+    }
+    t4_store(D + i0, d0);
+    t4_store(D + i0 + 4, d1);
+  }
+  for (; i0 < nrXp; i0 += 4) {
+    T4 d0 = t4_load(D + i0);
+    BITE_UNROLL_FULL for (int h = 0; h < NHX; ++h) t4_fma(w[h], t4_load(EXk + sz(h) * sz(nrXp) + sz(i0)), d0);
+    t4_store(D + i0, d0);
+  }
+}
+
+using SmallStepFn = void (*)(int, const double*, std::size_t, const int*, const double*, std::size_t, int, int,
+                             const double*, int, int, double*, double*);
+using SmallStepS1Fn = void (*)(int, const double*, std::size_t, const double*, int, double*);
+
+template <int LX, int LY>
+constexpr SmallStepFn small_pick(bool box, bool dt) noexcept {
+  return box ? (dt ? &small_step<LX, LY, true, true> : &small_step<LX, LY, true, false>)
+             : (dt ? &small_step<LX, LY, false, true> : &small_step<LX, LY, false, false>);
+}
+constexpr int kSmallN = kSmallL + 1;
+struct SmallTable {
+  SmallStepFn f[kSmallN * kSmallN][4];  // [LX * kSmallN + LY][box * 2 + dt]
+  SmallStepS1Fn s1[kSmallN][2];         // [LX][box]
+};
+template <int... I, int... J>
+constexpr SmallTable small_table(std::integer_sequence<int, I...>, std::integer_sequence<int, J...>) noexcept {
+  SmallTable t{};
+  ((t.f[I][0] = small_pick<I / kSmallN, I % kSmallN>(false, false),
+    t.f[I][1] = small_pick<I / kSmallN, I % kSmallN>(false, true),
+    t.f[I][2] = small_pick<I / kSmallN, I % kSmallN>(true, false),
+    t.f[I][3] = small_pick<I / kSmallN, I % kSmallN>(true, true)),
+   ...);
+  ((t.s1[J][0] = &small_step_s1<J, false>, t.s1[J][1] = &small_step_s1<J, true>), ...);
+  return t;
+}
+constexpr SmallTable kSmallTable =
+    small_table(std::make_integer_sequence<int, kSmallN * kSmallN>{}, std::make_integer_sequence<int, kSmallN>{});
+SmallStepFn small_step_for(int LX, int LY, bool box, bool dt) noexcept {
+  return kSmallTable.f[LX * kSmallN + LY][(box ? 2 : 0) + (dt ? 1 : 0)];
+}
+SmallStepS1Fn small_step_s1_for(int LX, bool box) noexcept { return kSmallTable.s1[LX][box ? 1 : 0]; }
+
 // ---- diagonal of (ab|ab) ----------------------------------------------------------------------------
 //   diag[r] = (ab|ab)[r][r] = sum_{k,l} f_r(k,l),  f_r(k,l) = f_r(l,k)   (bra = ket)
 // so only l >= k is evaluated (weight 2 for l > k, folded into the lane scale); per bra primitive k:
@@ -632,6 +895,147 @@ void reduce_deriv_block2(const double* C, int ld, int nab, int ncd, const double
     }
 }
 
+// Lean driver of the small-class path (both pair L <= kSmallL) for quartets whose outer primitives all fit one batch
+// of coulomb_4c_core's loop (the caller checks it): the same screening, lanes, R tables and FMA sequences as the
+// generic loop, hence the same bits, without its batch, segment and workspace bookkeeping. The block is accumulated
+// directly in the output layout (C[r_X][r_Y] when the outer pair is the bra, D[r_Y][r_X] when it is the ket).
+void coulomb_4c_small(const ShellPairData& X, const ShellPairData& Y, bool x_is_ab, bool ys1, const Plan4& plan,
+                      double omega, double thr, Workspace& ws, double* out, const double* weights, int ncomp, bool bra,
+                      int ncomp2, double oscale) {
+  const int nX = X.nprim, nY = Y.nprim, nhX = X.nherm;
+  const int nrX = X.nrows, nrXp = X.nrows_pad, nrY = Y.nrows, nrYp = Y.nrows_pad;
+  const int L = X.L + Y.L, nR = md::nherm(L);
+  const std::size_t nXY = sz(nX) * sz(nY);
+  const bool scr = screening_needed(X, Y, thr);
+  const bool dt = !ys1 && !x_is_ab;
+  const std::size_t ldr = r8(nXY);
+  const std::size_t n_int = r8((sz(nX) + (scr ? nXY : 0) + nXY + 1) / 2);
+  const std::size_t n_est = scr ? r8(nXY) : 0;
+  const std::size_t n_lane = 5 * ldr, n_Rb = sz(nR) * ldr;
+  const std::size_t n_scr =
+      r8(std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, nXY)));
+  const std::size_t n_W = ys1 ? 0 : r8(sz(nhX) * sz(nrYp));
+  const std::size_t n_C = ys1 ? r8(sz(nrXp)) : (dt ? r8(sz(nrY) * sz(nrXp)) : r8(sz(nrX) * sz(nrYp)));
+  Workspace::Scope scope(ws);
+  double* base = ws.alloc(n_int + n_est + n_lane + n_Rb + n_scr + n_W + n_C);
+  int* cnt = reinterpret_cast<int*>(base);
+  int* lane_l = cnt + nX;
+  int* list = lane_l + nXY;  // only with screening
+  double* est = base + n_int;
+  double* alpha = est + n_est;
+  double* PCx = alpha + ldr;
+  double* PCy = PCx + ldr;
+  double* PCz = PCy + ldr;
+  double* scale = PCz + ldr;
+  double* Rb = alpha + n_lane;
+  double* scratch = Rb + n_Rb;
+  double* W = scratch + n_scr;
+  double* C = W + n_W;
+  const std::size_t out_size = weights ? sz(ncomp) * sz(ncomp2 > 0 ? ncomp2 : 1) : sz(X.nrows) * sz(Y.nrows);
+
+  int total = static_cast<int>(nXY);
+  if (scr) {
+    total = screen(X, Y, thr, est, cnt, list);
+  } else {
+    for (int k = 0; k < nX; ++k) cnt[k] = nY;
+  }
+  if (total == 0) {
+    std::fill_n(out, out_size, 0.0);
+    return;
+  }
+
+  // ---- lanes of all outer primitives (coulomb_4c_core's batch loop, one batch) ----
+  const double* __restrict Yp = Y.p;
+  const double* __restrict Yx = Y.Px;
+  const double* __restrict Yy = Y.Py;
+  const double* __restrict Yz = Y.Pz;
+  const double* __restrict YE = Y.E;
+  int nl = 0;
+  for (int k = 0; k < nX; ++k) {
+    const int c = cnt[k];
+    if (c == 0) continue;
+    const double pk = X.p[k], xk = X.Px[k], yk = X.Py[k], zk = X.Pz[k];
+    double* __restrict al = alpha + nl;
+    double* __restrict px = PCx + nl;
+    double* __restrict py = PCy + nl;
+    double* __restrict pz = PCz + nl;
+    double* __restrict sc = scale + nl;
+    int* __restrict ll = lane_l + nl;
+    if (!scr) {
+      for (int l = 0; l < c; ++l) {
+        const double q = Yp[l];
+        const double s = 1.0 / (pk + q);
+        al[l] = pk * q * s;
+        px[l] = Yx[l] - xk;
+        py[l] = Yy[l] - yk;
+        pz[l] = Yz[l] - zk;
+        sc[l] = kTwoPi52 / (pk * q) * std::sqrt(s);
+        ll[l] = l;
+      }
+    } else {
+      const int* li = list + sz(k) * sz(nY);
+      for (int i = 0; i < c; ++i) {
+        const int l = li[i];
+        const double q = Yp[l];
+        const double s = 1.0 / (pk + q);
+        al[i] = pk * q * s;
+        px[i] = Yx[l] - xk;
+        py[i] = Yy[l] - yk;
+        pz[i] = Yz[l] - zk;
+        sc[i] = kTwoPi52 / (pk * q) * std::sqrt(s);
+        ll[i] = l;
+      }
+    }
+    if (ys1)
+      for (int i = 0; i < c; ++i) sc[i] *= YE[sz(ll[i]) * sz(nrYp)];
+    nl += c;
+  }
+
+  // ---- R, then the fused steps per outer primitive ----
+  const int* idx_all = lane_r(L, nl, alpha, PCx, PCy, PCz, scale, omega, Rb, ldr, scratch, plan);
+  const bool box = idx_all == plan.idxb.data();
+  std::memset(C, 0, n_C * sizeof(double));
+  const std::size_t xstride = sz(nhX) * sz(nrXp);
+  if (ys1) {
+    const SmallStepS1Fn f = small_step_s1_for(X.L, box);
+    for (int k = 0, off = 0; k < nX; ++k) {
+      if (cnt[k] == 0) continue;
+      f(cnt[k], Rb + off, ldr, X.E + sz(k) * xstride, nrXp, C);
+      off += cnt[k];
+    }
+  } else {
+    const SmallStepFn f = small_step_for(X.L, Y.L, box, dt);
+    const std::size_t estride = sz(Y.nherm) * sz(nrYp);
+    for (int k = 0, off = 0; k < nX; ++k) {
+      if (cnt[k] == 0) continue;
+      f(cnt[k], Rb + off, ldr, lane_l + off, YE, estride, nrYp, nrY, X.E + sz(k) * xstride, nrXp, nrX, W, C);
+      off += cnt[k];
+    }
+  }
+
+  // ---- output: the accumulator already has the [r_ab][r_cd] layout ----
+  const int nab = x_is_ab ? nrX : nrY, ncd = x_is_ab ? nrY : nrX;
+  const int ld = ys1 ? (x_is_ab ? 1 : nrXp) : (dt ? nrXp : nrYp);
+  if (weights && ncomp2 > 0) {
+    reduce_deriv_block2<false>(C, ld, nab, ncd, weights, ncomp, ncomp2, out);
+  } else if (weights) {
+    reduce_deriv_block<false>(C, ld, nab, ncd, weights, ncomp, bra, out);
+  } else if (ys1) {
+    if (oscale == 1.0)
+      std::memcpy(out, C, sz(nrX) * sizeof(double));
+    else
+      for (int i = 0; i < nrX; ++i) out[i] = C[i] * oscale;
+  } else if (oscale == 1.0) {
+    for (int r = 0; r < nab; ++r) std::memcpy(out + sz(r) * sz(ncd), C + sz(r) * sz(ld), sz(ncd) * sizeof(double));
+  } else {
+    for (int r = 0; r < nab; ++r) {
+      const double* __restrict c = C + sz(r) * sz(ld);
+      double* __restrict o = out + sz(r) * sz(ncd);
+      for (int j = 0; j < ncd; ++j) o[j] = c[j] * oscale;
+    }
+  }
+}
+
 // ncomp2 > 0: both pairs component-expanded (ncomp bra components, ncomp2 ket components; reduce_deriv_block2)
 // oscale: factor of the plain block output (weights == nullptr), applied when the block is written out
 void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double omega, double thr, Workspace& ws,
@@ -674,8 +1078,17 @@ void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double om
   const int ncX = X.ncontr_a * X.ncontr_b, ncY = Y.ncontr_a * Y.ncontr_b;
   const int nfX = X.nfa * X.nfb, nfXp = X.nfp, nfYp = Y.nfp;
   const bool gcX = !ys1 && X.Eu != nullptr && ncX > 1 && sz(nhX) * sz(nrX) * sz(nrYp) >= 32768;
+  // small classes: fused compile-time steps 3 + 4 (see small_step; same bits)
+  const bool small = !gcX && X.L <= kSmallL && Y.L <= kSmallL;
   // outer product orientation: (a) C[r_X][j] vectorised over j, (b) D[j][r_X] vectorised over r_X
-  const bool gemm2_t = !gcX && (ys1 || (sz(nrY) * sz(nrXp) < sz(nrX) * sz(nrYp)));
+  // (the small path vectorises over j except for ys1)
+  const bool gemm2_t = !gcX && (ys1 || (!small && sz(nrY) * sz(nrXp) < sz(nrX) * sz(nrYp)));
+  // the generic loop below makes one batch of all outer primitives if nX nY <= its lane cap (then maxlanes = nX nY)
+  // and nX nherm_X ldw <= kWBudget (maxmem >= nX): then the lean driver computes the same lanes, R and sums
+  if (small && nX * nY <= kLaneCap.v[L] && sz(nX) * sz(nhX) * sz(ldw) <= 65536) {
+    coulomb_4c_small(X, Y, x_is_ab, ys1, plan, omega, thr, ws, out, weights, ncomp, bra, ncomp2, oscale);
+    return;
+  }
 
   // ---- sizes, one allocation ----
   constexpr std::size_t kRBudget = 16384;  // doubles of R per batch (soft)
@@ -810,6 +1223,23 @@ void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double om
 
       // ---- R for the whole batch, scaled per lane ----
       const int* idx_all = lane_r(L, nl, alpha, PCx, PCy, PCz, scale, omega, Rb, ldr, scratch, plan);
+
+      if (small) {  // fused steps 3 + 4 per outer primitive, C zeroed before the first batch
+        const bool box = idx_all == plan.idxb.data();
+        if (first) std::memset(C, 0, (gemm2_t ? sz(nrXp) : sz(nrX) * sz(nrYp)) * sizeof(double));
+        first = false;
+        if (ys1) {
+          const SmallStepS1Fn f = small_step_s1_for(X.L, box);
+          for (int m = 0; m < nm; ++m)
+            f(mcnt[m], Rb + moff[m], ldr, X.E + sz(mk[m]) * sz(nhX) * sz(nrXp), nrXp, C);
+        } else {
+          const SmallStepFn f = small_step_for(X.L, Y.L, box, false);
+          for (int m = 0; m < nm; ++m)
+            f(mcnt[m], Rb + moff[m], ldr, lane_l + moff[m], YE, estride, nrYp, nrY,
+              X.E + sz(mk[m]) * sz(nhX) * sz(nrXp), nrXp, nrX, W, C);
+        }
+        continue;
+      }
 
       // ---- per outer primitive: W_k[h][j] = (-1)^|h| sum_{l,h'} R~_kl[h+h'] E_Y[l][h'][j] ----
       for (int m = 0; m < nm; ++m) {
@@ -975,6 +1405,207 @@ void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double om
   }
 }
 
+// ---- J-engine quartets (build_jk's J-only quartets; kernels.hpp, coulomb_4c_jengine) --------------------
+// One bra pair X = ab against a list of ket pairs Y_j (same L). Per ket the primitive quartets of coulomb_4c (the
+// rule of screen / screening_needed, evaluated with the same expression), lanes (k, l) with PC = Q_l - P_k and the
+// scale 2 pi^(5/2) / (p q sqrt(p + q)) times the ket's scale, so G_kl[h][h'] = sgn[h] R~_kl[h + h'] (coulomb_4c_core's
+// convention). Lanes are ordered by bra primitive k, then ket, then l: a segment of one k spans all kets, so the
+// bra density is constant over it and the bra potential is a sum over its lanes. Segments share R batches (lane_r,
+// at most maxlanes lanes; the batches never depend on nd). Per batch and density d, vectorised over the lanes s
+// (blocks of 2 SIMD vectors, accumulators in registers):
+//   P[h][s]  = sum_h' R~_s[h + h'] Dcd_{j_s}[d][l_s][h'],    Vab[d][k][h]        += sgn[h] sum_{s in segment k} P[h][s]
+//   Q[h'][s] = sum_h  R~_s[h + h'] sgn[h] Dab[d][k][h],       V_{j_s}[d][l_s][h'] += Q[h'][s]   (lane order)
+// The segment sums use SIMD partial sums (a fixed order for a given batch).
+void coulomb_4c_jengine_core(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, double thr,
+                             Workspace& ws, std::size_t nd, const double* Dab, std::size_t ldab, double* Vab) {
+  if (kets.empty() || ab.nprim == 0 || nd == 0) return;
+  const ShellPairData& X = ab;
+  const int nX = X.nprim, nhX = X.nherm, LY = kets[0].cd->L, nhY = md::nherm(LY);
+  const std::size_t nk = kets.size();
+  int nYmax = 0;
+  for (const JEngineKet& kt : kets) {
+    check_pairs(ab, *kt.cd);
+    if (kt.cd->L != LY) throw std::invalid_argument("bite::kernel::coulomb_4c_jengine: kets of different L in one call");
+    nYmax = std::max(nYmax, kt.cd->nprim);
+  }
+  if (nYmax == 0) return;
+  const int L = X.L + LY;
+  const int nR = md::nherm(L);
+  const Plan4& plan = plan4(X.L, LY);
+  constexpr int kB = 2 * simd::width;  // lanes per register block
+  constexpr int W = simd::width;
+  // lanes per batch: R (nR rows) and the rows of Ag / Dg / P / Q of one density within a soft budget
+  constexpr std::size_t kBudget = 24576;
+  const std::size_t rows = sz(nR) + 2 * (sz(nhX) + sz(nhY));
+  const int maxlanes = static_cast<int>(std::min<std::size_t>(256, std::max<std::size_t>(8, kBudget / rows)));
+  const std::size_t ldr = r8(sz(maxlanes) + kB);
+  // cut (screening threshold) per ket; at least 256 entries, so that the arena need depends only on the shell
+  // shapes for lists up to build_jk's kJBlock kets (bite::workspace_bytes probes small bases)
+  const std::size_t n_ket = r8(std::max<std::size_t>(nk, 256));
+  const std::size_t n_seg = r8(sz(maxlanes) + 1);           // segment starts (as doubles: ints in the first half)
+  const std::size_t n_ptr = 3 * ldr;                        // per lane: density row, potential row, ld
+  const std::size_t n_lane = 7 * ldr, n_Rb = sz(nR) * ldr;
+  const std::size_t n_scr =
+      r8(std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, sz(maxlanes))));
+  const std::size_t hx = sz(nhX) * ldr, hy = sz(nhY) * ldr;  // Ag / P (hx), Dg / Q (hy): one density
+  Workspace::Scope scope(ws);
+  double* base = ws.alloc(n_ket + 2 * n_seg + n_ptr + n_lane + n_Rb + n_scr + 2 * (hx + hy));
+  double* cut = base;                                       // per ket; < 0: no screening
+  int* seg0 = reinterpret_cast<int*>(base + n_ket);         // first lane of each segment of the batch
+  int* segk = reinterpret_cast<int*>(base + n_ket + n_seg); // bra primitive of each segment
+  const double** lane_dc = reinterpret_cast<const double**>(base + n_ket + 2 * n_seg);
+  double** lane_v = reinterpret_cast<double**>(base + n_ket + 2 * n_seg + ldr);
+  std::size_t* lane_ld = reinterpret_cast<std::size_t*>(base + n_ket + 2 * n_seg + 2 * ldr);
+  double* alpha = base + n_ket + 2 * n_seg + n_ptr;  // before the batch's prefactor loop: q of the lane
+  double* PCx = alpha + ldr;
+  double* PCy = PCx + ldr;
+  double* PCz = PCy + ldr;
+  double* scale = PCz + ldr;    // before the prefactor loop: the ket's scale
+  double* pkl = scale + ldr;    // p of the lane
+  double* Rb = alpha + n_lane;
+  double* scratch = Rb + n_Rb;
+  double* Ag = scratch + n_scr;  // [h][s]   sgn[h] Dab[d][k_s][h]
+  double* Dg = Ag + hx;          // [h'][s]  Dcd_{j_s}[d][l_s][h']
+  double* Pa = Dg + hy;          // [h][s]
+  double* Qa = Pa + hx;          // [h'][s]
+  const double* sgn = plan.sgn.data();
+
+  // primitive-quartet screening per ket: est_kl = bound_k bound_l sqrt(alpha_kl) >= thr max est (screen())
+  for (std::size_t j = 0; j < nk; ++j) {
+    const ShellPairData& Y = *kets[j].cd;
+    cut[j] = -1.0;
+    if (Y.nprim == 0 || !screening_needed(X, Y, thr)) continue;
+    double emax = 0.0;
+    for (int k = 0; k < nX; ++k) {
+      const double p = X.p[k], bp = X.bound[k];
+      for (int l = 0; l < Y.nprim; ++l) emax = std::max(emax, bp * Y.bound[l] * std::sqrt(p * Y.p[l] / (p + Y.p[l])));
+    }
+    cut[j] = thr * emax;
+  }
+
+  // ---- one batch of nseg segments: prefactors, R, then per density the lane densities, P and Q, the sums ----
+  auto flush = [&](int nl, int nseg) {
+    if (nl == 0) return;
+    seg0[nseg] = nl;
+    {
+      double* __restrict al = alpha;
+      double* __restrict sc = scale;
+      const double* __restrict pp = pkl;
+      for (int s = 0; s < nl; ++s) {
+        const double pk = pp[s], q = al[s];
+        const double t = 1.0 / (pk + q);
+        al[s] = pk * q * t;
+        sc[s] = kTwoPi52 / (pk * q) * std::sqrt(t) * sc[s];
+      }
+    }
+    const int* idx = lane_r(L, nl, alpha, PCx, PCy, PCz, scale, omega, Rb, ldr, scratch, plan);
+    const int nlp = (nl + kB - 1) / kB * kB;  // padded lanes: zero R and densities (finite, never summed)
+    if (nlp > nl) {
+      for (int n = 0; n < nR; ++n) std::fill(Rb + sz(n) * ldr + sz(nl), Rb + sz(n) * ldr + sz(nlp), 0.0);
+      for (int h = 0; h < nhX; ++h) std::fill(Ag + sz(h) * ldr + sz(nl), Ag + sz(h) * ldr + sz(nlp), 0.0);
+      for (int h2 = 0; h2 < nhY; ++h2) std::fill(Dg + sz(h2) * ldr + sz(nl), Dg + sz(h2) * ldr + sz(nlp), 0.0);
+    }
+    for (std::size_t d = 0; d < nd; ++d) {
+      for (int s = 0; s < nl; ++s) {
+        const double* __restrict dc = lane_dc[s] + d * lane_ld[s];
+        double* __restrict g = Dg + sz(s);
+        for (int h2 = 0; h2 < nhY; ++h2) g[sz(h2) * ldr] = dc[h2];
+      }
+      for (int g = 0; g < nseg; ++g) {
+        const double* __restrict dk = Dab + d * ldab + sz(segk[g]) * sz(nhX);
+        for (int h = 0; h < nhX; ++h) std::fill(Ag + sz(h) * ldr + sz(seg0[g]), Ag + sz(h) * ldr + sz(seg0[g + 1]), sgn[h] * dk[h]);
+      }
+      for (int s = 0; s < nlp; s += kB) {
+        // P: row h of R~ against Dg, two vectors of lanes in registers over h'
+        for (int h = 0; h < nhX; ++h) {
+          const int* __restrict id = idx + sz(h) * sz(nhY);
+          simd::vd p0 = simd::set1(0.0), p1 = simd::set1(0.0);
+          for (int h2 = 0; h2 < nhY; ++h2) {
+            const double* r = Rb + sz(id[h2]) * ldr + sz(s);
+            const double* gr = Dg + sz(h2) * ldr + sz(s);
+            p0 = simd::fmadd(simd::load(r), simd::load(gr), p0);
+            p1 = simd::fmadd(simd::load(r + W), simd::load(gr + W), p1);
+          }
+          simd::store(Pa + sz(h) * ldr + sz(s), p0);
+          simd::store(Pa + sz(h) * ldr + sz(s) + W, p1);
+        }
+        // Q: column h' of R~ against Ag
+        for (int h2 = 0; h2 < nhY; ++h2) {
+          simd::vd q0 = simd::set1(0.0), q1 = simd::set1(0.0);
+          for (int h = 0; h < nhX; ++h) {
+            const double* r = Rb + sz(idx[sz(h) * sz(nhY) + sz(h2)]) * ldr + sz(s);
+            const double* a = Ag + sz(h) * ldr + sz(s);
+            q0 = simd::fmadd(simd::load(r), simd::load(a), q0);
+            q1 = simd::fmadd(simd::load(r + W), simd::load(a + W), q1);
+          }
+          simd::store(Qa + sz(h2) * ldr + sz(s), q0);
+          simd::store(Qa + sz(h2) * ldr + sz(s) + W, q1);
+        }
+      }
+      // bra potential: segment sums (SIMD partial sums, then the remainder)
+      for (int g = 0; g < nseg; ++g) {
+        const int s0 = seg0[g], s1 = seg0[g + 1];
+        double* __restrict vk = Vab + d * ldab + sz(segk[g]) * sz(nhX);
+        for (int h = 0; h < nhX; ++h) {
+          const double* p = Pa + sz(h) * ldr;
+          int s = s0;
+          double t = 0.0;
+          if (s1 - s0 >= W) {
+            simd::vd acc = simd::load(p + s);
+            for (s += W; s + W <= s1; s += W) acc = acc + simd::load(p + s);
+            t = simd::hsum(acc);
+          }
+          for (; s < s1; ++s) t += p[s];
+          vk[h] += sgn[h] * t;
+        }
+      }
+      // ket potentials, lane by lane
+      for (int s = 0; s < nl; ++s) {
+        double* __restrict vj = lane_v[s] + d * lane_ld[s];
+        const double* __restrict q = Qa + sz(s);
+        for (int h2 = 0; h2 < nhY; ++h2) vj[h2] += q[sz(h2) * ldr];
+      }
+    }
+  };
+
+  int nl = 0, nseg = 0;
+  for (int k = 0; k < nX; ++k) {
+    const double pk = X.p[k], xk = X.Px[k], yk = X.Py[k], zk = X.Pz[k], bk = X.bound[k];
+    bool open = false;  // a segment of k is open in the current batch
+    for (std::size_t j = 0; j < nk; ++j) {
+      const JEngineKet& kt = kets[j];
+      const ShellPairData& Y = *kt.cd;
+      const int nY = Y.nprim;
+      const double cj = cut[j], ksc = kt.scale;
+      for (int l = 0; l < nY; ++l) {
+        if (cj >= 0.0 && !(bk * Y.bound[l] * std::sqrt(pk * Y.p[l] / (pk + Y.p[l])) >= cj)) continue;
+        if (nl == maxlanes) {
+          flush(nl, nseg);
+          nl = nseg = 0;
+          open = false;
+        }
+        if (!open) {
+          seg0[nseg] = nl;
+          segk[nseg] = k;
+          ++nseg;
+          open = true;
+        }
+        alpha[nl] = Y.p[l];
+        pkl[nl] = pk;
+        scale[nl] = ksc;
+        PCx[nl] = Y.Px[l] - xk;
+        PCy[nl] = Y.Py[l] - yk;
+        PCz[nl] = Y.Pz[l] - zk;
+        lane_dc[nl] = kt.D + sz(l) * sz(nhY);
+        lane_v[nl] = kt.V + sz(l) * sz(nhY);
+        lane_ld[nl] = kt.ld;
+        ++nl;
+      }
+    }
+  }
+  flush(nl, nseg);
+}
+
 void check_l(const ShellView& s) {
   if (s.l < 0 || s.l > kMaxL)
     throw std::invalid_argument("bite::kernel::coulomb_4c: shell angular momentum outside [0, 10]");
@@ -982,29 +1613,56 @@ void check_l(const ShellView& s) {
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void coulomb_4c(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws, double* out,
+                double threshold, double scale);
+void contract_coulomb_4c_deriv(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
+                              const double* weights, int ncomp, bool bra, double* out);
+void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
+                                const double* weights, int ncomp_bra, int ncomp_ket, double* out);
+void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag);
+void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
+                Angular ang, Workspace& ws, double* out);
+void coulomb_4c_jengine(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, Workspace& ws,
+                        std::size_t nd, const double* Dab, std::size_t ldab, double* Vab, double threshold);
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void coulomb_4c(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws, double* out,
                 double threshold, double scale) {
+  BITE_ISA_TRY_AVX2(coulomb_4c(ab, cd, omega, ws, out, threshold, scale));
   coulomb_4c_core(ab, cd, omega, threshold, ws, out, nullptr, 0, false, 0, scale);
 }
 
 void contract_coulomb_4c_deriv(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
                               const double* weights, int ncomp, bool bra, double* out) {
+  BITE_ISA_TRY_AVX2(contract_coulomb_4c_deriv(ab, cd, omega, ws, weights, ncomp, bra, out));
   coulomb_4c_core(ab, cd, omega, kQuartetThreshold, ws, out, weights, ncomp, bra);
 }
 
 void contract_coulomb_4c_deriv2(const ShellPairData& ab, const ShellPairData& cd, double omega, Workspace& ws,
                                 const double* weights, int ncomp_bra, int ncomp_ket, double* out) {
+  BITE_ISA_TRY_AVX2(contract_coulomb_4c_deriv2(ab, cd, omega, ws, weights, ncomp_bra, ncomp_ket, out));
   if (ncomp_bra < 1 || ncomp_ket < 1 || ab.nrows % ncomp_bra != 0 || cd.nrows % ncomp_ket != 0)
     throw std::invalid_argument("bite::kernel::contract_coulomb_4c_deriv2: rows are not a multiple of the components");
   coulomb_4c_core(ab, cd, omega, kQuartetThreshold, ws, out, weights, ncomp_bra, true, ncomp_ket);
 }
 
 void coulomb_4c_diag(const ShellPairData& ab, double omega, Workspace& ws, double* diag) {
+  BITE_ISA_TRY_AVX2(coulomb_4c_diag(ab, omega, ws, diag));
   coulomb_4c_diag_core(ab, omega, ws, diag);
+}
+
+void coulomb_4c_jengine(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, Workspace& ws,
+                        std::size_t nd, const double* Dab, std::size_t ldab, double* Vab, double threshold) {
+  BITE_ISA_TRY_AVX2(coulomb_4c_jengine(ab, kets, omega, ws, nd, Dab, ldab, Vab, threshold));
+  coulomb_4c_jengine_core(ab, kets, omega, threshold, ws, nd, Dab, ldab, Vab);
 }
 
 void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
                 Angular ang, Workspace& ws, double* out) {
+  BITE_ISA_TRY_AVX2(coulomb_4c(a, b, c, d, omega, ang, ws, out));
   check_l(a);
   check_l(b);
   check_l(c);
@@ -1017,4 +1675,5 @@ void coulomb_4c(const ShellView& a, const ShellView& b, const ShellView& c, cons
   coulomb_4c_core(ab, cd, omega, kQuartetThreshold, ws, out);
 }
 
+BITE_ISA_END
 }  // namespace bite::kernel

@@ -13,7 +13,7 @@ and Python. Programs that call libcint today can switch function by function
 
 ```cpp
 #include <bite/bite.hpp>
-const bite::Basis basis = bite::make_basis(atoms, bite::load_gaussian94("def2-svp.gbs"), bite::Angular::Spherical);
+const bite::Basis basis = bite::make_basis(atoms, bite::load_gaussian94("data/basis/def2-svp.gbs"), bite::Angular::Spherical);
 const std::vector<double> S = bite::overlap(basis);   // row-major nbf x nbf, OpenMP-parallel
 ```
 
@@ -51,6 +51,8 @@ integrals.
 | Windows 11 x64 | MSVC 19.51, portable scalar Release, OpenMP off, no BLAS | exploratory run, 24/24 unit tests |
 | Linux x86-64 (Xeon cluster node) | GCC 11.5, libgomp, no BLAS (preset `linux-gcc-release`) | full suite, 80/80 in the PR review |
 | Linux x86-64 | clang 22 (conda-forge, libstdc++ 15), Intel OpenMP, static MKL | full suite, 80/80 in the PR review |
+| Linux x86-64 (Xeon cluster node) | clang 22 (conda-forge), LLVM OpenMP, OpenBLAS 0.3.34 (conda-forge); also as a subproject of a parent project with the tests on | full suite, 103/103 (standalone) and 70/70 (parent project, incl. `install.consumer`) |
+| Linux x86-64 (Xeon cluster node) | clang 22, LLVM OpenMP, no BLAS, shared library | full suite, 70/70, including Python ctypes (Python 3.9) |
 | Linux x86-64 (Ubuntu WSL) | GCC 13.3, libgomp, OpenBLAS, shared library | full suite including the Fortran install example and Python ctypes |
 | Linux x86-64 (Ubuntu WSL) | GCC 13.3, shared BITE in an OpenBLAS parent project | 81/81 tests, including the parent smoke test, installed Fortran and Python ctypes examples, and libcint references. The overlap benchmark also passed. |
 | Linux x86-64 (Ubuntu WSL) | Clang 18.1.3, LLVM OpenMP, no BLAS (preset `linux-clang-release`) | 52/52, including the installation tests and overlap example |
@@ -154,8 +156,11 @@ used by the Windows and Linux MKL builds and has been verified on those systems.
 |---|---|---|
 | `BITE_OPENMP` | `OFF` `SYSTEM` `LLVM` `IOMP` (Windows `IOMP`, Linux `SYSTEM`, macOS `OFF`; as a subproject `IOMP` if the parent's MKL found libiomp5) | OpenMP runtime of the drivers: `SYSTEM` is the compiler's own, `IOMP` Intel's |
 | `BITE_BLAS` | `NONE` `MKL` `ACCELERATE` `OPENBLAS` (Windows `MKL`, Linux `NONE`, macOS `ACCELERATE`; as a subproject `MKL` if the parent found MKL) | linear algebra of the density fitter; MKL is linked statically |
-| `BITE_ARCH` | `portable` `x86-64-v3` `native` (`x86-64-v3` on x86-64) | `x86-64-v3` needs AVX2 + FMA |
+| `BITE_ARCH` | `portable` `x86-64-v3` `native` (`portable` everywhere) | `portable`: no `-march`, BITE uses the flags of your build or parent project. `x86-64-v3` (opt-in, faster standalone) needs AVX2 + FMA; a library compiled with AVX2/FMA/AVX-512 from any source (this option, a parent's `-mavx2`, `-march=native`) checks the CPU when it is loaded (before `main`) and aborts with one clear message instead of SIGILL later |
+| `BITE_AVX2` | `OFF` | The obvious switch for AVX2 speed: default is the portable build; **pass `-DBITE_AVX2=ON` for AVX2 + FMA (recommended for DUSK builds on modern x86)**; with clang the portable build already selects AVX2 kernels at run time (`BITE_AVX2_DISPATCH`). `ON` builds the same code as `-DBITE_ARCH=x86-64-v3` (which keeps working): `BITE_ARCH` unset or `portable` becomes `x86-64-v3`, `x86-64-v3` / `v4` / `native` are kept, `x86-64` / `x86-64-v2` is an error. Only when `ON`, configure checks that the compiler accepts the flags and that the build machine has AVX2 + FMA (cpuid + xgetbv); a build machine without them gets a warning (cross-compiling for another machine is fine), the library aborts at load on a CPU without AVX2. x86 only |
+| `BITE_AVX2_STRICT` | `OFF` | With `BITE_AVX2=ON`: a build machine without AVX2 + FMA is a configure error instead of a warning |
 | `BITE_AVX512_DISPATCH` | `ON` | x86-64: AVX-512 copy of the `StoredJK` contraction kernels, chosen at run time (same results) |
+| `BITE_AVX2_DISPATCH` | `ON` | x86-64, clang, `portable`: AVX2 + FMA copies of the hot integral, ECP, point-potential and `StoredJK` kernels (and of the built-in linear algebra without BLAS), chosen at run time, so a portable build runs them at x86-64-v3 speed (and with its bits) where the CPU has AVX2 + FMA; `BITE_ISA=baseline` (or `sse2`) forces the SSE2 kernels |
 | `BITE_BUILD_SHARED` | `OFF` | shared library (`bite.dll`, `libbite.so`) |
 | `BITE_BUILD_TESTS` | `ON` (`OFF` as a subproject) | test suite |
 | `BITE_WITH_LIBCINT_REF` | `ON` on Windows, `OFF` elsewhere and as a subproject | comparison tests against libcint (test only) |

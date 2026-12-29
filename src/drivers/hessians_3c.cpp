@@ -55,7 +55,7 @@ namespace {
 void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D, const double* c, int natom,
                              double* out, const ExecOptions& opt, detail::Hess3cCount* count) {
   const char* what = "coulomb_3c_hessian";
-  drv::check_omega(opt.omega, "bite::coulomb_3c_hessian");
+  drv::check_exec(opt, "bite::coulomb_3c_hessian");
   if (orb.angular() != aux.angular()) drv::hessian_arg_error(what, "orb and aux must have the same Angular type");
   drv::check_hessian_shells(orb, natom, what, "orbital ");
   drv::check_hessian_shells(aux, natom, what, "auxiliary ");
@@ -65,7 +65,11 @@ void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D
   drv::require_hessian_ptr(out, n3 * n3, what, "out");
   const Angular ang = orb.angular();
   const Screening& scr = opt.screening;
-  const double tau = (scr.enabled && scr.threshold > 0.0 && std::isfinite(scr.threshold)) ? scr.threshold : 0.0;
+  // a non-finite D or c switches the value screening off for this call (its maxima ignore a NaN; Q14 / R24)
+  const double tau = (scr.enabled && scr.threshold > 0.0 && std::isfinite(scr.threshold) &&
+                      drv::all_finite(D, n * n) && drv::all_finite(c, m))
+                         ? scr.threshold
+                         : 0.0;
   std::vector<ShellView> vo(no), vx(nx);
   for (size_t k = 0; k < no; ++k) vo[k] = orb.shell(k);
   for (size_t k = 0; k < nx; ++k) vx[k] = aux.shell(k);
@@ -115,12 +119,12 @@ void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D
     });
   }
   // symmetrised density weights of pair (i, j) into w; returns sum |w| (0: all-zero block, nothing to add)
-  auto pair_weights = [&](size_t i, size_t j, std::vector<double>& w) {
+  auto pair_weights = [&](size_t i, size_t j, drv::ThreadState& st, std::vector<double>& w) {
     const ShellView& sa = vo[i];
     const ShellView& sb = vo[j];
     const size_t di = static_cast<size_t>(sa.nfunc), dj = static_cast<size_t>(sb.nfunc);
     const bool diag = i == j;
-    w.resize(di * dj);
+    st.fit(w, di * dj);
     double s = 0.0;
     for (size_t x = 0; x < di; ++x)
       for (size_t y = 0; y < dj; ++y) {
@@ -154,7 +158,7 @@ void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D
     drv::parallel_tasks(no, opt.nthreads, [&](size_t i, drv::ThreadState& st) {
       double s = 0.0;
       for (size_t j = 0; j <= i; ++j) {
-        const double wsum = pair_weights(i, j, st.w);
+        const double wsum = pair_weights(i, j, st, st.w);
         if (wsum != 0.0 && pair_kept(pair_q(i, j), wsum)) s += drv::shell_cost(vo[j]);
       }
       cost[i] = drv::shell_cost(vo[i]) * s;
@@ -185,7 +189,7 @@ void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D
           const ShellView& sb = vo[j];
           const int A = sa.atom, B = sb.atom;
           // symmetrised density weights of the pair block; an all-zero block contributes nothing
-          const double wsum = pair_weights(i, j, st.w);
+          const double wsum = pair_weights(i, j, st, st.w);
           if (wsum == 0.0) continue;
           if (cc) cc->visited += A == B ? nx - nx_atom[static_cast<size_t>(A)] : nx;
           PairQ q{0.0, 0.0, 0.0};

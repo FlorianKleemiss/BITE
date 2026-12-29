@@ -1,0 +1,9 @@
+{
+  "metadata": {"suites": "scf", "failed_cases": []},
+  "cases": [
+    {"suite": "scf", "name": "vecfill coulomb_4c vector alanine/def2-SVP @1t", "bite_s_min": 1.685913101e+00, "bite_s_median": 1.694519714e+00, "libcint_s_min": 0.0},
+    {"suite": "scf", "name": "vecfill coulomb_4c vector alanine/def2-SVP @16t", "bite_s_min": 4.403619799e-01, "bite_s_median": 4.405089957e-01, "libcint_s_min": 0.0},
+    {"suite": "micro", "name": "(pp|d) K=1", "bite_s_min": 4.2e-07, "bite_s_median": 4.4e-07, "libcint_s_min": 6.0e-07},
+    {"suite": "scf", "name": "zero time case", "bite_s_min": 0.000000000e+00, "bite_s_median": 0.0}
+  ]
+}

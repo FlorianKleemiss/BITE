@@ -258,6 +258,8 @@ TEST_CASE("omega: +-max_abs_omega is accepted (erf -> 1/r, erfc -> 0); one-elect
   CHECK_NOTHROW((void)ecp_hessian(o, ecps, std::span<const double>(D), nan_w));
   CHECK_NOTHROW((void)nuclear_deriv_atoms(o, q, no_charge_atom, atoms, nan_w));
   CHECK_NOTHROW((void)ecp_deriv_atoms(o, ecps, atoms, nan_w));
+  CHECK_NOTHROW((void)multipole_hessian(o, {0.1, 0.2, 0.3}, 1, std::span<const double>(D), nan_w));
+  CHECK_NOTHROW((void)multipole_deriv_atoms(o, {0.1, 0.2, 0.3}, 1, atoms, nan_w));
 }
 
 TEST_CASE("omega: the Coulomb Hessians accept +-max_abs_omega (erf -> 1/r, erfc -> 0)") {
@@ -420,6 +422,10 @@ TEST_CASE("Basis: Hessians with every shell at max_exponent(l) are finite (l <= 
       CHECK(all_finite(kinetic_hessian(b, Ds)));
       CHECK(all_finite(nuclear_hessian(b, q, Ds, qa)));
       CHECK(all_finite(ecp_hessian(b, ecps, Ds)));
+      for (int order : {1, 4}) {
+        CHECK(all_finite(multipole_hessian(b, {0.2, -0.1, 0.3}, order, Ds)));
+        CHECK(all_finite(multipole_deriv_atoms(b, {0.2, -0.1, 0.3}, order, std::vector<int>{0, 1, 2})));
+      }
       for (double w : {0.0, -0.3, max_abs_omega}) {
         CAPTURE(w);
         ExecOptions opt;

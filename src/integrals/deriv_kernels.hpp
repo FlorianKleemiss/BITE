@@ -49,6 +49,7 @@
 #include <span>
 
 #include "bite/basis.hpp"
+#include "core/isa.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/overlap_pair.hpp"
 #include "integrals/pair_data.hpp"
@@ -116,7 +117,15 @@ void nuclear_deriv_all(const ShellView& a, const ShellView& b, std::span<const P
 /// The origin derivative is -(A + B) (translational invariance).
 void multipole_deriv(const ShellView& a, const ShellView& b, const double origin[3], int order, Angular ang,
                      Workspace& ws, double* out);
+/// Second derivatives of <a|(x-Ox)^i (y-Oy)^j (z-Oz)^k|b> w.r.t. A and B (the origin is fixed; Gauss-Hermite
+/// quadrature, one_body_gh.cpp), out[21][ncomp][a][b] (order 0..4):
+///   0..5 d2/dA_u dA_v, 6..11 d2/dB_u dB_v ((u, v) = xx, xy, xz, yy, yz, zz), 12..20 d2/dA_u dB_v (3 u + v).
+/// Every block is computed directly (the integral is not translationally invariant in A and B alone; the origin
+/// derivatives follow from dA + dB + dO = 0). l <= hess_max_l, else std::invalid_argument.
+void multipole_hess(const ShellView& a, const ShellView& b, const double origin[3], int order, Angular ang,
+                    Workspace& ws, double* out);
 /// d(a|b)                                   out[2][3][a][b]   (exactly: B = -A)
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void coulomb_2c_deriv(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws,
                       double* out);
 /// d(a|b) for prebuilt one-centre data (make_one_centre_data)     out[2][3][a][b]
@@ -124,12 +133,15 @@ void coulomb_2c_deriv(const ShellPairData& a, const ShellPairData& b, double ome
 /// d(ab|c)                                  out[nsel][3][a][b][c]
 void coulomb_3c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, double omega, Angular ang,
                       unsigned mask, Workspace& ws, double* out);
+BITE_ISA_END
 /// d int a b c                              out[nsel][3][a][b][c]
 void overlap_3c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, Angular ang, unsigned mask,
                       Workspace& ws, double* out);
 /// d(ab|cd)                                 out[nsel][3][a][b][c][d]
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void coulomb_4c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d,
                       double omega, Angular ang, unsigned mask, Workspace& ws, double* out);
+BITE_ISA_END
 
 // ---- pair-reusing entry points ---------------------------------------------------------------------
 // `need` (bits) selects what a derivative pair contains:
@@ -164,6 +176,7 @@ DerivPair make_deriv_pair(const ShellView& a, const ShellView& b, Angular ang, u
 
 /// d(ab|c) for a prebuilt pair. mask over (A, B, C); the pair must contain a bra derivative (da, db or
 /// dab) if A or B is selected (std::logic_error otherwise). C is always available (Hermite shift).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void coulomb_3c_deriv(const DerivPair& ab, const ShellView& c, double omega, unsigned mask, Workspace& ws,
                       double* out);
 /// Same for prebuilt one-centre data of c (make_one_centre_data, same Angular).
@@ -175,7 +188,23 @@ void coulomb_3c_deriv(const DerivPair& ab, const ShellPairData& c, double omega,
 /// (std::logic_error otherwise).
 void coulomb_4c_deriv(const DerivPair& ab, const DerivPair& cd, double omega, unsigned mask, Workspace& ws,
                       double* out);
+BITE_ISA_END
 
+/// Per-atom RI drivers (coulomb_deriv_atoms.cpp): the pair with the ROWS of its plain and A-derivative Hermite -> AO
+/// matrices contracted with nw weight vectors w[d][r] (stride wstride, r over the pair block in row order). The views
+/// have nw (base) and 3 nw (da, rows [x][d]) rows, so coulomb_3c_deriv on the result returns contracted blocks:
+/// A: [3][nw][c], C: [3][nw][c] (B by translational invariance on the contracted values). The primitive arrays still
+/// point into the original pair's workspace; the new matrices live in ws. da only if ab has it.
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
+DerivPair contract_deriv_pair_rows(const DerivPair& ab, int nw, const double* w, std::size_t wstride, Workspace& ws);
+/// d(ab|c) contracted over the auxiliary functions with nvec coefficient vectors cvec[v][col] (stride cstride, col over
+/// the block columns of c): gA[v][x][r] = sum_col cvec[v][col] d(ab|c)[r][col]/dA_x (mask kDerivA, needs ab.da), gC
+/// the same for d/dC_x (mask kDerivC); rows r in pair order. Written (zeros if empty) only for the selected centres.
+/// W1 is formed as in the block kernel and contracted before the Hermite -> AO products.
+void coulomb_3c_deriv_ket_contracted(const DerivPair& ab, const ShellPairData& c, double omega, unsigned mask,
+                                     int nvec, const double* cvec, std::size_t cstride, Workspace& ws, double* gA,
+                                     double* gC);
+BITE_ISA_END
 /// Density-contracted (ab|c) gradient pieces (RI-J), all centres:
 ///   g[centre][x] = sum_{rows r, cols f} w[r] cvec[f] d(ab|c)[r][f] / d centre_x,   centres A, B, C
 /// with the contracted bra (contract_deriv_bra) of one pair and one density block w. No block is formed.
@@ -185,6 +214,7 @@ struct ContractedBra {
   const double* DEA = nullptr;  ///< [nprim][nherm(L+1)][3] sum_r w[r] E^A[k][h'][x*nrows + r]
 };
 /// w: [nrows] density weights of the pair block (row order of the pair data). The pair needs da (or dab).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 ContractedBra contract_deriv_bra(const DerivPair& ab, const double* w, Workspace& ws);
 /// Adds the gradient pieces of (ab|c) to g[3][3] (centres A, B, C). cvec: [block_dim(c)] weights.
 void coulomb_3c_deriv_contracted(const ContractedBra& ab, const ShellPairData& c, const double* cvec, double omega,
@@ -194,6 +224,7 @@ void coulomb_3c_deriv_contracted(const ContractedBra& ab, const ShellPairData& c
 /// with the contracted bra of the pair (A derivative). Translational invariance: A + B + sum_c C = 0.
 void nuclear_deriv_contracted(const ContractedBra& ab, std::span<const PointCharge> q, Workspace& ws, double gAB[2][3],
                               double* gq);
+BITE_ISA_END
 /// Density-contracted SECOND derivatives of the nuclear attraction of one pair (operator -sum_c q_c/|r-C_c|),
 /// Hermite method (nuclear_hess.cpp), w: [nrows] weights in the row order of the pair data, components
 /// (u, v) = xx, xy, xz, yy, yz, zz (6) or u row, v column (9):
@@ -214,8 +245,10 @@ void nuclear_hess_contracted(const ShellView& a, const ShellView& b, Angular ang
 /// group[c] in [0, ngroup), or -1: the charge is in no group. OVERWRITTEN. The pair needs da (kPairNeedA).
 /// Without with_all, dA is not computed (zeros) and only the charges in groups are evaluated.
 /// Translational invariance: dV/dB = -(dA + dC[all]). A block depends only on the charges in its group.
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void nuclear_deriv_groups(const DerivPair& ab, std::span<const PointCharge> q, const int* group, int ngroup,
                           bool with_all, Workspace& ws, double* dA, double* dC);
+BITE_ISA_END
 
 // ---- three-centre overlap (auxiliary-shell method) ----------------------------------------------------
 template <class PairT>
@@ -236,11 +269,13 @@ void overlap_3c_deriv(const DerivOverlapPair& ab, const ShellView& c, unsigned m
 namespace deriv_ref {
 using DerivPair = DerivPairT<ShellPairData>;
 DerivPair make_deriv_pair(const ShellView& a, const ShellView& b, Angular ang, unsigned need, Workspace& ws);
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void coulomb_2c_deriv(const ShellView& a, const ShellView& b, double omega, Angular ang, Workspace& ws, double* out);
 void coulomb_3c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, double omega, Angular ang,
                       unsigned mask, Workspace& ws, double* out);
 void coulomb_4c_deriv(const ShellView& a, const ShellView& b, const ShellView& c, const ShellView& d, double omega,
                       Angular ang, unsigned mask, Workspace& ws, double* out);
+BITE_ISA_END
 }  // namespace deriv_ref
 
 }  // namespace bite::kernel

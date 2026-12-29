@@ -383,7 +383,7 @@ void DensityFitter::apply_inverse_root(std::size_t nrow, double* T) const {
       la::trmm_right_upper_tiled(nri, ni, X.data(), T + rows[k0] * n, tile, 1);
       return;
     }
-    st.tmp.resize(nr * n);
+    st.fit(st.tmp, nr * n);
     for (size_t k = 0; k < nr; ++k) std::copy(T + rows[k0 + k] * n, T + (rows[k0 + k] + 1) * n, st.tmp.data() + k * n);
     if (tri) {
       la::trmm_right_upper_tiled(nri, ni, X.data(), st.tmp.data(), tile, 1);
@@ -506,11 +506,22 @@ const double* batch_transform(const DensityFitter& df, const Basis& orb, std::sp
 }
 }  // namespace
 
+namespace {
+drv::ThreadNeed b_tensor_need(const Basis& orb, const Basis& aux, const ExecOptions& exec, bool q_slice = false) {
+  WorkspaceArgs a;
+  a.aux = &aux;
+  a.q_slice = q_slice;
+  return drv::thread_need(Workload::ThreeCenter, orb, exec, a);
+}
+}  // namespace
+
 void DensityFitter::b_tensor_packed(const Basis& orb, double* out) const {
   require_coulomb(impl_->opt);
   const size_t n = impl_->n, nb = orb.nbf();
   drv::ctr::require_ptr(out, nb * (nb + 1) / 2 * n, "output");
   if (n == 0 || nb == 0) return;
+  const drv::WorkspaceBudget budget(impl_->opt.exec, "bite::DensityFitter::b_tensor_packed",
+                                    [&] { return b_tensor_need(orb, impl_->aux, impl_->opt.exec); });
   coulomb_3c_packed(orb, impl_->aux, out, impl_->opt.exec);
   apply_inverse_root(nb * (nb + 1) / 2, out);
 }
@@ -527,6 +538,8 @@ void DensityFitter::b_tensor_pairs(const Basis& orb, std::span<const ShellPair> 
   const size_t len = pair_blocks_size(orb, impl_->aux, pairs);  // also validates the list
   if (n == 0 || len == 0) return;
   drv::ctr::require_ptr(out, len, "output");
+  const drv::WorkspaceBudget budget(impl_->opt.exec, "bite::DensityFitter::b_tensor_pairs",
+                                    [&] { return b_tensor_need(orb, impl_->aux, impl_->opt.exec); });
   coulomb_3c_pairs(orb, impl_->aux, pairs, out, impl_->opt.exec);
   apply_inverse_root(len / n, out);
 }
@@ -539,6 +552,10 @@ void DensityFitter::b_tensor_pairs(const Basis& orb, std::span<const ShellPair> 
   const size_t len = pair_blocks_size(orb, impl_->aux, pairs);  // also validates the list
   if (n == 0 || len == 0 || q0 == q1) return;
   drv::ctr::require_ptr(out, len / n * (q1 - q0), "output");
+  // the estimate includes the batch buffers T and R of each thread (Bufs, outside its ThreadState; WorkspaceArgs::q_slice)
+  static_assert(kBatchDoubles == size_t{1} << 17, "src/drivers/workspace.cpp assumes this batch size");
+  const drv::WorkspaceBudget budget(impl_->opt.exec, "bite::DensityFitter::b_tensor_pairs",
+                                    [&] { return b_tensor_need(orb, impl_->aux, impl_->opt.exec, true); });
   const Plan pl = plan_batches(orb, pairs, n);
   std::atomic<bool> failed{false};
   run_batches(pl.pb.size() - 1, impl_->opt.exec.nthreads, failed, [&](size_t b, Bufs& bufs) {

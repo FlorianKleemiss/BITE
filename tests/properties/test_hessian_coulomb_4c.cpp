@@ -9,6 +9,8 @@
 //    pointer and vector overloads agree, only the symmetric parts of the densities enter;
 //  * screening: off is one computation for every way of switching it off; every element of a screened Hessian
 //    deviates by at most (skipped quartets) x tau; the bound of a single quartet is never below its largest element;
+//  * exponent disparity (W52 G2 / Q36): two-atom s / p reproducers with a / b up to 1e6 against mpmath references
+//    (<= 1e-14 of max|H|), and the rigid-shift view of make_hess_pair (kHessNeedR2) against AA + AB + BA + BB;
 //  * argument checks, extra atoms, C ABI;
 //  * skipped cases ("long:" / "measure:"): cc-pVTZ water FD, l = 4 synthetic FD, timing and memory against
 //    coulomb_4c_gradient on water/def2-TZVP and decane/def2-SVP.
@@ -232,6 +234,330 @@ Run run(const Basis& b, const Terms& t, const ExecOptions& o) {
 }
 
 }  // namespace
+
+TEST_CASE("contract_coulomb_4c_hess equals contract_coulomb_4c_deriv / deriv2 on the same views (every quartet)") {
+  // synthetic l <= 3 (general contractions, two atoms at one point), every ordered shell quartet, random weights,
+  // the blocks of the driver: generic (d2|base) (d1|da) (base|daa), bra on one atom (base|d2), ket (d2|base)
+  for (const Angular ang : {Angular::Spherical, Angular::Cartesian}) {
+    const Basis b = synthetic(ang, 3);
+    const std::size_t ns = b.nshell();
+    kernel::Workspace ws, pws;
+    constexpr unsigned need = kernel::kHessNeedA | kernel::kHessNeedAA | kernel::kHessNeedD1 | kernel::kHessNeedD2;
+    std::vector<kernel::HessPair> hp(ns * ns), hm(ns * ns);  // views [comp][row] and component-minor
+    for (std::size_t i = 0; i < ns; ++i)
+      for (std::size_t j = 0; j < ns; ++j) {
+        hp[i * ns + j] = kernel::make_hess_pair(b.shell(i), b.shell(j), ang, need, pws);
+        hm[i * ns + j] = kernel::make_hess_pair(b.shell(i), b.shell(j), ang, need | kernel::kHessCompMinor, pws);
+      }
+    for (const double omega : {0.0, 0.3, -0.3}) {
+      double worst = 0.0;
+      std::size_t nq = 0;
+      unsigned seed = 7;
+      for (std::size_t P = 0; P < ns * ns; ++P)
+        for (std::size_t Q = 0; Q < ns * ns; ++Q) {
+          const kernel::HessPair &ab = hp[P], &cd = hp[Q], &am = hm[P], &cm = hm[Q];
+          const std::size_t nw = static_cast<std::size_t>(ab.base.nrows) * static_cast<std::size_t>(cd.base.nrows);
+          const Vec w = random_vector(nw, seed++);
+          kernel::Workspace::Scope sc(ws);
+          double r21[21], r18[18], r6[6], k21[21], n21[21], n18[18], n6[6], m21[21], c21[21], c18[18], c6[6], q21[21];
+          kernel::contract_coulomb_4c_deriv(ab.d2, cd.base, omega, ws, w.data(), 21, true, r21);
+          kernel::contract_coulomb_4c_deriv2(ab.d1, cd.da, omega, ws, w.data(), 6, 3, r18);
+          kernel::contract_coulomb_4c_deriv(ab.base, cd.daa, omega, ws, w.data(), 6, false, r6);
+          kernel::contract_coulomb_4c_deriv(ab.base, cd.d2, omega, ws, w.data(), 21, false, k21);
+          const kernel::Hess4cBlock g[3] = {
+              {&ab.d2, 21, &cd.base, 1, n21}, {&ab.d1, 6, &cd.da, 3, n18}, {&ab.base, 1, &cd.daa, 6, n6}};
+          kernel::contract_coulomb_4c_hess(ab.base, cd.base, omega, ws, w.data(), g, 3);
+          const kernel::Hess4cBlock k1{&ab.base, 1, &cd.d2, 21, m21};
+          kernel::contract_coulomb_4c_hess(ab.base, cd.base, omega, ws, w.data(), &k1, 1);
+          // component-minor views (the driver's layout)
+          const kernel::Hess4cBlock gm[3] = {{&am.d2, 21, &cm.base, 1, c21, true, true},
+                                             {&am.d1, 6, &cm.da, 3, c18, true, true},
+                                             {&am.base, 1, &cm.daa, 6, c6, true, true}};
+          kernel::contract_coulomb_4c_hess(am.base, cm.base, omega, ws, w.data(), gm, 3);
+          const kernel::Hess4cBlock km{&am.base, 1, &cm.d2, 21, q21, true, true};
+          kernel::contract_coulomb_4c_hess(am.base, cm.base, omega, ws, w.data(), &km, 1);
+          double scale = 0.0, dev = 0.0;
+          auto cmp = [&](const double* x, const double* y, int n) {
+            for (int e = 0; e < n; ++e) {
+              scale = std::max(scale, std::fabs(y[e]));
+              dev = std::max(dev, std::fabs(x[e] - y[e]));
+            }
+          };
+          cmp(n21, r21, 21);
+          cmp(n18, r18, 18);
+          cmp(n6, r6, 6);
+          cmp(m21, k21, 21);
+          cmp(c21, r21, 21);
+          cmp(c18, r18, 18);
+          cmp(c6, r6, 6);
+          cmp(q21, k21, 21);
+          // the ket block alone equals the same block of the three-block call (one block or several: same values)
+          double a21[21];
+          const kernel::Hess4cBlock a1{&ab.d2, 21, &cd.base, 1, a21};
+          kernel::contract_coulomb_4c_hess(ab.base, cd.base, omega, ws, w.data(), &a1, 1);
+          CHECK(std::memcmp(a21, n21, sizeof a21) == 0);
+          if (scale > 0.0) worst = std::max(worst, dev / scale);
+          ++nq;
+        }
+      MESSAGE(tag(ang) << " omega " << omega << ": " << nq << " quartets, max |new - old| / max |old| per quartet = "
+                       << worst);
+      CHECK(worst <= 1e-12);
+    }
+    // a view whose rows do not match its plain pair is refused
+    double o[21];
+    const kernel::Hess4cBlock bad{&hp[0].d2, 20, &hp[0].base, 1, o};
+    CHECK_THROWS_AS(kernel::contract_coulomb_4c_hess(hp[0].base, hp[0].base, 0.0, ws, o, &bad, 1),
+                    std::invalid_argument);
+  }
+}
+
+TEST_CASE("make_hess_pair kHessNeedR2: the rigid-shift view equals AA + AB + BA + BB of the same pair") {
+  // every ordered shell pair of the synthetic l <= 3 basis (pairs on one atom, on two atoms and on two atoms at one
+  // point), both layouts: r2_xy = AA_xy + AB_xy + AB_yx + BB_xy per primitive pair, Hermite index and row, up to the
+  // rounding of the O(mu) terms of the derivative views (moderate exponents here)
+  for (const Angular ang : {Angular::Spherical, Angular::Cartesian})
+    for (const bool cm : {false, true}) {
+      const Basis b = synthetic(ang, 3);
+      const std::size_t ns = b.nshell();
+      kernel::Workspace ws;
+      double worst = 0.0;
+      for (std::size_t i = 0; i < ns; ++i)
+        for (std::size_t j = 0; j < ns; ++j) {
+          kernel::Workspace::Scope sc(ws);
+          const unsigned need = kernel::kHessNeedD2 | kernel::kHessNeedR2 | (cm ? kernel::kHessCompMinor : 0u);
+          const kernel::HessPair h = kernel::make_hess_pair(b.shell(i), b.shell(j), ang, need, ws);
+          const kernel::ShellPairData &r2 = h.r2, &d2 = h.d2;
+          REQUIRE(r2.L == d2.L);
+          REQUIRE(r2.nherm == d2.nherm);
+          REQUIRE(r2.nrows == 6 * h.base.nrows);
+          const int nr = h.base.nrows;
+          auto at = [&](const kernel::ShellPairData& v, int nc, int k, int hh, int e, int r) {
+            const int row = cm ? r * nc + e : e * nr + r;
+            const std::size_t kh = static_cast<std::size_t>(k * v.nherm + hh);
+            return v.E[kh * static_cast<std::size_t>(v.nrows_pad) + static_cast<std::size_t>(row)];
+          };
+          double scale = 0.0, dev = 0.0;
+          for (int k = 0; k < h.base.nprim; ++k)
+            for (int hh = 0; hh < r2.nherm; ++hh)
+              for (int e = 0; e < 6; ++e) {
+                const int x = kernel::kHessComp[e][0], y = kernel::kHessComp[e][1];
+                for (int r = 0; r < nr; ++r) {
+                  const double aa = at(d2, 21, k, hh, e, r), bb = at(d2, 21, k, hh, 15 + e, r);
+                  const double ab = at(d2, 21, k, hh, 6 + 3 * x + y, r), ba = at(d2, 21, k, hh, 6 + 3 * y + x, r);
+                  scale = std::max({scale, std::fabs(aa), std::fabs(ab), std::fabs(bb)});
+                  dev = std::max(dev, std::fabs(at(r2, 6, k, hh, e, r) - (aa + ab + ba + bb)));
+                }
+              }
+          if (scale > 0.0) worst = std::max(worst, dev / scale);
+        }
+      MESSAGE(tag(ang) << (cm ? " component-minor" : " component-major")
+                       << ": max |r2 - (AA + AB + BA + BB)| / max |view| = " << worst);
+      CHECK(worst <= 1e-14);
+    }
+}
+
+namespace {
+
+// W52 G2 / Q36 reproducers: one primitive shell on each of two atoms (atom 0 at the origin, atom 1 at (0, 0, R)),
+// Cartesian, Normalization::Raw, screening off; exponent ratio a / b up to 1e6. References: mpmath (70 digits,
+// central differences of the exact (ab|cd), audit/w52/q35 q35fam.ref_hess), the upper triangle of the 6 x 6 Hessian.
+struct G2Entry {
+  int m, n;
+  double x;
+};
+struct G2Case {
+  const char* name;
+  int la, lb;
+  double a, b, R, cj, ck;
+  std::vector<G2Entry> Da, Db;
+  std::vector<std::size_t> pos;
+  std::vector<double> ref;
+};
+const std::vector<G2Case> kG2Cases = {
+    {"l00 a/b 1e+02 R 2", 0, 0, 100.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {2.41419973047941579e-04, 0.00000000000000000e+00, 0.00000000000000000e+00, -2.41419973047941579e-04,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.41419973047941579e-04, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -2.41419973047941579e-04, 0.00000000000000000e+00, -4.71730217729154379e-04,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 4.71730217729154379e-04, 2.41419973047941579e-04,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.41419973047941579e-04, 0.00000000000000000e+00,
+      -4.71730217729154379e-04}},
+    {"l00 a/b 1e+04 R 2", 0, 0, 10000.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {2.41956654868678520e-07, 0.00000000000000000e+00, 0.00000000000000000e+00, -2.41956654868678520e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.41956654868678520e-07, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -2.41956654868678520e-07, 0.00000000000000000e+00, -4.79696280364378320e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 4.79696280364378320e-07, 2.41956654868678520e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.41956654868678520e-07, 0.00000000000000000e+00,
+      -4.79696280364378320e-07}},
+    {"l00 a/b 1e+06 R 2", 0, 0, 1000000.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {2.41961792268023435e-10, 0.00000000000000000e+00, 0.00000000000000000e+00, -2.41961792268023435e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.41961792268023435e-10, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -2.41961792268023435e-10, 0.00000000000000000e+00, -4.79773333219356065e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 4.79773333219356065e-10, 2.41961792268023435e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.41961792268023435e-10, 0.00000000000000000e+00,
+      -4.79773333219356065e-10}},
+    {"l11 a/b 1e+02 R 2", 1, 1, 100.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 5, 1.0}, {5, 0, 1.0}},
+     {{0, 5, 1.0}, {5, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {2.57290691695460969e-07, 0.00000000000000000e+00, 0.00000000000000000e+00, -2.57290691695460969e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.58735186191397530e-07, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -2.58735186191397530e-07, 0.00000000000000000e+00, -4.57837137148127765e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 4.57837137148127765e-07, 2.57290691695460969e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.58735186191397530e-07, 0.00000000000000000e+00,
+      -4.57837137148127765e-07}},
+    {"l11 a/b 1e+04 R 2", 1, 1, 10000.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 5, 1.0}, {5, 0, 1.0}},
+     {{0, 5, 1.0}, {5, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {2.61361998067244306e-12, 0.00000000000000000e+00, 0.00000000000000000e+00, -2.61361998067244306e-12,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.61377485349371975e-12, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -2.61377485349371975e-12, 0.00000000000000000e+00, -4.81077463501032526e-12,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 4.81077463501032526e-12, 2.61361998067244306e-12,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.61377485349371975e-12, 0.00000000000000000e+00,
+      -4.81077463501032526e-12}},
+    {"l11 a/b 1e+06 R 2", 1, 1, 1000000.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 5, 1.0}, {5, 0, 1.0}},
+     {{0, 5, 1.0}, {5, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {2.61403490793138490e-17, 0.00000000000000000e+00, 0.00000000000000000e+00, -2.61403490793138490e-17,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.61403645768677463e-17, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -2.61403645768677463e-17, 0.00000000000000000e+00, -4.81309704054255804e-17,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 4.81309704054255804e-17, 2.61403490793138490e-17,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 2.61403645768677463e-17, 0.00000000000000000e+00,
+      -4.81309704054255804e-17}},
+    {"l01 a/b 1e+02 R 2", 0, 1, 100.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 3, 1.0}, {3, 0, 1.0}},
+     {{0, 3, 1.0}, {3, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {1.02435502874066177e-04, 0.00000000000000000e+00, 0.00000000000000000e+00, -1.02435502874066177e-04,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.02435502874066177e-04, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -1.02435502874066177e-04, 0.00000000000000000e+00, -1.69198189868370743e-04,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.69198189868370743e-04, 1.02435502874066177e-04,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.02435502874066177e-04, 0.00000000000000000e+00,
+      -1.69198189868370743e-04}},
+    {"l01 a/b 1e+04 R 2", 0, 1, 10000.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 3, 1.0}, {3, 0, 1.0}},
+     {{0, 3, 1.0}, {3, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {1.04540810941829852e-07, 0.00000000000000000e+00, 0.00000000000000000e+00, -1.04540810941829852e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.04540810941829852e-07, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -1.04540810941829852e-07, 0.00000000000000000e+00, -1.92293974350418642e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.92293974350418642e-07, 1.04540810941829852e-07,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.04540810941829852e-07, 0.00000000000000000e+00,
+      -1.92293974350418642e-07}},
+    {"l01 a/b 1e+06 R 2", 0, 1, 1000000.0, 1.0, 2.0, 0.5, -0.25,
+     {{0, 3, 1.0}, {3, 0, 1.0}},
+     {{0, 3, 1.0}, {3, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {1.04561356515913679e-10, 0.00000000000000000e+00, 0.00000000000000000e+00, -1.04561356515913679e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.04561356515913679e-10, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -1.04561356515913679e-10, 0.00000000000000000e+00, -1.92522511752799478e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.92522511752799478e-10, 1.04561356515913679e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 1.04561356515913679e-10, 0.00000000000000000e+00,
+      -1.92522511752799478e-10}},
+    {"l00 a/b 1e+04 R 0.2", 0, 0, 10000.0, 1.0, 0.2, 0.5, -0.25,
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {3.91659354020582623e-06, 0.00000000000000000e+00, 0.00000000000000000e+00, -3.91659354020582623e-06,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 3.91659354020582623e-06, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -3.91659354020582623e-06, 0.00000000000000000e+00, 3.54497572654083496e-06,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -3.54497572654083496e-06, 3.91659354020582623e-06,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 3.91659354020582623e-06, 0.00000000000000000e+00,
+      3.54497572654083496e-06}},
+    {"l00 a/b 1e+06 R 0.2", 0, 0, 1000000.0, 1.0, 0.2, 0.5, -0.25,
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {3.93071941016329900e-09, 0.00000000000000000e+00, 0.00000000000000000e+00, -3.93071941016329900e-09,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 3.93071941016329900e-09, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -3.93071941016329900e-09, 0.00000000000000000e+00, 3.55684168099105536e-09,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -3.55684168099105536e-09, 3.93071941016329900e-09,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 3.93071941016329900e-09, 0.00000000000000000e+00,
+      3.55684168099105536e-09}},
+    {"l00 a/b 1e+06 R 4", 0, 0, 1000000.0, 1.0, 4.0, 0.5, -0.25,
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {3.02795670706028055e-11, 0.00000000000000000e+00, 0.00000000000000000e+00, -3.02795670706028055e-11,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 3.02795670706028055e-11, 0.00000000000000000e+00,
+      0.00000000000000000e+00, -3.02795670706028055e-11, 0.00000000000000000e+00, -6.05591341410488345e-11,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 6.05591341410488345e-11, 3.02795670706028055e-11,
+      0.00000000000000000e+00, 0.00000000000000000e+00, 3.02795670706028055e-11, 0.00000000000000000e+00,
+      -6.05591341410488345e-11}},
+    {"l00 a/b 1e+06 R 2 J (aa|bb) only", 0, 0, 1000000.0, 1.0, 2.0, 1.0, 0.0,
+     {{0, 0, 1.0}},
+     {{1, 1, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {-4.83923684126343207e-10, 0.00000000000000000e+00, 0.00000000000000000e+00, 4.83923684126343207e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -4.83923684126343207e-10, 0.00000000000000000e+00,
+      0.00000000000000000e+00, 4.83923684126343207e-10, 0.00000000000000000e+00, 9.59548160291564140e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -9.59548160291564140e-10, -4.83923684126343207e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -4.83923684126343207e-10, 0.00000000000000000e+00,
+      9.59548160291564140e-10}},
+    {"l00 a/b 1e+06 R 2 K cross only", 0, 0, 1000000.0, 1.0, 2.0, 0.0, 1.0,
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {{0, 1, 1.0}, {1, 0, 1.0}},
+     {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 16, 17, 21, 22, 23, 28, 29, 35},
+     {-9.67847434646217304e-10, 0.00000000000000000e+00, 0.00000000000000000e+00, 9.67847434646217304e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -9.67847434646217304e-10, 0.00000000000000000e+00,
+      0.00000000000000000e+00, 9.67847434646217304e-10, 0.00000000000000000e+00, 1.91909731648502934e-09,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -1.91909731648502934e-09, -9.67847434646217304e-10,
+      0.00000000000000000e+00, 0.00000000000000000e+00, -9.67847434646217304e-10, 0.00000000000000000e+00,
+      1.91909731648502934e-09}},
+
+};
+
+}  // namespace
+
+TEST_CASE("coulomb_4c_hessian with exponent disparity (W52 G2): pairs on one atom vs mpmath, <= 1e-14 of max|H|") {
+  // Before Q36 the quartets with both pairs on one atom each ((aa|bb)) summed CC + 2 CD + DD of the tight pair, whose
+  // O(mu) terms cancel only in exact arithmetic: 2.7e-10 (s-s), 7.4e-10 (p-p), 5.3e-10 (s-p) at a / b = 1e6. With the
+  // rigid-shift view (kHessNeedR2) the measured error is <= 1e-15 in every case.
+  for (const G2Case& c : kG2Cases) {
+    std::vector<Shell> sh(2);
+    sh[0].l = c.la;
+    sh[0].center = {0.0, 0.0, 0.0};
+    sh[0].exponents = {c.a};
+    sh[0].coefficients = {1.0};
+    sh[0].atom = 0;
+    sh[1].l = c.lb;
+    sh[1].center = {0.0, 0.0, c.R};
+    sh[1].exponents = {c.b};
+    sh[1].coefficients = {1.0};
+    sh[1].atom = 1;
+    const Basis b(sh, Angular::Cartesian, Normalization::Raw);
+    const std::size_t n = b.nbf();
+    Vec Da(n * n, 0.0), Db(n * n, 0.0);
+    for (const G2Entry& e : c.Da) Da[static_cast<std::size_t>(e.m) * n + static_cast<std::size_t>(e.n)] = e.x;
+    for (const G2Entry& e : c.Db) Db[static_cast<std::size_t>(e.m) * n + static_cast<std::size_t>(e.n)] = e.x;
+    const Vec cj{c.cj}, ck{c.ck};
+    const Vec H = coulomb_4c_hessian(b, Da, Db, cj, ck, opts(1, 0.0, false));
+    REQUIRE(H.size() == 36);
+    double err = 0.0, mx = 0.0;
+    for (std::size_t k = 0; k < c.pos.size(); ++k) {
+      err = std::max(err, std::fabs(H[c.pos[k]] - c.ref[k]));
+      mx = std::max(mx, std::fabs(c.ref[k]));
+    }
+    const Vec H3 = coulomb_4c_hessian(b, Da, Db, cj, ck, opts(3, 0.0, false));
+    MESSAGE(std::string(c.name) << ": max |H - H_ref| / max |H_ref| = " << err / mx << ", row-sum residual "
+                   << translation_residual(H, 2) / mx << " rel");
+    CHECK(mx > 0.0);
+    CHECK(err <= 1e-14 * mx);
+    CHECK(translation_residual(H, 2) <= 1e-14 * mx);
+    CHECK(max_asymmetry(H, 2) == 0.0);
+    CHECK(std::memcmp(H.data(), H3.data(), H.size() * sizeof(double)) == 0);
+  }
+}
 
 TEST_CASE("coulomb_4c_hessian vs 5-point FD of coulomb_4c_gradient: water def2-SVP, J / K / J+K, omega 0 / +-0.3") {
   const auto atoms = water();

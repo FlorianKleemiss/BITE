@@ -133,10 +133,11 @@ struct FitResult {
 /// Reproducibility: gamma is bit-identical for every thread count and the solves are done per vector
 /// (independent of how many densities are fitted together). The Cholesky factorisation and the inverse
 /// root X = L^-T run in fixed tiles (single-threaded BLAS per tile), so on the Cholesky path X and the
-/// B tensor are bit-identical for every thread count and every metric_threads. The eigen path (LAPACK
-/// dsyevd) and the condition estimate may still differ in the last bits between MKL thread counts;
-/// setting metric_threads to 1 fixes these operations to one thread while leaving the integrals and
-/// tensor transforms free to use exec.nthreads.
+/// B tensor are bit-identical for every thread count and every metric_threads, and so is the condition
+/// estimate (BITE's own blocked solves, also with MKL). The eigen path (LAPACK dsyevd) may still differ in
+/// the last bits between MKL thread counts; setting metric_threads to 1 fixes it to one thread while
+/// leaving the integrals and tensor transforms free to use exec.nthreads. Without BLAS the built-in
+/// eigen-decomposition is bit-identical for every thread count.
 /// Robustness: Cholesky failure or a condition estimate above max_condition switches (Solver::Auto) to
 /// the eigen-decomposition pseudo-inverse; info() reports method, condition, dropped eigenvectors, reason.
 class DensityFitter {
@@ -253,6 +254,7 @@ std::vector<double> coulomb_matrix_ri(const Basis& orb, const Basis& aux, std::s
 // Gamma_mnP = sum ck s_i s_j C_mi C_nj Z_ij,P formed per shell pair and one two-index pass with
 // G = sum ck s_i s_j Z_ij Z_ij^T. Memory: R nbf naux + 2 max r_t^2 naux + naux^2 doubles (R = sum of r_t).
 // Screening (opt.screening) as coulomb_3c_gradient for the three-index pass; the two-index pass is exact.
+// A NaN or inf in D_t of a term with ck[t] != 0 gives an all-NaN result without an error (no eigen-decomposition).
 void ri_jk_gradient(const Basis& orb, const DensityFitter& fit, std::size_t nterm, const double* D, const double* cj,
                     const double* ck, int natom, double* out, const ExecOptions& opt = {});
 /// nterm = D.size() / nbf^2; cj, ck empty (all zero) or nterm entries; natom = 1 + max atom index of both bases.

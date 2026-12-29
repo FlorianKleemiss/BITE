@@ -15,6 +15,17 @@
 
 #include "bite/hessians.hpp"
 
+// result hash of m doubles (FNV-1a over their bits)
+inline std::uint64_t hess4c_hash(const double* out, std::size_t m) {
+  std::uint64_t f = 1469598103934665603ull;
+  for (std::size_t i = 0; i < m; ++i) {
+    std::uint64_t b;
+    std::memcpy(&b, out + i, sizeof b);
+    for (int k = 0; k < 8; ++k) f = (f ^ ((b >> (8 * k)) & 0xffu)) * 1099511628211ull;
+  }
+  return f;
+}
+
 void scf_cases_hess4c(Ctx& c) {
   struct Sys {
     const char* label;
@@ -60,4 +71,34 @@ void scf_cases_hess4c(Ctx& c) {
         std::printf("[scf  ] %s: process peak RSS %.1f MiB\n", name.c_str(), static_cast<double>(ru.ru_maxrss) / 1024.0);
 #endif
       }
+  // DUSK-like (hessian/analytic.cpp, RKS B3LYP exact K): one term, D = core-Hamiltonian density for both, cj = 1/2,
+  // ck = -ax/4 with ax = 0.2, default ExecOptions (screening, buffer), all atoms; heptane and decane def2-SVP, 1 and
+  // 16 threads (W52 Q13)
+  // (propane: a quick case of the same kind, 1 thread only)
+  for (const int nchain : {3, 7, 10})
+    for (const int nt : {1, 16}) {
+      if (nchain == 3 && nt != 1) continue;
+      const std::string label = nchain == 3 ? "propane/def2-SVP" : nchain == 7 ? "heptane/def2-SVP" : "decane/def2-SVP";
+      const std::string name = "hess4c dusk coulomb_4c_hessian " + label + " " + std::to_string(nt) + "t";
+      if (!c.opt.filter.empty() && ("scf/" + name).find(c.opt.filter) == std::string::npos) continue;
+      const std::vector<Atom> atoms = testing::alkane(nchain);
+      const Basis orb = load_basis(atoms, "def2-svp");
+      const int natom = static_cast<int>(atoms.size());
+      const std::size_t n3 = 3 * static_cast<std::size_t>(natom);
+      const std::vector<double> D = testing::core_density(orb, atoms);
+      const double cj = 0.5, ck = -0.05;
+      const double np = 0.5 * static_cast<double>(orb.nshell()) * static_cast<double>(orb.nshell() + 1);
+      bool hashed = false;
+      scf_case(c, name, n3 * n3, 0.5 * np * (np + 1.0), "quartet", {nt},
+               [&](int t, double* out) {
+                 ExecOptions o;
+                 o.nthreads = t;
+                 coulomb_4c_hessian(orb, 1, D.data(), D.data(), &cj, &ck, natom, out, o);
+                 if (hashed) return;
+                 hashed = true;
+                 std::printf("[scf  ] %s: result hash %016llx\n", name.c_str(),
+                             static_cast<unsigned long long>(hess4c_hash(out, n3 * n3)));
+               },
+               {});
+    }
 }

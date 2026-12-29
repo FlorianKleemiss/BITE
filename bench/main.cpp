@@ -1,5 +1,5 @@
 // bite_bench: bite shell-block kernels vs libcint (with optimizer), same tuples, spherical.
-//   bite_bench --suite <1e|2c|3c|4c|micro|batch|all|mt|contracted|deriv|scf[,..]> --json <file> [--pin <cpu>] [--quick]
+//   bite_bench --suite <1e|2c|3c|4c|micro|batch|all|mt|contracted|deriv|scf|eri4c[,..]> --json <file> [--pin <cpu>] [--quick]
 //                [--filter <substring>] [--min-time <s>] [--sample-limit <s>]
 // "all" = every single-thread kernel suite; "deriv" (derivative blocks pinned + derivative drivers at 8
 // threads vs libcint ip integrals) runs only when named explicitly; "mt" (multi-threaded whole-tensor drivers vs a libcint
@@ -1740,6 +1740,9 @@ void suite_deriv(Ctx& c) {
 // suite "scf": ao_values (pinned, vs scalar reference) + SCF drivers at 1/8 threads (runs only when named)
 #include "suite_scf.hpp"
 
+// suite "eri4c": per-class profile of kernel::coulomb_4c on molecule quartets and random high-l quartets (runs only when named)
+#include "suite_eri4c.hpp"
+
 // ---------------------------------------------------------------------------------------------
 // platform / output
 // ---------------------------------------------------------------------------------------------
@@ -1914,6 +1917,7 @@ int main(int argc, char** argv) {
     if (want("micro")) suite_micro(c);
     if (want("batch")) suite_batch(c);
     if (want_explicit("scf")) suite_scf(c);  // releases the pin for its threaded part
+    if (want_explicit("eri4c")) suite_eri4c(c);  // pinned, one thread
     if (want_explicit("deriv")) suite_deriv(c);  // releases the pin for its driver part
     if (want_explicit("mt")) {  // multi-threaded: never pinned, normal priority
       release_pin();

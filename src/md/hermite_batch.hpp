@@ -37,6 +37,7 @@
 
 #include <cstddef>
 
+#include "core/isa.hpp"
 #include "md/hermite.hpp"
 
 namespace bite::md {
@@ -51,6 +52,7 @@ constexpr std::size_t hermite_r_batch_scratch_size(int L) noexcept {
 }
 
 /// Per-pair exponents: R[h*ldr + i] = R_h(alpha[i], (PCx[i], PCy[i], PCz[i])).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void hermite_r_batch(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
                      const double* PCz, double omega, double* R, std::size_t ldr, double* scratch) noexcept;
 
@@ -66,5 +68,6 @@ void hermite_r_batch_common_alpha(int L, std::size_t n, double alpha, const doub
 /// the weights are applied in the last recursion stage.
 void hermite_r_batch_sum(int L, double alpha, const double* P, std::size_t n, const double* Cx, const double* Cy,
                          const double* Cz, const double* w, double omega, double* Rsum, double* scratch) noexcept;
+BITE_ISA_END
 
 }  // namespace bite::md

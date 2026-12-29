@@ -1,7 +1,7 @@
 // Screening of coulomb_3c_hessian (bite/hessians.hpp; docs/implementation.md part 2, section 5.5):
-//  * screening off (Screening::off(), enabled = false, threshold 0, negative, NaN, infinite) is one computation:
-//    bit-identical results, every visited triple computed. Against the code before screening existed (3b5a79f)
-//    the off result was compared bit for bit once (docs/verification.md);
+//  * screening off (Screening::off(), enabled = false, threshold 0, negative, infinite; a NaN threshold throws) is one
+//    computation: bit-identical results, every visited triple computed. Against the code before screening existed
+//    (3b5a79f) the off result was compared bit for bit once (docs/verification.md);
 //  * every element of a screened Hessian deviates from the unscreened one by at most (skipped triples) x tau, at
 //    tau = 1e-14 (default) .. 1e-4, spherical and cartesian, omega 0 / erfc 0.3, butane def2-SVP + jkfit with the
 //    core-Hamiltonian density; screened results bit-identical for 1, 3 and 8 threads and exactly symmetric;
@@ -19,6 +19,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -91,12 +92,15 @@ TEST_CASE("coulomb_3c_hessian screening off: one computation for every way of sw
     CHECK(off.n.computed == off.n.visited);
     Screening dis = thr(1e-3);
     dis.enabled = false;
-    for (const Screening s : {thr(0.0), thr(-1.0), thr(std::numeric_limits<double>::quiet_NaN()),
-                              thr(std::numeric_limits<double>::infinity()), dis}) {
+    for (const Screening s : {thr(0.0), thr(-1.0), thr(std::numeric_limits<double>::infinity()), dis}) {
       const Run r = run(orb, aux, D, c, sopts(0, omega, s));
       CHECK(bit_equal(r.H, off.H));
       CHECK(r.n.computed == off.n.visited);
     }
+    // a NaN threshold with screening enabled is rejected as by every screening driver (W52 q29, XREV_W8 F5; it used to
+    // mean "off" here)
+    CHECK_THROWS_AS(run(orb, aux, D, c, sopts(0, omega, thr(std::numeric_limits<double>::quiet_NaN()))),
+                    std::invalid_argument);
     // the public entry points give the same bits
     CHECK(bit_equal(coulomb_3c_hessian(orb, aux, D, c, sopts(3, omega, Screening::off())), off.H));
   }

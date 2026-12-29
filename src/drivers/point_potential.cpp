@@ -2,17 +2,26 @@
 // (bite/point_potential.hpp: algorithm, screening bound, reproducibility).
 //
 // Structure: shell pairs (a >= b) surviving the point-independent bound are processed in chunks of bounded
-// pair-data memory; per chunk the pair data are built in parallel, then the point blocks are processed in
-// parallel, each task looping over the chunk's pairs in list order. A G row / A slice is touched only by the task
-// owning its point block, always in the same pair order: bit-identical for any thread count.
+// pair-data memory; per chunk the pair data are built in parallel, then the tasks run in parallel in order of
+// decreasing estimated cost (W52 Q24): a task is a point block, or with few blocks a segment (consecutive pair range)
+// of a block, looping over its pairs in list order. A G row / A slice is touched only by the tasks of its point
+// block; the first segment accumulates in place, later ones in their own buffers added in segment order. The segment
+// count depends on the block count only: bit-identical for any thread count.
 // Per (pair, block): R tables of every primitive pair, scaled by 2 pi / p_k, in the box layout of the pair data,
-// written by md::hermite_r_point_box (SIMD across the points), then one gemm per (pair, block) turns the
-// Hermite-space potentials of all points into the
-// contracted (spherical) AO blocks (dense: A[point][row]; contracted: transposed At[row][point], so that the
-// products with F run along the points).
+// written by md::hermite_r_point_box (SIMD across the points), then one product per (pair, block) turns the
+// Hermite-space potentials of all points into the contracted (spherical) AO blocks (dense: A[point][row], BLAS gemm;
+// contracted: transposed At[row][point], by tgemm for small products and BLAS gemm otherwise, so that the products
+// with F run along the points).
+// Screening per (pair, block) first (issue #47, block_screen): skip the block, keep all its points, or test each point
+// (flags, then the kept indices); a partly kept block is contracted on the gathered kept points. Both give exactly the
+// per-point rule's (pair, point) set and the same operations per G element: bit-identical to the per-point code.
+// Several densities (issue #46): the R tables and the gemm of a kept (pair, block) once, then the contraction per
+// density on its own transposed F / G; screening with the factor maxima over the densities.
 // PointPotentialPlan holds the pair data of EVERY shell pair (packed lower triangle) and the pair envelopes; a
 // call with a plan forms the same surviving-pair list and the same chunk boundaries as a call without one and only
 // takes the pair data from the plan instead of building them, so the arithmetic is the same: bit-identical.
+// Portable builds (core/isa.hpp): the drivers (drv::pp, point_potential_impl.hpp) also have an AVX2 + FMA copy; the
+// public functions, the plan's construction and the test hooks are baseline code and call into it.
 #include "bite/point_potential.hpp"
 
 #include <algorithm>
@@ -27,41 +36,30 @@
 
 #include "core/result_buffer.hpp"
 #include "drivers/contracted_detail.hpp"
+#include "drivers/hessian_bounds.hpp"
 #include "drivers/linalg.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
+#include "drivers/point_potential_impl.hpp"
 #include "drivers/screening.hpp"
 #include "integrals/deriv_kernels.hpp"
 #include "integrals/kernels.hpp"
 #include "md/hermite_box.hpp"
 #include "md/hermite_point_batch.hpp"
+#include "math/simd.hpp"
 
 namespace bite {
 
 /// Pair data of every shell pair (i >= j) at packed index i (i + 1) / 2 + j, built once (see file header).
-struct PointPotentialPlan::Impl {
-  Basis basis;
-  drv::ctr::Shells S;  // views into basis (Impl is never moved: it lives behind a unique_ptr)
-  std::vector<drv::PairEnvelope> env;
-  // The pair data of the first pd.size() packed pairs (all of them without a budget); the other pairs are built per
-  // call like the calls without a plan. Storage: one arena per fixed chunk of pairs (value data, then gradient
-  // data), starting in a slice of a block of slabs (no budget), or one workspace per pair (budget).
-  std::vector<kernel::Workspace> slabs;  // own the memory the chunk arenas of store start in (counted there)
-  std::vector<kernel::Workspace> store;
-  std::vector<kernel::ShellPairData> pd;
-  std::vector<kernel::ShellPairData> deriv;  // empty unless built with_gradient, else same length as pd
-  bool gradient = false;
-  size_t npairs = 0;
 
-  Impl(const Basis& b, bool with_gradient, const ExecOptions& opt, size_t budget_bytes);
-  const kernel::ShellPairData* pd_at(size_t k) const noexcept { return k < pd.size() ? &pd[k] : nullptr; }
-  const kernel::ShellPairData* deriv_at(size_t k) const noexcept { return k < deriv.size() ? &deriv[k] : nullptr; }
-};
-
+// The AVX2 + FMA copy of this file (core/isa.hpp) compiles only the drivers (drv::pp, their helpers); the public
+// functions, the plan's construction and the test hooks stay baseline code.
+#if !defined(BITE_ISA_AVX2_TU)
 const PointPotentialPlan::Impl& plan_impl(const PointPotentialPlan& p) {
   if (!p.impl_) throw std::invalid_argument("bite::PointPotentialPlan: empty (moved-from) plan");
   return *p.impl_;
 }
+#endif
 
 namespace {
 
@@ -71,9 +69,12 @@ using kernel::Workspace;
 using std::size_t;
 using Plan = PointPotentialPlan::Impl;
 
-constexpr size_t kBlock = 128;                       // points per task
+constexpr size_t kBlock = drv::kPointPotentialBlock;  // points per task (128)
 constexpr size_t kChunkDoubles = size_t{1} << 25;    // estimated pair-data doubles built at a time (256 MiB)
-std::atomic<size_t> g_chunk_doubles{kChunkDoubles};  // test hook drv::set_point_potential_chunk_doubles
+using drv::pp::g_chunk_doubles;  // test hook drv::set_point_potential_chunk_doubles (shared, point_potential_impl.hpp)
+using drv::pp::g_block_tests;    // test hook drv::set_point_potential_block_tests
+// test hook drv::point_potential_block_stats: (pair, block) outcomes skip / keep / per point, (pair, point)s computed
+using drv::pp::g_block_stats;
 constexpr size_t kPlanChunkDoubles = size_t{1} << 13;  // estimated pair-data doubles per arena of an unlimited plan
 constexpr size_t kPlanChunks = 256;                   // or at most about this many arenas of a kind
 constexpr size_t kPlanSlabDoubles = size_t{1} << 21;   // the arenas' first blocks are slices of blocks of this size
@@ -94,15 +95,196 @@ struct PairInfo {
   drv::PairEnvelope env;
 };
 
+// At[r][j] = sum_k E[k][r] V[k][j] for r < nrows, j < ncol (ncol a multiple of 8): the transposed product of the
+// value path (E: pair data, row stride lde; V: Hermite rows of the block, stride ldv). Every element is one chain of
+// fused multiply-adds in the order k = 0, 1, ... from +0 (separate multiply and add without hardware FMA): the result
+// does not depend on the thread count, the BLAS or its version. Register tiles of kTgemmRows rows by 8 columns.
+// Used for small products, K = nprim nherm <= kTgemmMaxK and nrows K <= kTgemmMaxWork (every pair of def2-SVP for
+// H to Ne: at most 15 x 60), where the BLAS call overhead (and, on CPUs with AVX-512, its frequency penalty with many
+// threads) outweighs its kernel (DUSK decane COSX, 16 threads, energy: 0.79 of w8, 0.91 with tgemm for s-s pairs
+// only; docs/optimization-backlog.md row 41, benchmarks.md 2026-12-25). Larger products stay with the BLAS (R29 D1):
+// one chain's rounding grows with K (9 x the BLAS error at K = 11375), and the unpacked AVX2 kernel made calls with
+// larger shells 1.5-5 x slower than the BLAS's packed (AVX-512) one.
+constexpr int kTgemmCols = 8;
+constexpr int kTgemmVecs = kTgemmCols / simd::width;
+constexpr int kTgemmRows = simd::width >= 4 ? 6 : simd::width == 2 ? 3 : 1;  // 12 (24, 8) accumulators
+constexpr int kTgemmMaxK = 256;
+constexpr size_t kTgemmMaxWork = 1024;
+template <int RB>
+BITE_SIMD_INLINE void tgemm_tile(int K, const double* E, size_t lde, const double* V, size_t ldv, double* C,
+                                 size_t ldc) noexcept {
+  simd::vd c[RB][kTgemmVecs];
+  BITE_UNROLL_FULL
+  for (int a = 0; a < RB; ++a)
+    BITE_UNROLL_FULL
+    for (int t = 0; t < kTgemmVecs; ++t) c[a][t] = simd::set1(0.0);
+  for (int k = 0; k < K; ++k, E += lde, V += ldv) {
+    simd::vd v[kTgemmVecs];
+    BITE_UNROLL_FULL
+    for (int t = 0; t < kTgemmVecs; ++t) v[t] = simd::load(V + t * simd::width);
+    BITE_UNROLL_FULL
+    for (int a = 0; a < RB; ++a) {
+      const simd::vd e = simd::set1(E[a]);
+      BITE_UNROLL_FULL
+      for (int t = 0; t < kTgemmVecs; ++t) c[a][t] = simd::fmadd(e, v[t], c[a][t]);
+    }
+  }
+  BITE_UNROLL_FULL
+  for (int a = 0; a < RB; ++a)
+    BITE_UNROLL_FULL
+    for (int t = 0; t < kTgemmVecs; ++t) simd::store(C + sz(a) * ldc + sz(t * simd::width), c[a][t]);
+}
+void tgemm(int nrows, size_t ncol, int K, const double* E, size_t lde, const double* V, size_t ldv, double* C,
+           size_t ldc) noexcept {
+  for (size_t j = 0; j < ncol; j += kTgemmCols) {
+    int r = 0;
+    for (; r + kTgemmRows <= nrows; r += kTgemmRows)
+      tgemm_tile<kTgemmRows>(K, E + r, lde, V + j, ldv, C + sz(r) * ldc + j, ldc);
+    const double* e = E + r;
+    const double* v = V + j;
+    double* c = C + sz(r) * ldc + j;
+    switch (nrows - r) {  // the rows left over (fewer than kTgemmRows)
+      case 1: tgemm_tile<1>(K, e, lde, v, ldv, c, ldc); break;
+      case 2: tgemm_tile<2>(K, e, lde, v, ldv, c, ldc); break;
+      case 3: tgemm_tile<3>(K, e, lde, v, ldv, c, ldc); break;
+      case 4: tgemm_tile<4>(K, e, lde, v, ldv, c, ldc); break;
+      case 5: tgemm_tile<5>(K, e, lde, v, ldv, c, ldc); break;
+      default: break;
+    }
+  }
+}
+
+// Schedule of the point-potential drivers (load balance; see run() and gradient_run()). A task is a point block and
+// a range of pairs (a segment of the block's pair list); the tasks run in an order from estimated costs (values:
+// decreasing cost; gradient: segment-major, see gradient_run()). The order never changes a bit.
+struct PotTask {
+  std::uint32_t block = 0, seg = 0;
+  std::size_t q0 = 0, q1 = 0;  // pairs [q0, q1)
+  double cost = 0.0;
+};
+// Contracted potentials with fewer blocks than this split each block into two pair segments (run()) ...
+constexpr std::size_t kSegmentBlocks = 48;
+// ... if the second segments' G rows (seg_buf: blocks x ndens x nbf x kBlock doubles, a per-call buffer outside the
+// workspace cap of #44) fit this many bytes; larger calls (ndens 8, nbf 1500: 0.6 GB) run with one segment. Data
+// shape only: the same for every thread count and every ExecOptions (R29 D2).
+constexpr std::size_t kSegmentBufBytes = std::size_t{64} << 20;
+// The gradient splits each block into ceil(kGradTasks / blocks) pair segments, at most kGradMaxSegments
+// (gradient_run(); each segment boundary reassociates the sums of the basis gradient).
+constexpr std::size_t kGradTasks = 96;
+constexpr std::size_t kGradMaxSegments = 4;
+// Static cost estimate of a primitive pair's Boys function and seeds per point, in units of one Hermite row entry
+// (only the ordering of the tasks and the segment boundaries use it; ab.sh-tuned, any positive value is correct).
+constexpr double kCostBoys = 24.0;
+
+/// The nseg tasks t[0..nseg) of block b: consecutive ranges of the pairs [q0, q1) of about equal sum of cut(q) >= 0
+/// (cut where the running sum first reaches s / nseg of the total), cost = their sum of w(q) >= 0 times the block's
+/// points. cut must depend on the pair data only (not on the screening, the densities or the test hooks): the
+/// boundaries decide the rounding, and every result that is bit-identical to another call must keep them.
+/// costs = false: no costs (all 0; nothing to order, e.g. one thread).
+template <class C, class W>
+void segment_block(std::size_t b, std::size_t nseg, std::size_t q0, std::size_t q1, std::size_t npoints, bool costs,
+                   C&& cut, W&& w, PotTask* t) {
+  double total = 0.0;
+  if (nseg > 1)
+    for (std::size_t q = q0; q < q1; ++q) total += cut(q);
+  std::size_t q = q0;
+  double acc = 0.0;
+  for (std::size_t s = 0; s < nseg; ++s) {
+    t[s].block = static_cast<std::uint32_t>(b);
+    t[s].seg = static_cast<std::uint32_t>(s);
+    t[s].q0 = q;
+    if (s + 1 == nseg) {
+      q = q1;
+    } else {
+      const double target = total * static_cast<double>(s + 1) / static_cast<double>(nseg);
+      while (q < q1 && acc < target) acc += cut(q++);
+    }
+    t[s].q1 = q;
+    double c = 0.0;
+    if (costs)
+      for (std::size_t k = t[s].q0; k < q; ++k) c += w(k);
+    t[s].cost = c * static_cast<double>(npoints);
+  }
+}
+
+// Block tests of the value screening (issue #47). Per point block: a bounding sphere (centre c, radius R) and, per
+// shell, the largest and the smallest per-point factor maximum over the block's points (fsh). For a pair with
+// envelope (S, P, cap) and fmax / fmin the larger of its two shells' block maxima / minima:
+//   Skip      if S fmax cap < tau  or  (S fmax)^2 < tau^2 dn^2   (dn > 0 a lower bound of every |P - r_g|),
+//   Keep      if S fmin cap >= tau and (S fmin)^2 >= tau^2 df^2  (df an upper bound of every |P - r_g|),
+//   PerPoint  otherwise (the per-point rule of run()).
+// The per-point rule (S f_g cap < tau or (S f_g)^2 < tau^2 |P - r_g|^2) is monotone in the factor and the distance,
+// so Skip / Keep imply the per-point rule's outcome at every point of the block: the kept (pair, point) set and hence
+// the results are BIT-IDENTICAL to the per-point rule alone. dn and df are moved outwards by kBlockMargin (relative)
+// and the distance clauses compared with that margin, far more than the rounding of either side (a few ulps of
+// tau^2 r^2); the cap clause needs none (fl(S f) is monotone in f). A block with a NaN or infinite coordinate takes
+// the per-point rule alone, so the bits match for every input. Below kBlockTestMinTau (tau^2 towards the
+// subnormal range, where the per-point comparison loses its relative accuracy) only the per-point rule runs.
+constexpr double kBlockMargin = 1e-12;
+constexpr double kBlockTestMinTau = 1e-100;
+// Fewer points (a call of a few points): the per-point rule alone, the sphere and block maxima would cost more
+// than they save (ab.sh: 1-point calls 1.006 [1.000, 1.011] with them).
+constexpr size_t kBlockTestMinPoints = 8;
+
+struct BlockSphere {
+  double c[3] = {0.0, 0.0, 0.0};
+  double r = 0.0;       // every point is within r of c (inflated by kBlockMargin)
+  bool finite = true;   // every coordinate finite; else no block tests (std::min / max skip a NaN: the sphere
+                        // would miss that point, review R8)
+};
+
+/// Centre of the bounding box of the points (xyz per point) and the largest distance from it; finite = false if a
+/// coordinate is NaN or infinite (then the sphere is meaningless).
+BlockSphere bounding_sphere(const double* p, size_t np) {
+  BlockSphere s;
+  for (size_t k = 0; k < 3 * np; ++k)
+    if (!std::isfinite(p[k])) {
+      s.finite = false;
+      return s;
+    }
+  double lo[3] = {p[0], p[1], p[2]}, hi[3] = {p[0], p[1], p[2]};
+  for (size_t i = 1; i < np; ++i)
+    for (int x = 0; x < 3; ++x) lo[x] = std::min(lo[x], p[3 * i + x]), hi[x] = std::max(hi[x], p[3 * i + x]);
+  for (int x = 0; x < 3; ++x) s.c[x] = 0.5 * (lo[x] + hi[x]);
+  double r2 = 0.0;
+  for (size_t i = 0; i < np; ++i) {
+    const double dx = p[3 * i] - s.c[0], dy = p[3 * i + 1] - s.c[1], dz = p[3 * i + 2] - s.c[2];
+    r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+  }
+  s.r = std::sqrt(r2) * (1.0 + kBlockMargin);
+  return s;
+}
+
+enum class BlockDecision { Skip, Keep, PerPoint };
+
+inline BlockDecision block_screen(const drv::PairEnvelope& e, double cap, double tau, const BlockSphere& s,
+                                  double fmax, double fmin) {
+  const double sfmax = e.S * fmax;
+  if (sfmax * cap < tau) return BlockDecision::Skip;
+  const double dx = e.P[0] - s.c[0], dy = e.P[1] - s.c[1], dz = e.P[2] - s.c[2];
+  const double dc = std::sqrt(dx * dx + dy * dy + dz * dz), tau2 = tau * tau;
+  const double dn = dc * (1.0 - kBlockMargin) - s.r;
+  if (dn > 0.0 && sfmax * sfmax < tau2 * (dn * dn) * (1.0 - kBlockMargin)) return BlockDecision::Skip;
+  const double sfmin = e.S * fmin, df = dc * (1.0 + kBlockMargin) + s.r;
+  if (sfmin * cap >= tau && sfmin * sfmin >= tau2 * (df * df) * (1.0 + kBlockMargin)) return BlockDecision::Keep;
+  return BlockDecision::PerPoint;
+}
+
 enum class PointMode { Potential, Hessian, ContractedHessian };
 
 constexpr unsigned kGradNeed = kernel::kPairNeedA | kernel::kPairNeedB | kernel::kPairNeedCombined;
 
 // For Potential, F is an optional grid-by-AO matrix. For ContractedHessian, F is the AO density.
 // plan (optional): pair data and envelopes prebuilt for basis == plan->basis.
-template <PointMode mode = PointMode::Potential>
+// nd (contracted Potential only, issue #46): F and out hold nd grid-by-AO matrices one after another ([s][g][mu]).
+// The pair integrals of a kept (pair, point) are evaluated once and applied to every density; the screening factors
+// are the maxima over the densities (a (pair, point) is skipped only if the rule skips it for every density). Per
+// density the operations on its G elements are those of the single-density code: nd = 1 is that code. The calls
+// with one density use the instantiation multi = false (nd the constant 1: the density loops fold away; ab.sh: the
+// loops alone made 1-point calls 1.05 times slower).
+template <PointMode mode = PointMode::Potential, bool multi = false>
 void run(const Basis& basis, size_t npts, const double* pts, const double* F, double* out, const ExecOptions& opt,
-         const Plan* plan = nullptr) {
+         const Plan* plan = nullptr, size_t ndens = 1) {
   drv::check_exec(opt, mode == PointMode::Potential ? (F ? "bite::contract_point_potential" : "bite::point_potential")
                                                  : (F ? "bite::contract_point_potential_hessian"
                                                       : "bite::point_potential_hessian"));
@@ -114,26 +296,79 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   const bool dense = hessian || F == nullptr;
   constexpr size_t ncomp = hessian ? 6 : 1;
   const size_t ldo = contracted_hessian ? ncomp : (dense ? ncomp * n * n : n);
+  static_assert(!multi || mode == PointMode::Potential);
+  const size_t nd = multi && !dense ? ndens : 1;
+  const size_t mstride = npts * ldo;  // between the densities' F and G matrices (contracted Potential)
   drv::ctr::require_ptr(pts, npts, "points");
-  drv::ctr::require_ptr(out, npts * ldo, "output");
+  drv::ctr::require_ptr(out, nd * npts * ldo, "output");
   if constexpr (contracted_hessian) drv::ctr::require_ptr(F, n * n, "density");
-  if (!dense) drv::ctr::require_ptr(F, npts * n, "F");
-  const double tau = hessian ? 0.0 : drv::ctr::screen_threshold(opt);
+  if (!dense) drv::ctr::require_ptr(F, nd * npts * n, "F");
+  double tau = hessian ? 0.0 : drv::ctr::screen_threshold(opt);
   const size_t nblk = (npts + kBlock - 1) / kBlock;
   if (npts == 0) return;
   if (n == 0) {
     if constexpr (contracted_hessian) std::fill_n(out, npts * ldo, 0.0);
     return;
   }
+  // the point-potential Hessians are not covered by the estimate and ignore workspace_bytes_max
+  const drv::WorkspaceBudget budget(hessian ? ExecOptions{} : opt, F ? "bite::contract_point_potential" : "bite::point_potential",
+                                    [&] {
+                                      WorkspaceArgs a;
+                                      a.ndens = nd;
+                                      return drv::thread_need(Workload::PointPotential, basis, opt, a);
+                                    });
 
-  // zero the output, global max |F| (max is order independent)
+  // the paths of issue #47 (block tests, gathered contraction); off only through the test hook
+  const bool i47 = g_block_tests.load(std::memory_order_relaxed);
+  // Block tests (issue #47), per point block: its bounding sphere and, per shell, the largest and smallest fsh over
+  // its points ([block][max, min][shell]; 1 without F), formed once per call in the first pass (the tasks and the
+  // cost estimates of the schedule read them). See block_screen for the rule. Dropped again if a non-finite F turns
+  // the screening off below.
+  const bool want_block_tests = tau >= kBlockTestMinTau && i47;
+  std::vector<std::uint8_t> btest(nblk, 0);  // 1: the block's tests apply (enough points, finite coordinates)
+  std::vector<BlockSphere> bsph(want_block_tests ? nblk : 0);
+  std::vector<double> bext(want_block_tests ? nblk * 2 * ns : 0);
+
+  // zero the output, global max |F| over every density (max is order independent)
   std::vector<double> fblk(nblk, 0.0);
+  std::vector<std::uint8_t> fbad(nblk, 0);  // a NaN or infinite F entry in the block (std::max would drop a NaN)
   drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
-    const size_t g0 = b * kBlock, g1 = std::min(npts, g0 + kBlock);
-    std::fill(out + g0 * ldo, out + g1 * ldo, 0.0);
+    const size_t g0 = b * kBlock, g1 = std::min(npts, g0 + kBlock), nb = g1 - g0;
+    for (size_t s = 0; s < nd; ++s) std::fill(out + s * mstride + g0 * ldo, out + s * mstride + g1 * ldo, 0.0);
+    double fm = 0.0;
+    bool bad = false;  // local accumulators: a store through the uint8_t flag could alias F
     if (!dense)
-      for (size_t k = g0 * n; k < g1 * n; ++k) fblk[b] = std::max(fblk[b], std::fabs(F[k]));
+      for (size_t s = 0; s < nd; ++s)
+        for (size_t k = s * mstride + g0 * n; k < s * mstride + g1 * n; ++k) {
+          const double a = std::fabs(F[k]);
+          fm = std::max(fm, a);
+          bad |= !(a <= std::numeric_limits<double>::max());
+        }
+    fblk[b] = fm;
+    fbad[b] = bad;
+    if (!want_block_tests || nb < kBlockTestMinPoints) return;
+    const BlockSphere sphere = bounding_sphere(pts + 3 * g0, nb);
+    if (!sphere.finite) return;  // a non-finite coordinate: the per-point rule alone for this block
+    btest[b] = 1;
+    bsph[b] = sphere;
+    double* fext = bext.data() + b * 2 * ns;
+    std::fill_n(fext, ns, dense ? 1.0 : 0.0);
+    std::fill_n(fext + ns, ns, dense ? 1.0 : std::numeric_limits<double>::infinity());
+    if (!dense)
+      for (size_t i = 0; i < nb; ++i)
+        for (size_t s = 0; s < ns; ++s) {
+          double m = 0.0;  // fsh of the task: max |F_d[g][f]| over the shell's functions and the densities
+          for (size_t d = 0; d < nd; ++d) {
+            const double* f = F + d * mstride + (g0 + i) * n + S.v[s].offset;
+            for (size_t x = 0; x < S.dim[s]; ++x) m = std::max(m, std::fabs(f[x]));
+          }
+          fext[s] = std::max(fext[s], m);
+          fext[ns + s] = std::min(fext[ns + s], m);
+        }
   });
+  // A non-finite F entry must reach the output as in an unscreened call: every screening bound formed with std::max
+  // / std::min ignores a NaN, so the whole call then runs unscreened (finite input: unchanged).
+  if (tau > 0.0 && std::any_of(fbad.begin(), fbad.end(), [](std::uint8_t v) { return v != 0; })) tau = 0.0;
   const double fglob = dense ? 1.0 : *std::max_element(fblk.begin(), fblk.end());
 
   // Shell pairs in natural order, with the point-independent bound when screening is active.
@@ -158,6 +393,21 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
     }
   if (chunk.back() != pairs.size()) chunk.push_back(pairs.size());
 
+  if (tau < kBlockTestMinTau) std::fill(btest.begin(), btest.end(), std::uint8_t{0});  // screening turned off
+
+  // Schedule (load balance): tasks of point blocks, or with few blocks (block, pair segment), handed out in order of
+  // decreasing estimated cost. The cost of a (pair, block) is a static estimate of the pair's work times the
+  // fraction of points the block test leaves (all, none, or half for a per-point block). Contracted potentials with
+  // 2 .. kSegmentBlocks - 1 blocks (too few tasks for a team; DUSK's COSX gradient calls have 24) split every block
+  // into two segments, consecutive pair ranges of about equal estimated cost; the segment count depends on the
+  // block count only, never on the thread count. With one segment (kSegmentBlocks blocks or more, e.g. DUSK's COSX
+  // energy calls of 8192 points) every G element receives its pair terms in one chain as before: bit-identical to
+  // the unscheduled code. With two, the second segment's G rows are kept in seg_buf (the size of G) and added after
+  // the chunk's tasks: out = (out + G_first) + G_second, which depends on the segment boundary (data only), not on
+  // the thread count or on the order the tasks ran in. seg_buf is bounded by kSegmentBufBytes (one segment above).
+  const int nthreads = drv::resolve_threads(opt.nthreads);
+  const bool seg_fits = nblk * nd * n * kBlock * sizeof(double) <= kSegmentBufBytes;
+  const size_t nseg = !dense && nblk >= 2 && nblk < kSegmentBlocks && seg_fits ? 2 : 1;
   const double omega = opt.omega;
   for (size_t c = 0; c + 1 < chunk.size(); ++c) {
     const size_t c0 = chunk[c], c1 = chunk[c + 1];
@@ -201,33 +451,102 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
       }
     });
 
-    drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) {
+    // tasks: block, pair range [q0, q1) of the chunk, segment index; estimated cost (only for the order)
+    const size_t ntask = nblk * nseg;
+    std::vector<PotTask> tasks(ntask);
+    // costs only to order the tasks (several threads); static pair weights also for the segment boundaries
+    const bool order_tasks = nthreads > 1 && nblk > 1 && (nseg > 1 || tau > 0.0);
+    const bool estimate = nseg > 1 || order_tasks;
+    std::vector<double> pw(estimate ? c1 - c0 : 0);  // static cost estimate per pair (per point)
+    for (size_t q = 0; q < pw.size(); ++q) {
+      const kernel::ShellPairData& d = *pd[q];
+      const PairInfo& p = pairs[c0 + q];
+      pw[q] = static_cast<double>(d.nprim) * (kCostBoys + static_cast<double>(d.nherm) * (2.0 + d.nrows)) +
+              static_cast<double>(S.dim[p.i] * S.dim[p.j]) * (p.i == p.j ? 2.0 : 4.0);
+    }
+    drv::parallel_for(nblk, estimate ? opt.nthreads : 1, [&](size_t b, ThreadState&) {
+      const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0;
+      // fraction of the block's points a (pair, block) is expected to compute
+      auto frac = [&](size_t q) {
+        if (!btest[b]) return tau > 0.0 ? 0.5 : 1.0;
+        const PairInfo& pi = pairs[q];
+        const double* fext = bext.data() + b * 2 * ns;
+        const BlockDecision bd = block_screen(pi.env, 2.0 * std::sqrt(pi.env.p / kPi), tau, bsph[b],
+                                              std::max(fext[pi.i], fext[pi.j]),
+                                              std::max(fext[ns + pi.i], fext[ns + pi.j]));
+        return bd == BlockDecision::Skip ? 0.0 : bd == BlockDecision::Keep ? 1.0 : 0.5;
+      };
+      // boundaries from the static pair weights (block tests on or off: the same); the cost, which only orders the
+      // tasks, with the block screening outcome, every fourth pair (times 4) of a block that is not split
+      const size_t stride = nseg == 1 ? 4 : 1;
+      segment_block(
+          b, nseg, c0, c1, nb, order_tasks, [&](size_t q) { return pw[q - c0]; },
+          [&](size_t q) { return (q - c0) % stride ? 0.0 : pw[q - c0] * frac(q) * static_cast<double>(stride); },
+          tasks.data() + b * nseg);
+    });
+    std::vector<std::uint32_t> order(ntask);  // task k runs tasks[order[k]]: decreasing cost, ties in list order
+    for (size_t k = 0; k < ntask; ++k) order[k] = static_cast<std::uint32_t>(k);
+    if (order_tasks)
+      std::stable_sort(order.begin(), order.end(),
+                       [&](std::uint32_t a, std::uint32_t b) { return tasks[a].cost > tasks[b].cost; });
+    // G of the segments after the first, [segment - 1][block][density][function][point] (block slots of kBlock;
+    // every slot is written by its task before it is read: no initialisation)
+    std::unique_ptr<double[]> seg_buf(nseg > 1 ? new double[(nseg - 1) * nblk * nd * n * kBlock] : nullptr);
+
+    drv::parallel_tasks(ntask, opt.nthreads, [&](size_t k, ThreadState& st) {
+      const PotTask& task = tasks[order[k]];
+      const size_t b = task.block;
       Workspace& ws = st.ws;
       Workspace::Scope scope(ws);
       const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0;
-      double* fsh = nullptr;  // max |F[g][f]| per point and shell
+      double* fsh = nullptr;  // max |F_d[g][f]| over the shell's functions and the densities d ([shell][point])
       if (!dense && tau > 0.0) {
         fsh = ws.alloc(nb * ns);
         for (size_t i = 0; i < nb; ++i)
           for (size_t s = 0; s < ns; ++s) {
-            const double* f = F + (g0 + i) * n + S.v[s].offset;
             double m = 0.0;
-            for (size_t x = 0; x < S.dim[s]; ++x) m = std::max(m, std::fabs(f[x]));
-            fsh[i * ns + s] = m;
+            for (size_t d = 0; d < nd; ++d) {
+              const double* f = F + d * mstride + (g0 + i) * n + S.v[s].offset;
+              for (size_t x = 0; x < S.dim[s]; ++x) m = std::max(m, std::fabs(f[x]));
+            }
+            fsh[s * nb + i] = m;
           }
       }
+      // block tests (issue #47): the block's sphere and factor extremes, formed before the tasks
+      const bool block_tests = btest[b] != 0;
+      size_t stats[4] = {0, 0, 0, 0};
+      const BlockSphere sphere = block_tests ? bsph[b] : BlockSphere{};
+      const double* fext = block_tests ? bext.data() + b * 2 * ns : nullptr;
       // contraction layout: F and G of the block transposed to [function][point] so that the per-pair products run
-      // along the points (unit stride); G is written back to [point][function] after the last pair.
+      // along the points (unit stride); G is written back to [point][function] after the last pair. One such
+      // matrix per density ([density][function][point]).
       double *Ft = nullptr, *Gt = nullptr;
+      const size_t tstride = n * nb;
       if (!dense) {
-        Ft = ws.alloc(n * nb);
-        Gt = ws.alloc_zero(n * nb);
-        for (size_t i = 0; i < nb; ++i)
-          for (size_t f = 0; f < n; ++f) Ft[f * nb + i] = F[(g0 + i) * n + f];
+        Ft = ws.alloc(nd * tstride);
+        Gt = ws.alloc_zero(nd * tstride);
+        for (size_t d = 0; d < nd; ++d)
+          for (size_t i = 0; i < nb; ++i)
+            for (size_t f = 0; f < n; ++f) Ft[d * tstride + f * nb + i] = F[d * mstride + (g0 + i) * n + f];
       }
-      st.ibuf.resize(kBlock);
+      // per-point rule: the block's coordinates by axis, factor 1 without F (S * 1.0, as before), keep flags
+      double *bx = nullptr, *by = nullptr, *bz = nullptr, *ones = nullptr;
+      std::uint8_t kept[kBlock];
+      if (tau > 0.0) {
+        bx = ws.alloc(4 * nb);
+        by = bx + nb;
+        bz = by + nb;
+        ones = bz + nb;
+        for (size_t i = 0; i < nb; ++i) {
+          bx[i] = pts[3 * (g0 + i)];
+          by[i] = pts[3 * (g0 + i) + 1];
+          bz[i] = pts[3 * (g0 + i) + 2];
+          ones[i] = 1.0;
+        }
+      }
+      st.fit(st.ibuf, kBlock);
       std::uint32_t* idx = st.ibuf.data();
-      for (size_t q = c0; q < c1; ++q) {
+      for (size_t q = task.q0; q < task.q1; ++q) {
         const PairInfo& pi = pairs[q];
         const double cap = tau > 0.0 ? 2.0 * std::sqrt(pi.env.p / kPi) : 0.0;
         const kernel::ShellPairData& d = *pd[q - c0];
@@ -235,18 +554,36 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         if constexpr (contracted_hessian)
           if (density_h[q - c0].empty()) continue;
         size_t m = 0;
-        for (size_t i = 0; i < nb; ++i) {
-          if (tau > 0.0) {
-            // pair_bound(...) * fmax < tau without the sqrt and the division (same rule, rearranged):
-            // S fmax min(cap, 1/r) < tau  <=>  S fmax cap < tau  or  (S fmax)^2 < tau^2 r^2
-            const double* r = pts + 3 * (g0 + i);
-            const double dx = pi.env.P[0] - r[0], dy = pi.env.P[1] - r[1], dz = pi.env.P[2] - r[2];
-            const double sf = pi.env.S * (fsh ? std::max(fsh[i * ns + pi.i], fsh[i * ns + pi.j]) : 1.0);
-            if (sf * cap < tau || sf * sf < tau * tau * (dx * dx + dy * dy + dz * dz)) continue;
+        const BlockDecision bd =
+            block_tests ? block_screen(pi.env, cap, tau, sphere, std::max(fext[pi.i], fext[pi.j]),
+                                       std::max(fext[ns + pi.i], fext[ns + pi.j]))
+                        : BlockDecision::PerPoint;
+        ++stats[static_cast<int>(bd)];
+        if (bd == BlockDecision::Skip) continue;
+        if (bd == BlockDecision::Keep) {
+          for (size_t i = 0; i < nb; ++i) idx[i] = static_cast<std::uint32_t>(i);
+          m = nb;
+        } else if (tau > 0.0) {
+          // pair_bound(...) * fmax < tau without the sqrt and the division (same rule, rearranged):
+          // S fmax min(cap, 1/r) < tau  <=>  S fmax cap < tau  or  (S fmax)^2 < tau^2 r^2
+          // As flags first (no branch per point, vectorises), then the indices of the kept points.
+          const double *fa = fsh ? fsh + pi.i * nb : ones, *fb = fsh ? fsh + pi.j * nb : ones;
+          const double Px = pi.env.P[0], Py = pi.env.P[1], Pz = pi.env.P[2], Se = pi.env.S;
+          for (size_t i = 0; i < nb; ++i) {
+            const double dx = Px - bx[i], dy = Py - by[i], dz = Pz - bz[i];
+            const double sf = Se * std::max(fa[i], fb[i]);
+            kept[i] = !((sf * cap < tau) | (sf * sf < tau * tau * (dx * dx + dy * dy + dz * dz)));
           }
-          idx[m++] = static_cast<std::uint32_t>(i);
+          for (size_t i = 0; i < nb; ++i) {
+            idx[m] = static_cast<std::uint32_t>(i);
+            m += kept[i];
+          }
+        } else {
+          for (size_t i = 0; i < nb; ++i) idx[i] = static_cast<std::uint32_t>(i);
+          m = nb;
         }
         if (m == 0) continue;
+        stats[3] += m;
 
         Workspace::Scope s2(ws);
         const int L = d.L, nh = d.nherm, nk = d.nprim, nrows = d.nrows;
@@ -256,15 +593,18 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         double* full = hessian ? ws.alloc(sz(nk) * sz(nh_full) * ldr) : Vt;
         // Gather once for all primitives. Padding repeats the first point. Each primitive writes its
         // scaled Hermite rows straight into Vt in box order.
-        double* rx = ws.alloc(3 * ldr);
-        double* ry = rx + ldr;
-        double* rz = ry + ldr;
+        // (a whole block of a multiple of 8 points with the per-point rule's coordinates by axis: those directly)
+        const double *rx = bx, *ry = by, *rz = bz;
         double* scr = ws.alloc(md::hermite_r_point_box_scratch(order, m));
-        for (size_t j = 0; j < ldr; ++j) {
-          const double* r = pts + 3 * (g0 + idx[j < m ? j : 0]);
-          rx[j] = r[0];
-          ry[j] = r[1];
-          rz[j] = r[2];
+        if (!(bx && m == nb && ldr == nb)) {
+          double* r3 = ws.alloc(3 * ldr);
+          for (size_t j = 0; j < ldr; ++j) {
+            const double* r = pts + 3 * (g0 + idx[j < m ? j : 0]);
+            r3[j] = r[0];
+            r3[ldr + j] = r[1];
+            r3[2 * ldr + j] = r[2];
+          }
+          rx = r3, ry = r3 + ldr, rz = r3 + 2 * ldr;
         }
         for (int k = 0; k < nk; ++k) {
           const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
@@ -295,9 +635,9 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
               out[(g0 + idx[j]) * ldo + component] += G[component * ldr + j];
           continue;
         }
-        // A[point][row] = sum_{kh} Vt[kh][point] E[kh][row]: one gemm per (pair, block) instead of the loop nest of
-        // kernel::hermite_apply. Single-threaded inside the task (the tasks are the parallelism); same block shape for
-        // any thread count, so the result does not depend on it.
+        // A[point][row] = sum_{kh} Vt[kh][point] E[kh][row]: one product per (pair, block) instead of the loop nest
+        // of kernel::hermite_apply (BLAS gemm, single-threaded inside the task; small contracted products: tgemm). Same
+        // block shape for any thread count, so the result does not depend on it.
         const size_t oa = S.v[pi.i].offset, ob = S.v[pi.j].offset, da = S.dim[pi.i], db = S.dim[pi.j];
         const bool diag = pi.i == pi.j;
         if (dense) {
@@ -333,47 +673,175 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           }
         } else {
           // transposed product At[row][point] = sum_kh E[kh][row] Vt[kh][point]
+          // (tgemm writes all ldr columns: the padding columns repeat the first point and are not read)
           double* A = ws.alloc(sz(nrows) * ldr);
-          la::gemm(true, false, nrows, static_cast<int>(m), static_cast<int>(ldh), 1.0, d.E, d.nrows_pad, Vt,
-                   static_cast<int>(ldr), 0.0, A, static_cast<int>(ldr), 1);
-          // gt[idx[j]] += a[j] * f[idx[j]]; all points kept (m == nb): idx is the identity, the loop vectorises
+          if (ldh <= sz(kTgemmMaxK) && sz(nrows) * ldh <= kTgemmMaxWork)
+            tgemm(nrows, ldr, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldr, A, ldr);
+          else  // the BLAS (single-threaded in the task: its result does not depend on the thread count)
+            la::gemm(true, false, nrows, static_cast<int>(m), static_cast<int>(ldh), 1.0, d.E, d.nrows_pad, Vt,
+                     static_cast<int>(ldr), 0.0, A, static_cast<int>(ldr), 1);
+          // Some points kept (issue #47): gather the kept points' F rows of both shells and each G row once,
+          // accumulate along the compact points, scatter the G row back. Each G element receives the same products
+          // in the same order as with fma_pts below: bit-identical, with (da + db) instead of da db indexed rows.
+          const bool gathered = i47 && m < nb && da * db > da + db;
+          // Some points kept, a small pair (not gathered): A spread over the whole block (zero columns at the points
+          // not kept), then the contiguous products of all nb points. Bit-identical to the indexed products of the
+          // kept points: a G element never holds -0 (it starts at +0, and a rounded sum is -0 only if both terms
+          // are), so adding 0 * f = +-0 leaves it unchanged (F is finite whenever points are screened, see above).
+          const bool spread = i47 && m < nb && !gathered;
+          const double* Ap = A;  // the A rows fma_pts reads, stride lda_p
+          size_t lda_p = ldr;
+          if (spread) {
+            double* As = ws.alloc(sz(nrows) * nb);
+            for (int r = 0; r < nrows; ++r) {
+              double* dst = As + sz(r) * nb;
+              const double* src = A + sz(r) * ldr;
+              std::fill_n(dst, nb, 0.0);
+              for (size_t j = 0; j < m; ++j) dst[idx[j]] = src[j];
+            }
+            Ap = As;
+            lda_p = nb;
+          }
+          // gt[idx[j]] += a[j] * f[idx[j]]; all points kept (m == nb) or A spread: the identity, the loop vectorises
           auto fma_pts = [&](double* gt, const double* a, const double* f) {
-            if (m == nb)
-              for (size_t j = 0; j < m; ++j) gt[j] += a[j] * f[j];
+            if (m == nb || spread)
+              for (size_t j = 0; j < nb; ++j) gt[j] += a[j] * f[j];
             else
               for (size_t j = 0; j < m; ++j) gt[idx[j]] += a[j] * f[idx[j]];
           };
-          for (size_t x = 0; x < da; ++x)
-            for (size_t y = 0; y < db; ++y) fma_pts(Gt + (oa + x) * nb, A + (x * db + y) * ldr, Ft + (ob + y) * nb);
-          if (!diag)
+          double* fg = gathered ? ws.alloc((da + db) * m) : nullptr;  // [F rows of a (if not diag), of b][kept point]
+          double* gg = gathered ? ws.alloc(m) : nullptr;
+          // the same A for every density (issue #46); per density exactly the single-density operations
+          auto contract = [&](const double* Fs, double* Gs) {
+            if (gathered) {
+              auto gather = [&](double* dst, const double* row) {
+                for (size_t j = 0; j < m; ++j) dst[j] = row[idx[j]];
+              };
+              for (size_t y = 0; y < db; ++y) gather(fg + (da + y) * m, Fs + (ob + y) * nb);
+              if (!diag)
+                for (size_t x = 0; x < da; ++x) gather(fg + x * m, Fs + (oa + x) * nb);
+              for (size_t x = 0; x < da; ++x) {
+                double* gt = Gs + (oa + x) * nb;
+                gather(gg, gt);
+                for (size_t y = 0; y < db; ++y) {
+                  const double *a = A + (x * db + y) * ldr, *f = fg + (da + y) * m;
+                  for (size_t j = 0; j < m; ++j) gg[j] += a[j] * f[j];
+                }
+                for (size_t j = 0; j < m; ++j) gt[idx[j]] = gg[j];
+              }
+              if (!diag)
+                for (size_t y = 0; y < db; ++y) {
+                  double* gt = Gs + (ob + y) * nb;
+                  gather(gg, gt);
+                  for (size_t x = 0; x < da; ++x) {
+                    const double *a = A + (x * db + y) * ldr, *f = fg + x * m;
+                    for (size_t j = 0; j < m; ++j) gg[j] += a[j] * f[j];
+                  }
+                  for (size_t j = 0; j < m; ++j) gt[idx[j]] = gg[j];
+                }
+              return;
+            }
             for (size_t x = 0; x < da; ++x)
-              for (size_t y = 0; y < db; ++y) fma_pts(Gt + (ob + y) * nb, A + (x * db + y) * ldr, Ft + (oa + x) * nb);
+              for (size_t y = 0; y < db; ++y) fma_pts(Gs + (oa + x) * nb, Ap + (x * db + y) * lda_p, Fs + (ob + y) * nb);
+            if (!diag)
+              for (size_t x = 0; x < da; ++x)
+                for (size_t y = 0; y < db; ++y) fma_pts(Gs + (ob + y) * nb, Ap + (x * db + y) * lda_p, Fs + (oa + x) * nb);
+          };
+          if (nd == 1)
+            contract(Ft, Gt);
+          else
+            for (size_t den = 0; den < nd; ++den) contract(Ft + den * tstride, Gt + den * tstride);
         }
       }
-      if (!dense)
-        for (size_t i = 0; i < nb; ++i)
-          // += (out was zeroed): with more than one pair chunk every chunk adds its pairs (an = kept only the last)
-          for (size_t f = 0; f < n; ++f) out[(g0 + i) * n + f] += Gt[f * nb + i];
+      if (!dense && task.seg == 0) {
+        for (size_t den = 0; den < nd; ++den)
+          for (size_t i = 0; i < nb; ++i)
+            // += (out was zeroed): with more than one pair chunk every chunk adds its pairs (an = kept only the last)
+            for (size_t f = 0; f < n; ++f) out[den * mstride + (g0 + i) * n + f] += Gt[den * tstride + f * nb + i];
+      } else if (!dense) {  // a later segment: G kept transposed in its slot, added after the tasks
+        std::copy_n(Gt, nd * tstride, seg_buf.get() + ((task.seg - 1) * nblk + b) * nd * n * kBlock);
+      }
+      for (int k = 0; k < 4; ++k) g_block_stats[k].fetch_add(stats[k], std::memory_order_relaxed);
+    });
+    // the later segments, in segment order (per element after the first segment's sum: fixed order)
+    if (nseg > 1) drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
+      const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0, tstride = n * nb;
+      for (size_t s = 1; s < nseg; ++s) {
+        const double* Gt = seg_buf.get() + ((s - 1) * nblk + b) * nd * n * kBlock;
+        for (size_t den = 0; den < nd; ++den)
+          for (size_t i = 0; i < nb; ++i)
+            for (size_t f = 0; f < n; ++f) out[den * mstride + (g0 + i) * n + f] += Gt[den * tstride + f * nb + i];
+      }
     });
   }
 }
 
+#if !defined(BITE_ISA_AVX2_TU)
 size_t npoints(std::span<const double> points) {
   if (points.size() % 3 != 0) throw std::invalid_argument("bite::point_potential: points.size() must be a multiple of 3");
   return points.size() / 3;
 }
+#endif
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace drv::pp::avx2 {  // the AVX2 + FMA copies (core/isa.hpp)
+void potential(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+               const ExecOptions& opt, const Plan* plan);
+void potential_multi(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+                     const ExecOptions& opt, const Plan* plan, size_t ndens);
+void hessian(const Basis& basis, size_t npts, const double* points, double* out, const ExecOptions& opt);
+void contracted_hessian(const Basis& basis, size_t npts, const double* points, const double* D, double* out,
+                        const ExecOptions& opt);
+void gradient(const Basis& basis, std::span<const double> points, std::span<const double> left,
+              std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
+              const ExecOptions& opt, const Plan* plan, size_t nd);
+}  // namespace drv::pp::avx2
+#endif
+
+namespace drv::pp {
+BITE_ISA_BEGIN
+void potential(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+               const ExecOptions& opt, const Plan* plan) {
+  BITE_ISA_TRY_AVX2(potential(basis, npts, points, F, out, opt, plan));
+  run(basis, npts, points, F, out, opt, plan);
+}
+void potential_multi(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
+                     const ExecOptions& opt, const Plan* plan, size_t ndens) {
+  BITE_ISA_TRY_AVX2(potential_multi(basis, npts, points, F, out, opt, plan, ndens));
+  run<PointMode::Potential, true>(basis, npts, points, F, out, opt, plan, ndens);
+}
+void hessian(const Basis& basis, size_t npts, const double* points, double* out, const ExecOptions& opt) {
+  BITE_ISA_TRY_AVX2(hessian(basis, npts, points, out, opt));
+  run<PointMode::Hessian>(basis, npts, points, nullptr, out, opt);
+}
+void contracted_hessian(const Basis& basis, size_t npts, const double* points, const double* D, double* out,
+                        const ExecOptions& opt) {
+  BITE_ISA_TRY_AVX2(contracted_hessian(basis, npts, points, D, out, opt));
+  run<PointMode::ContractedHessian>(basis, npts, points, D, out, opt);
+}
+BITE_ISA_END
+}  // namespace drv::pp
+
+#if !defined(BITE_ISA_AVX2_TU)
 void point_potential(const Basis& basis, std::size_t npts, const double* points, double* out, const ExecOptions& opt) {
-  run(basis, npts, points, nullptr, out, opt);
+  drv::pp::potential(basis, npts, points, nullptr, out, opt, nullptr);
 }
 
 void contract_point_potential(const Basis& basis, std::size_t npts, const double* points, const double* F, double* G,
                               const ExecOptions& opt) {
   if (F == nullptr && npts * basis.nbf() != 0) throw std::invalid_argument("bite: F pointer is null");
   if (npts * basis.nbf() == 0) return;
-  run(basis, npts, points, F, G, opt);
+  drv::pp::potential(basis, npts, points, F, G, opt, nullptr);
+}
+
+void contract_point_potential(const Basis& basis, std::size_t npts, const double* points, std::size_t ndens,
+                              const double* F, double* G, const ExecOptions& opt) {
+  const size_t total = detail::result_size({ndens, npts, basis.nbf()});
+  if (F == nullptr && total != 0) throw std::invalid_argument("bite: F pointer is null");
+  if (total == 0) return;
+  drv::pp::potential_multi(basis, npts, points, F, G, opt, nullptr, ndens);
 }
 
 std::vector<double> point_potential(const Basis& basis, std::span<const double> points, const ExecOptions& opt) {
@@ -386,7 +854,7 @@ std::vector<double> point_potential(const Basis& basis, std::span<const double> 
 void point_potential_hessian(const Basis& basis, std::size_t npts, const double* points, double* out,
                              const ExecOptions& opt) {
   (void)detail::result_size({npts, 6, basis.nbf(), basis.nbf()});
-  run<PointMode::Hessian>(basis, npts, points, nullptr, out, opt);
+  drv::pp::hessian(basis, npts, points, out, opt);
 }
 
 std::vector<double> point_potential_hessian(const Basis& basis, std::span<const double> points, const ExecOptions& opt) {
@@ -400,7 +868,7 @@ void contract_point_potential_hessian(const Basis& basis, std::size_t npts, cons
                                       double* out, const ExecOptions& opt) {
   (void)detail::result_size({npts, 6});
   (void)detail::result_size({basis.nbf(), basis.nbf()});
-  run<PointMode::ContractedHessian>(basis, npts, points, D, out, opt);
+  drv::pp::contracted_hessian(basis, npts, points, D, out, opt);
 }
 
 std::vector<double> contract_point_potential_hessian(const Basis& basis, std::span<const double> points,
@@ -422,20 +890,70 @@ std::vector<double> contract_point_potential(const Basis& basis, std::span<const
   contract_point_potential(basis, np, points.data(), F.data(), r.data(), opt);
   return r;
 }
+#endif  // !BITE_ISA_AVX2_TU
 
 namespace {
 
-// plan (optional, built with_gradient): derivative pair data at the packed pair index (= the position in pairs).
+using GradEnv = drv::hbound::PointGradEnvelope;
+
+/// Derivative envelopes of every shell pair (packed index), see drivers/hessian_bounds.hpp point_grad_envelope.
+std::vector<GradEnv> grad_envelopes(const Shells& S, int nthreads) {
+  const size_t ns = S.size();
+  std::vector<drv::Envelope> e(ns), ed(ns);
+  drv::parallel_for(ns, nthreads, [&](size_t s, ThreadState& st) {
+    e[s] = drv::shell_envelope(S.v[s], S.ang);
+    ed[s] = drv::hbound::first_deriv_envelope(S.v[s], S.ang, st.ws);
+  });
+  std::vector<GradEnv> g(ns * (ns + 1) / 2);
+  for (size_t i = 0; i < ns; ++i)
+    for (size_t j = 0; j <= i; ++j) g[packed(i, j)] = drv::hbound::point_grad_envelope(e[i], ed[i], e[j], ed[j]);
+  return g;
+}
+
+// Screening rule of the gradient (bite/point_potential.hpp): term k of the bound (A or B derivative) at distance
+// dist from its centre is min(cap_k, S_k / dist); (pair, point) is skipped if lr * term_k < tau for both terms,
+// lr = max(max|left_a| max|right_b|, max|left_b| max|right_a|). Without the sqrt and the division (same rule):
+// lr min(cap, S/dist) < tau  <=>  lr cap < tau  or  (lr S)^2 < tau^2 dist^2.
+inline bool grad_term_small(const drv::PairEnvelope& p, double cap, double lr, double tau, const double* r) {
+  const double dx = p.P[0] - r[0], dy = p.P[1] - r[1], dz = p.P[2] - r[2];
+  const double ls = lr * p.S;
+  return lr * cap < tau || ls * ls < tau * tau * (dx * dx + dy * dy + dz * dz);
+}
+
+// Whole-block tests of the gradient: the bound term at the smallest / largest distance of the block's sphere (sp:
+// centre xyz, radius) from the term's centre.
+inline double grad_near(const drv::PairEnvelope& p, double cap, const double* sp) {
+  const double dx = p.P[0] - sp[0], dy = p.P[1] - sp[1], dz = p.P[2] - sp[2];
+  const double dist = std::sqrt(dx * dx + dy * dy + dz * dz) - sp[3];
+  return dist > 0.0 && dist * cap > p.S ? p.S / dist : cap;
+}
+inline double grad_far(const drv::PairEnvelope& p, double cap, const double* sp) {
+  const double dx = p.P[0] - sp[0], dy = p.P[1] - sp[1], dz = p.P[2] - sp[2];
+  const double dist = std::sqrt(dx * dx + dy * dy + dz * dz) + sp[3];
+  return dist * cap > p.S ? p.S / dist : cap;
+}
+
+// plan (optional, built with_gradient): derivative pair data and envelopes at the packed pair index.
+// nd factor pairs (issue #46): left / right hold nd grid-by-AO matrices one after another, basis_gradient nd
+// [atom][xyz] and point_gradient nd [point][xyz] blocks. The derivative integrals of a kept (pair, point) are
+// evaluated once and contracted with every pair of factors; a (pair, point) is skipped only if the rule skips it for
+// every factor pair (the largest lr of the densities). Per density the operations are those of nd = 1.
 void gradient_run(const Basis& basis, std::span<const double> points, std::span<const double> left,
                   std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
-                  const ExecOptions& opt, const Plan* plan) {
+                  const ExecOptions& opt, const Plan* plan, size_t nd = 1) {
   drv::check_exec(opt, "bite::contract_point_potential_gradient");
   std::optional<Shells> own_shells;
   const Shells& S = plan ? plan->S : own_shells.emplace(basis);
-  const size_t n = S.nbf, np = points.size() / 3, natom = basis_gradient.size() / 3;
-  const size_t factor_size = detail::result_size({np, n});
-  if (points.size() % 3 || basis_gradient.size() % 3 || point_gradient.size() != points.size() ||
-      left.size() != factor_size || right.size() != factor_size)
+  if (nd == 0) {
+    if (points.size() % 3 || !left.empty() || !right.empty() || !basis_gradient.empty() || !point_gradient.empty())
+      throw std::invalid_argument("bite::contract_point_potential_gradient: ndens 0 needs empty factors and outputs");
+    return;
+  }
+  const size_t n = S.nbf, np = points.size() / 3, nbg = basis_gradient.size() / nd, natom = nbg / 3;
+  const size_t factor_size = detail::result_size({np, n}), npg = points.size();
+  if (points.size() % 3 || basis_gradient.size() % nd || nbg % 3 ||
+      point_gradient.size() != detail::result_size({nd, npg}) || left.size() != detail::result_size({nd, factor_size}) ||
+      right.size() != nd * factor_size)
     throw std::invalid_argument("bite::contract_point_potential_gradient: wrong point, factor or output size");
   for (const ShellView& shell : S.v) {
     if (shell.atom < 0 || static_cast<size_t>(shell.atom) >= natom)
@@ -443,16 +961,108 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
     if (shell.l > kernel::deriv_max_l)
       throw std::invalid_argument("bite::contract_point_potential_gradient: shell angular momentum exceeds derivative limit");
   }
+  if (np == 0 || n == 0) {
+    std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
+    std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
+    return;
+  }
+  // the cap is checked before the outputs are cleared: a refused call leaves them as they were
+  const drv::WorkspaceBudget budget(opt, "bite::contract_point_potential_gradient", [&] {
+    WorkspaceArgs a;
+    a.gradient = true;
+    a.ndens = nd;
+    return drv::thread_need(Workload::PointPotential, basis, opt, a);
+  });
   std::fill(basis_gradient.begin(), basis_gradient.end(), 0.0);
   std::fill(point_gradient.begin(), point_gradient.end(), 0.0);
-  if (np == 0 || n == 0) return;
+
+  const size_t ns = S.size(), nblocks = 1 + (np - 1) / kBlock;
+  // Screening data (tau > 0): per point block, density and shell max |left| and max |right| over the block's points
+  // and the shell's functions ([block][density][left, right][shell]), their maxima over all points ([density][left,
+  // right][shell]), the pair envelopes.
+  // a NaN or infinite factor entry: std::max in the bounds below would drop a NaN, so the call runs unscreened and the
+  // value reaches the output as in Screening::off (finite factors: unchanged)
+  const auto all_finite = [](std::span<const double> v) {
+    return std::all_of(v.begin(), v.end(), [](double x) { return std::fabs(x) <= std::numeric_limits<double>::max(); });
+  };
+  const double tau = drv::ctr::screen_threshold(opt) > 0.0 && !(all_finite(left) && all_finite(right))
+                         ? 0.0
+                         : drv::ctr::screen_threshold(opt);
+  const size_t lrs = 2 * ns;  // stride of the densities in these tables
+  std::vector<double> bmax, gmax;
+  std::vector<double> bsph;  // per block: centre of the bounding box of its points, radius of a sphere holding them
+  std::vector<GradEnv> own_env;
+  const GradEnv* genv = nullptr;
+  if (tau > 0.0) {
+    bmax.assign(nblocks * nd * lrs, 0.0);
+    bsph.assign(4 * nblocks, 0.0);
+    drv::parallel_for(nblocks, opt.nthreads, [&](size_t blk, ThreadState&) {
+      const size_t g0 = blk * kBlock, mb = std::min(kBlock, np - g0);
+      double* sp = bsph.data() + 4 * blk;
+      for (size_t axis = 0; axis < 3; ++axis) {  // the first smallest / largest, as std::min_element / max_element
+        double lo = points[3 * g0 + axis], hi = lo;
+        for (size_t g = 1; g < mb; ++g) {
+          const double v = points[3 * (g0 + g) + axis];
+          if (v < lo) lo = v;
+          if (hi < v) hi = v;
+        }
+        sp[axis] = 0.5 * (lo + hi);
+      }
+      for (size_t g = 0; g < mb; ++g) {
+        const double* r = points.data() + 3 * (g0 + g);
+        const double dx = r[0] - sp[0], dy = r[1] - sp[1], dz = r[2] - sp[2];
+        sp[3] = std::max(sp[3], std::sqrt(dx * dx + dy * dy + dz * dz));
+      }
+      sp[3] *= 1.0 + 1e-12;  // the sphere holds every point despite the rounding of the distances
+      for (size_t den = 0; den < nd; ++den) {
+        double* lm = bmax.data() + (blk * nd + den) * lrs;
+        double* rm = lm + ns;
+        const double *L = left.data() + den * factor_size, *R = right.data() + den * factor_size;
+        for (size_t g = g0; g < g0 + mb; ++g) {
+          for (size_t s = 0; s < ns; ++s) {
+            double ml = 0.0, mr = 0.0;
+            for (size_t x = S.v[s].offset; x < S.v[s].offset + S.dim[s]; ++x) {
+              ml = std::max(ml, std::fabs(L[g * n + x]));
+              mr = std::max(mr, std::fabs(R[g * n + x]));
+            }
+            lm[s] = std::max(lm[s], ml);
+            rm[s] = std::max(rm[s], mr);
+          }
+        }
+      }
+    });
+    gmax.assign(nd * lrs, 0.0);
+    for (size_t blk = 0; blk < nblocks; ++blk)
+      for (size_t k = 0; k < nd * lrs; ++k) gmax[k] = std::max(gmax[k], bmax[blk * nd * lrs + k]);
+    if (plan) {
+      genv = plan->genv.data();
+    } else {
+      own_env = grad_envelopes(S, opt.nthreads);
+      genv = own_env.data();
+    }
+  }
+  // lr of the rule (grad_term_small) from a [left, right][shell] table with stride ns, largest over the densities
+  // (nd such tables, stride lrs; the first one alone for nd = 1)
+  auto pair_lr = [ns, nd, lrs](const double* lm, size_t i, size_t j) {
+    double lr = std::max(lm[i] * lm[ns + j], lm[j] * lm[ns + i]);
+    for (size_t den = 1; den < nd; ++den) {
+      const double* t = lm + den * lrs;
+      lr = std::max(lr, std::max(t[i] * t[ns + j], t[j] * t[ns + i]));
+    }
+    return lr;
+  };
 
   std::vector<ShellPair> pairs;
   const size_t chunk_cap = g_chunk_doubles.load(std::memory_order_relaxed);
   std::vector<size_t> chunks{0};
   size_t used = 0;
-  for (size_t i = 0; i < S.size(); ++i)
+  for (size_t i = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) {
+      // point-independent bound: the largest factors of any point at distance 0
+      if (tau > 0.0) {
+        const GradEnv& e = genv[packed(i, j)];
+        if (std::max(e.capa, e.capb) * pair_lr(gmax.data(), i, j) < tau) continue;
+      }
       const auto a = S.v[i], b = S.v[j];
       // Approximate storage for the base pair and combined derivative view.
       const size_t cost = detail::result_size(
@@ -465,10 +1075,20 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
       pairs.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j)});
     }
   chunks.push_back(pairs.size());
+  if (pairs.empty()) return;
 
-  const size_t nblocks = 1 + (np - 1) / kBlock;
-  const size_t partitions = std::min<size_t>(nblocks, 32);
-  auto partial = detail::result_buffer({partitions, basis_gradient.size()});
+  // Schedule (load balance, as in run()): tasks of a point block and a segment of the chunk's pairs. Every block has
+  // ceil(kGradTasks / nblocks) segments, at most kGradMaxSegments (the block count alone decides, never the thread
+  // count), consecutive pair ranges of about equal static weight (pair data only). A block's first segment adds to
+  // the block's partial atom gradient and to point_gradient directly (one chain over the chunks, as before), a later
+  // segment to partials of its own that are added after the chunk's tasks in segment order; the blocks' partials are
+  // summed in block order at the end. The result therefore depends on the segment boundaries, not on the thread count
+  // or on the order the tasks ran in.
+  const size_t nseg = std::clamp<size_t>((kGradTasks + nblocks - 1) / nblocks, 1, kGradMaxSegments);
+  const size_t ng = basis_gradient.size();             // nd * nbg
+  const size_t lstride = ng + nd * 3 * kBlock;        // a later segment's partials: atoms, then [density][point][xyz]
+  auto partial = detail::result_buffer({nblocks, ng});  // per block
+  const bool order_tasks = drv::resolve_threads(opt.nthreads) > 1;
   for (size_t chunk = 0; chunk + 1 < chunks.size(); ++chunk) {
     const size_t first = chunks[chunk], count = chunks[chunk + 1] - first;
     std::vector<const kernel::ShellPairData*> deriv(count, nullptr);  // null: not held by a budgeted plan
@@ -476,7 +1096,7 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
     if (plan) {
       nmiss = 0;
       for (size_t q = 0; q < count; ++q)
-        if (!(deriv[q] = plan->deriv_at(first + q))) ++nmiss;
+        if (!(deriv[q] = plan->deriv_at(packed(pairs[first + q].i, pairs[first + q].j)))) ++nmiss;
     }
     std::vector<drv::PooledArena> arena(nmiss ? static_cast<size_t>(drv::resolve_threads(opt.nthreads)) : 0);
     std::vector<kernel::ShellPairData> own(nmiss ? count : 0);
@@ -489,40 +1109,158 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
       deriv[q] = &own[q];
     });
 
-    drv::parallel_tasks(partitions, opt.nthreads, [&](size_t task, ThreadState& st) {
+    // static cost estimate per pair and point: R tables, gemm, contraction with every density
+    // static pair weights: cw for the segment boundaries (pair data only, the same for every nd and screening), pw
+    // with the nd contractions for the cost (task order)
+    std::vector<double> cw(count), pw(count);
+    for (size_t q = 0; q < count; ++q) {
+      const kernel::ShellPairData& d = *deriv[q];
+      const auto [i, j] = pairs[first + q];
+      const double boys_herm =
+          static_cast<double>(d.nprim) * (kCostBoys + static_cast<double>(d.nherm) * (2.0 + d.nrows));
+      cw[q] = boys_herm + 8.0 * static_cast<double>(S.dim[i] * S.dim[j]);
+      pw[q] = boys_herm + 8.0 * static_cast<double>(S.dim[i] * S.dim[j] * nd);
+    }
+    const size_t ntask = nblocks * nseg;
+    std::vector<PotTask> tasks(ntask);
+    drv::parallel_for(nblocks, opt.nthreads, [&](size_t blk, ThreadState&) {
+      const double* sp = tau > 0.0 ? bsph.data() + 4 * blk : nullptr;
+      const double* blm = tau > 0.0 ? bmax.data() + blk * nd * lrs : nullptr;
+      const size_t mb = std::min(kBlock, np - blk * kBlock);
+      segment_block(blk, nseg, 0, count, mb, order_tasks, [&](size_t q) { return cw[q]; }, [&](size_t q) {
+        if (tau > 0.0) {  // the whole-block skip test of the task
+          const auto [i, j] = pairs[first + q];
+          const GradEnv& e = genv[packed(i, j)];
+          if (pair_lr(blm, i, j) * std::max(grad_near(e.da, e.capa, sp), grad_near(e.db, e.capb, sp)) < tau) return 0.0;
+        }
+        return pw[q];
+      }, tasks.data() + blk * nseg);
+    });
+    // task k runs tasks[order[k]]: segment after segment, within a segment the blocks in decreasing estimated cost
+    // (ties in block order). The per-pair estimate misses the cost of a segment's pairs by up to about 20 % in either
+    // direction, but alike for every block: segment-major order hands each thread about one segment of each kind,
+    // whose sum is a block, so equal blocks stay balanced (a cost-sorted order mixed them: 11 % slower on 16
+    // scattered blocks, 16 threads).
+    std::vector<double> bcost(nblocks, 0.0);
+    for (size_t t = 0; t < ntask; ++t) bcost[tasks[t].block] += tasks[t].cost;
+    std::vector<std::uint32_t> order(ntask);
+    for (size_t k = 0; k < ntask; ++k) order[k] = static_cast<std::uint32_t>(k);
+    if (order_tasks)
+      std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+        if (tasks[a].seg != tasks[b].seg) return tasks[a].seg < tasks[b].seg;
+        return bcost[tasks[a].block] > bcost[tasks[b].block];
+      });
+    std::vector<double> seg_part(nseg > 1 ? (nseg - 1) * nblocks * lstride : 0, 0.0);
+
+    drv::parallel_tasks(ntask, opt.nthreads, [&](size_t tk, ThreadState& st) {
+      const PotTask& task = tasks[order[tk]];
+      const size_t block = task.block;
       Workspace& ws = st.ws;
       Workspace::Scope scope(ws);
-      double* atom = partial.data() + task * basis_gradient.size();
-      const size_t block_first = task * nblocks / partitions, block_end = (task + 1) * nblocks / partitions;
-      for (size_t block = block_first; block < block_end; ++block) {
-        Workspace::Scope block_scope(ws);
-        const size_t g0 = block * kBlock, m = std::min(kBlock, np - g0), ld = (m + 7) & ~size_t{7};
-        double* xyz = ws.alloc(3 * ld);
-        for (size_t axis = 0; axis < 3; ++axis)
-          for (size_t g = 0; g < ld; ++g)
-            xyz[axis * ld + g] = points[3 * (g0 + (g < m ? g : 0)) + axis];
-        for (size_t q = 0; q < count; ++q) {
-          const auto& d = *deriv[q];
-          if (d.nprim == 0) continue;
-          Workspace::Scope pair_scope(ws);
-          const auto [i, j] = pairs[first + q];
-          const auto a = S.v[i], b = S.v[j];
-          const size_t da = S.dim[i], db = S.dim[j], rows = da * db;
-          const size_t nk = sz(d.nprim) * sz(d.nherm);
-          double* R = ws.alloc(detail::result_size({nk, ld}));
-          double* scratch = ws.alloc(md::hermite_r_point_box_scratch(d.L, m));
-          for (int k = 0; k < d.nprim; ++k) {
-            const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
-            md::hermite_r_point_box(d.L, m, d.p[k], 2.0 * kPi / d.p[k], opt.omega, P, xyz, xyz + ld,
-                                    xyz + 2 * ld, R + sz(k) * sz(d.nherm) * ld, ld, scratch);
+      const size_t g0 = block * kBlock, mb = std::min(kBlock, np - g0), ldb = (mb + 7) & ~size_t{7};
+      // where the task's terms go: the block's partial and point_gradient (first segment) or its own partials
+      double* sp_own = task.seg == 0 ? nullptr : seg_part.data() + ((task.seg - 1) * nblocks + block) * lstride;
+      double* atom = sp_own ? sp_own : partial.data() + block * ng;
+      auto pg_row = [&](size_t den, size_t g) {
+        return sp_own ? sp_own + ng + (den * kBlock + g) * 3 : point_gradient.data() + den * npg + 3 * (g0 + g);
+      };
+      double* xyzb = ws.alloc(3 * ldb);
+      for (size_t axis = 0; axis < 3; ++axis)
+        for (size_t g = 0; g < ldb; ++g)
+          xyzb[axis * ldb + g] = points[3 * (g0 + (g < mb ? g : 0)) + axis];
+      // screening: per point and shell max |left|, max |right| ([left, right][shell][point]); the block's bounding
+      // sphere (bsph), block maxima for a test of the whole block first and block minima (over the points of the
+      // per-point maxima) for a test that keeps the whole block
+      // (per density: [density][left, right][shell][point] and [density][left, right][shell])
+      double *pmax = nullptr, *pmin = nullptr;
+      const double* blm = tau > 0.0 ? bmax.data() + block * nd * lrs : nullptr;
+      const double* sphere = tau > 0.0 ? bsph.data() + 4 * block : nullptr;
+      if (tau > 0.0) {
+        pmax = ws.alloc(nd * lrs * mb);
+        pmin = ws.alloc(nd * lrs);
+        // point after point (each factor row read contiguously once; the shell-outer order touched every row once
+        // per shell, a cache miss per (shell, point) once the block's rows exceed the L2)
+        std::fill_n(pmin, nd * lrs, std::numeric_limits<double>::infinity());
+        for (size_t den = 0; den < nd; ++den) {
+          double* pm = pmax + den * lrs * mb;
+          double* pn = pmin + den * lrs;
+          for (size_t g = 0; g < mb; ++g) {
+            const double* l = left.data() + den * factor_size + (g0 + g) * n;
+            const double* r = right.data() + den * factor_size + (g0 + g) * n;
+            for (size_t s = 0; s < ns; ++s) {
+              double ml = 0.0, mr = 0.0;
+              for (size_t x = S.v[s].offset; x < S.v[s].offset + S.dim[s]; ++x) {
+                ml = std::max(ml, std::fabs(l[x]));
+                mr = std::max(mr, std::fabs(r[x]));
+              }
+              pm[s * mb + g] = ml;
+              pm[(ns + s) * mb + g] = mr;
+              pn[s] = std::min(pn[s], ml);
+              pn[ns + s] = std::min(pn[ns + s], mr);
+            }
           }
-          double* block_deriv = ws.alloc(detail::result_size({m, sz(d.nrows)}));
-          la::gemm(true, false, static_cast<int>(m), d.nrows, static_cast<int>(nk), 1.0, R, static_cast<int>(ld),
-                   d.E, d.nrows_pad, 0.0, block_deriv, d.nrows, 1);
-          for (size_t g = 0; g < m; ++g) {
-            const double* l = left.data() + (g0 + g) * n;
-            const double* r = right.data() + (g0 + g) * n;
-            const double* v = block_deriv + g * sz(d.nrows);
+        }
+      }
+      st.fit(st.ibuf, kBlock);
+      std::uint32_t* idx = st.ibuf.data();
+      for (size_t q = task.q0; q < task.q1; ++q) {
+        const auto& d = *deriv[q];
+        if (d.nprim == 0) continue;
+        Workspace::Scope pair_scope(ws);
+        const auto [i, j] = pairs[first + q];
+        // kept points: m of them, idx (only when m < mb) maps them to the block; xyz / ld their coordinates
+        size_t m = mb, ld = ldb;
+        const double* xyz = xyzb;
+        if (tau > 0.0) {
+          const GradEnv& e = genv[packed(i, j)];
+          // whole block: the bound at the smallest distance from the sphere times the block's largest factors
+          if (pair_lr(blm, i, j) * std::max(grad_near(e.da, e.capa, sphere), grad_near(e.db, e.capb, sphere)) < tau)
+            continue;
+          // whole block kept: the bound at the largest distance times the block's smallest factors (every point's
+          // lr is at least that) passes; keeping a point the per-point rule would skip is always within the contract
+          const bool keep_all =
+              pair_lr(pmin, i, j) * std::max(grad_far(e.da, e.capa, sphere), grad_far(e.db, e.capb, sphere)) >= tau;
+          m = keep_all ? mb : 0;
+          if (!keep_all) for (size_t g = 0; g < mb; ++g) {
+            double lr = std::max(pmax[i * mb + g] * pmax[(ns + j) * mb + g],
+                                 pmax[j * mb + g] * pmax[(ns + i) * mb + g]);
+            for (size_t den = 1; den < nd; ++den) {
+              const double* pm = pmax + den * lrs * mb;
+              lr = std::max(lr, std::max(pm[i * mb + g] * pm[(ns + j) * mb + g], pm[j * mb + g] * pm[(ns + i) * mb + g]));
+            }
+            const double* r = points.data() + 3 * (g0 + g);
+            if (grad_term_small(e.da, e.capa, lr, tau, r) && grad_term_small(e.db, e.capb, lr, tau, r)) continue;
+            idx[m++] = static_cast<std::uint32_t>(g);
+          }
+          if (m == 0) continue;
+          if (m < mb) {  // gather the kept points; padding repeats the first one
+            ld = (m + 7) & ~size_t{7};
+            double* gx = ws.alloc(3 * ld);
+            for (size_t axis = 0; axis < 3; ++axis)
+              for (size_t g = 0; g < ld; ++g) gx[axis * ld + g] = points[3 * (g0 + idx[g < m ? g : 0]) + axis];
+            xyz = gx;
+          }
+        }
+        const bool all = m == mb;
+        const auto a = S.v[i], b = S.v[j];
+        const size_t da = S.dim[i], db = S.dim[j], rows = da * db;
+        const size_t nk = sz(d.nprim) * sz(d.nherm);
+        double* R = ws.alloc(detail::result_size({nk, ld}));
+        double* scratch = ws.alloc(md::hermite_r_point_box_scratch(d.L, m));
+        for (int k = 0; k < d.nprim; ++k) {
+          const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
+          md::hermite_r_point_box(d.L, m, d.p[k], 2.0 * kPi / d.p[k], opt.omega, P, xyz, xyz + ld,
+                                  xyz + 2 * ld, R + sz(k) * sz(d.nherm) * ld, ld, scratch);
+        }
+        double* block_deriv = ws.alloc(detail::result_size({m, sz(d.nrows)}));
+        la::gemm(true, false, static_cast<int>(m), d.nrows, static_cast<int>(nk), 1.0, R, static_cast<int>(ld),
+                 d.E, d.nrows_pad, 0.0, block_deriv, d.nrows, 1);
+        for (size_t den = 0; den < nd; ++den)  // the same derivative integrals for every density (issue #46)
+          for (size_t k = 0; k < m; ++k) {
+            const size_t g = all ? k : idx[k];
+            const double* l = left.data() + den * factor_size + (g0 + g) * n;
+            const double* r = right.data() + den * factor_size + (g0 + g) * n;
+            const double* v = block_deriv + k * sz(d.nrows);
             double grad[6]{};
             for (size_t x = 0; x < da; ++x)
               for (size_t y = 0; y < db; ++y) {
@@ -530,28 +1268,64 @@ void gradient_run(const Basis& basis, std::span<const double> points, std::span<
                 const double w = l[mu] * r[nu] + (i == j ? 0.0 : l[nu] * r[mu]);
                 for (size_t c = 0; c < 6; ++c) grad[c] += w * v[c * rows + x * db + y];
               }
+            double* at = atom + den * nbg;
+            double* pg = pg_row(den, g);
             for (size_t axis = 0; axis < 3; ++axis) {
-              atom[3 * sz(a.atom) + axis] += grad[axis];
-              atom[3 * sz(b.atom) + axis] += grad[axis + 3];
-              point_gradient[3 * (g0 + g) + axis] -= grad[axis] + grad[axis + 3];
+              at[3 * sz(a.atom) + axis] += grad[axis];
+              at[3 * sz(b.atom) + axis] += grad[axis + 3];
+              pg[axis] -= grad[axis] + grad[axis + 3];
             }
           }
-        }
+      }
+    });
+    // the later segments' partials, in segment order
+    if (nseg > 1) drv::parallel_for(nblocks, opt.nthreads, [&](size_t blk, ThreadState&) {
+      const size_t g0 = blk * kBlock, mb = std::min(kBlock, np - g0);
+      double* atom = partial.data() + blk * ng;
+      for (size_t s = 1; s < nseg; ++s) {
+        const double* sp = seg_part.data() + ((s - 1) * nblocks + blk) * lstride;
+        for (size_t k = 0; k < ng; ++k) atom[k] += sp[k];
+        for (size_t den = 0; den < nd; ++den)
+          for (size_t g = 0; g < mb; ++g)
+            for (size_t axis = 0; axis < 3; ++axis)
+              point_gradient[den * npg + 3 * (g0 + g) + axis] += sp[ng + (den * kBlock + g) * 3 + axis];
       }
     });
   }
-  for (size_t task = 0; task < partitions; ++task)
-    for (size_t i = 0; i < basis_gradient.size(); ++i)
-      basis_gradient[i] += partial[task * basis_gradient.size() + i];
+  for (size_t blk = 0; blk < nblocks; ++blk)
+    for (size_t i = 0; i < ng; ++i) basis_gradient[i] += partial[blk * ng + i];
 }
 
 }  // namespace
+
+namespace drv::pp {
+BITE_ISA_BEGIN
+void gradient(const Basis& basis, std::span<const double> points, std::span<const double> left,
+              std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
+              const ExecOptions& opt, const Plan* plan, size_t nd) {
+  BITE_ISA_TRY_AVX2(gradient(basis, points, left, right, basis_gradient, point_gradient, opt, plan, nd));
+  gradient_run(basis, points, left, right, basis_gradient, point_gradient, opt, plan, nd);
+}
+BITE_ISA_END
+}  // namespace drv::pp
+
+#if !defined(BITE_ISA_AVX2_TU)
+std::atomic<size_t> drv::pp::g_chunk_doubles{kChunkDoubles};
+std::atomic<bool> drv::pp::g_block_tests{true};
+std::atomic<size_t> drv::pp::g_block_stats[4] = {};
 
 void contract_point_potential_gradient(const Basis& basis, std::span<const double> points,
                                        std::span<const double> left, std::span<const double> right,
                                        std::span<double> basis_gradient, std::span<double> point_gradient,
                                        const ExecOptions& opt) {
-  gradient_run(basis, points, left, right, basis_gradient, point_gradient, opt, nullptr);
+  drv::pp::gradient(basis, points, left, right, basis_gradient, point_gradient, opt, nullptr, 1);
+}
+
+void contract_point_potential_gradient(const Basis& basis, std::span<const double> points, std::size_t ndens,
+                                       std::span<const double> left, std::span<const double> right,
+                                       std::span<double> basis_gradient, std::span<double> point_gradient,
+                                       const ExecOptions& opt) {
+  drv::pp::gradient(basis, points, left, right, basis_gradient, point_gradient, opt, nullptr, ndens);
 }
 
 // ---- PointPotentialPlan ------------------------------------------------------------------------------------------
@@ -569,6 +1343,7 @@ PointPotentialPlan::Impl::Impl(const Basis& b, bool with_gradient, const ExecOpt
   env.resize(np);
   for (size_t i = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) env[packed(i, j)] = drv::pair_envelope(e[i], e[j]);
+  if (with_gradient) genv = grad_envelopes(S, opt.nthreads);
   std::vector<std::uint32_t> row(np);  // shell i of packed pair k
   for (size_t i = 0, k = 0; i < ns; ++i)
     for (size_t j = 0; j <= i; ++j) row[k++] = static_cast<std::uint32_t>(i);
@@ -725,14 +1500,14 @@ std::size_t PointPotentialPlan::memory_bytes() const noexcept {
   if (!impl_) return 0;
   size_t d = 0;
   for (const auto& w : impl_->store) d += w.capacity();
-  return sizeof(double) * d + sizeof(drv::PairEnvelope) * impl_->env.size() +
+  return sizeof(double) * d + sizeof(drv::PairEnvelope) * impl_->env.size() + sizeof(GradEnv) * impl_->genv.size() +
          sizeof(kernel::ShellPairData) * (impl_->pd.size() + impl_->deriv.size());
 }
 
 void point_potential(const PointPotentialPlan& plan, std::size_t npts, const double* points, double* out,
                      const ExecOptions& opt) {
   const Plan& p = plan_impl(plan);
-  run(p.basis, npts, points, nullptr, out, opt, &p);
+  drv::pp::potential(p.basis, npts, points, nullptr, out, opt, &p);
 }
 
 std::vector<double> point_potential(const PointPotentialPlan& plan, std::span<const double> points,
@@ -748,7 +1523,16 @@ void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, 
   const Plan& p = plan_impl(plan);
   if (F == nullptr && npts * p.basis.nbf() != 0) throw std::invalid_argument("bite: F pointer is null");
   if (npts * p.basis.nbf() == 0) return;
-  run(p.basis, npts, points, F, G, opt, &p);
+  drv::pp::potential(p.basis, npts, points, F, G, opt, &p);
+}
+
+void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, const double* points,
+                              std::size_t ndens, const double* F, double* G, const ExecOptions& opt) {
+  const Plan& p = plan_impl(plan);
+  const size_t total = detail::result_size({ndens, npts, p.basis.nbf()});
+  if (F == nullptr && total != 0) throw std::invalid_argument("bite: F pointer is null");
+  if (total == 0) return;
+  drv::pp::potential_multi(p.basis, npts, points, F, G, opt, &p, ndens);
 }
 
 std::vector<double> contract_point_potential(const PointPotentialPlan& plan, std::span<const double> points,
@@ -768,11 +1552,30 @@ void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span
   const Plan& p = plan_impl(plan);
   if (!p.gradient)
     throw std::invalid_argument("bite::contract_point_potential_gradient: plan built without with_gradient");
-  gradient_run(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p);
+  drv::pp::gradient(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p, 1);
+}
+
+void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span<const double> points,
+                                       std::size_t ndens, std::span<const double> left, std::span<const double> right,
+                                       std::span<double> basis_gradient, std::span<double> point_gradient,
+                                       const ExecOptions& opt) {
+  const Plan& p = plan_impl(plan);
+  if (!p.gradient)
+    throw std::invalid_argument("bite::contract_point_potential_gradient: plan built without with_gradient");
+  drv::pp::gradient(p.basis, points, left, right, basis_gradient, point_gradient, opt, &p, ndens);
 }
 
 void drv::set_point_potential_chunk_doubles(std::size_t doubles) {
   g_chunk_doubles.store(doubles ? doubles : kChunkDoubles, std::memory_order_relaxed);
 }
+
+void drv::set_point_potential_block_tests(bool on) { g_block_tests.store(on, std::memory_order_relaxed); }
+
+drv::PointPotentialBlockStats drv::point_potential_block_stats(bool reset) {
+  size_t v[4];
+  for (int k = 0; k < 4; ++k) v[k] = reset ? g_block_stats[k].exchange(0) : g_block_stats[k].load();
+  return {v[0], v[1], v[2], v[3]};
+}
+#endif  // !BITE_ISA_AVX2_TU
 
 }  // namespace bite

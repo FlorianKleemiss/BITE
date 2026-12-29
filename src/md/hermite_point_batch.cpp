@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/isa.hpp"
 #include "math/boys_erfc.hpp"
 #include "math/boys_simd.hpp"
 #include "math/simd.hpp"
@@ -200,8 +201,16 @@ void run_blocks(int L, std::size_t nw, const Args& a) noexcept {  // nw: lanes r
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copy (core/isa.hpp)
+void hermite_r_point_box(int L, std::size_t n, double alpha, double scale, double omega, const double* P, const double* rx,
+                         const double* ry, const double* rz, double* R, std::size_t ldr, double* scratch) noexcept;
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void hermite_r_point_box(int L, std::size_t n, double alpha, double scale, double omega, const double* P, const double* rx,
                          const double* ry, const double* rz, double* R, std::size_t ldr, double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_point_box(L, n, alpha, scale, omega, P, rx, ry, rz, R, ldr, scratch));
   if (n == 0) return;
   const std::size_t np = hermite_lanes_padded(n);
   const std::size_t nw = (n + sz(W) - 1) / sz(W) * sz(W);
@@ -248,5 +257,7 @@ void hermite_r_point_box(int L, std::size_t n, double alpha, double scale, doubl
   }
   run_blocks<-1>(L, nw, a);
 }
+
+BITE_ISA_END
 
 }  // namespace bite::md

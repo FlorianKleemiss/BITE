@@ -6,16 +6,34 @@
 //     Jacc[ab] += f (ab|cd) D_cd,  Jacc[cd] += f (ab|cd) D_ab,
 //     Kacc[ac] += f (ab|cd) D_bd,  Kacc[bd] += f (ab|cd) D_ac,  Kacc[ad] += f (ab|cd) D_bc,  Kacc[bc] += f (ab|cd) D_ad
 // with the degeneracy f = (I!=J ? 2 : 1)(K!=L ? 2 : 1)(P!=Q ? 2 : 1) of the quartet's orbit, into its own
-// buffer; buffers are folded in chunk order (drivers/contracted_detail.hpp, OrderedFold), and finally
+// buffer; buffers are folded in chunk order (SlicedFold below: only the rows a chunk wrote, by row slices on
+// several threads at once), and finally
 //     J = (Jacc + Jacc^T) / 4,   K = (Kacc + Kacc^T) / 8.
 // (Each element of a full quartet block is visited once per orbit member it represents; the transposes
 // collect the mirror images.) Bit-identical for every thread count.
+// Many densities (response right-hand sides): the integrals of a quartet are computed once for all of them;
+// from kInterleaveMin density planes on, densities and buffers are density-interleaved and one contiguous loop
+// over the densities applies each integral (quartet_update_multi), with per density exactly the arithmetic of
+// the planar update, so the bits do not depend on the layout.
 // Memory: at most max(1, ExecOptions::buffer_bytes / (8 (lenJ + lenK))) chunk buffers exist at a time (a chunk
 // waits until the chunk `window` places before it has been folded), independent of the thread count.
+// J-engine (W52 Q27): a quartet that only J needs (J alone, or J + K with a K bound Q_ab Q_cd min(1, w_K) below the
+// threshold) does not form its AO block. Per kept pair p its Hermite density DH_p[d][k][h] = sum_rows E_p[k][h][row]
+// D_p[row] is built once per call (hermite_density); kernel::coulomb_4c_jengine contracts the R tables of a bra pair
+// with the Hermite densities of its ket pairs (batched per bra row and ket L in blocks of kJBlock ket pairs), giving
+// Hermite potentials V_p, and hermite_apply turns them into J rows: Jacc[ab] += E_ab^T V_ab, the same f-weighted
+// sums as the full update (J only depends on D^s). Quartets that K needs keep the full path, which also gives their J;
+// every computed quartet takes exactly one of the two paths, decided per quartet by the screening test alone.
+// The J-engine is used only for a single density with bounded Hermite densities (drivers/jk_rule.hpp: its contraction
+// is per primitive quartet and density, so from 2 densities on the AO path wins), and in J + K only if the J-only
+// quartets carry at least kJengMinShare of the cost model's work (sampled, summed in row order). All of it is a
+// property of the problem, the same for every thread count; otherwise every quartet takes the full path, as before
+// Q27.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <cstddef>
 #include <cstdint>
@@ -26,8 +44,10 @@
 
 #include "core/result_buffer.hpp"
 #include "drivers/contracted_detail.hpp"
+#include "drivers/jk_rule.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
+#include "drivers/jk_update.hpp"
 #include "drivers/screening.hpp"
 #include "bite/fock.hpp"
 #include "integrals/kernels.hpp"
@@ -43,6 +63,19 @@ using std::size_t;
 
 constexpr std::uint64_t kMaxChunks = 512;
 constexpr std::uint64_t kTile = 32;  // ket pairs per cache tile inside a chunk
+constexpr std::uint64_t kJBlock = 256;  // ket pairs per block of the J-engine pass inside a chunk
+constexpr int kMaxPairL = 20;            // la + lb of a shell pair (l <= 10 per shell)
+// J + K: the J-engine is used if the J-only quartets carry at least this share of the cost model's work (pcost products
+// of the computed quartets). Measured shares (def2-SVP, converged densities, threshold 1e-12; J + K / dJ + dK):
+// decane 0.023 / 0.062, sucrose 0.036 / 0.099 (J-engine slower by 1-3 %), C33H68 0.193 / 0.428 (J + K: no gain at
+// 16 threads, not reliably faster at 1 thread; dJ + dK faster), polyglycine-15 0.407 / 0.640 (faster); hence 0.3.
+// docs/benchmarks.md (W52 Q27 follow-up).
+constexpr double kJengMinShare = 0.3;
+// density planes (symmetric + antisymmetric) from which the density-interleaved update is used. Its density loop
+// has a run-time trip count; below about a dozen planes the planar update with compile-time ket dims is faster
+// (AKL005 2026-12-24, J + K, 16 / 48 threads: heptane def2-SVP 12 planes 1.10 / 1.04 times the planar time, 16
+// planes 0.80 / 0.84; decane def2-SVP 12 planes 0.96 / 0.82, 16 planes 0.93 / 0.89; 9 planes and fewer slower)
+constexpr std::size_t kInterleaveMin = 14;
 
 inline std::uint64_t tri(std::uint64_t p) { return p * (p + 1) / 2; }
 
@@ -54,95 +87,166 @@ inline std::uint64_t row_of(std::uint64_t L) {
   return p;
 }
 
-/// Where one density's quartet update reads and writes: n x n planes, row length n, shell offsets and dims.
-struct UpdateArgs {
-  size_t n, di, dj, dk, dl, oi, oj, ok, ol;
-  const double* v;  // the degeneracy-scaled block (ab|cd), di x dj x dk x dl
-  const double* D;  // density plane
-  double* Ja;       // J plane of the chunk buffer, nullptr: no J for this density
-  double* Ka;       // K plane of the chunk buffer, nullptr: no K
+/// Where the row block of one shell lies in a chunk buffer: J planes (ndens) then K planes (ndk), planar
+/// (plane d at d n^2) or density-interleaved (element e of plane d at e * planes + d).
+struct RowLayout {
+  size_t n, lenJ, ndens, ndk;
+  bool inter, wantJ, wantK;
+  const Shells* O;
+  /// f(offset, length) for every contiguous range of the rows of shell sh in part 0 (J) or 1 (K)
+  template <class F>
+  void ranges(int part, size_t sh, F&& f) const {
+    if (part == 0 ? !wantJ : !wantK) return;
+    const size_t np = part == 0 ? ndens : ndk, base = part == 0 ? 0 : lenJ, r0 = O->v[sh].offset * n, nr = O->dim[sh] * n;
+    if (inter)
+      f(base + r0 * np, nr * np);
+    else
+      for (size_t d = 0; d < np; ++d) f(base + d * n * n + r0, nr);
+  }
 };
 
-/// Adds one quartet's J / K contributions for one density plane (formulas in the head comment). DK / DL > 0 fix
-/// the ket dims at compile time (0: run-time u.dk / u.dl). The operations and their order are the same for
-/// every instantiation, so the results are bit-identical to the run-time form.
-template <size_t DK, size_t DL>
-void quartet_update(const UpdateArgs& u) {
-  const size_t n = u.n, di = u.di, dj = u.dj, dk = DK ? DK : u.dk, dl = DL ? DL : u.dl, skl = dk * dl;
-  const size_t oi = u.oi, oj = u.oj, ok = u.ok, ol = u.ol;
-  const double* Dd = u.D;
-  double* Ja = u.Ja;
-  double* Ka = u.Ka;
-  for (size_t a = 0; a < di; ++a) {
-    const size_t ia = oi + a;
-    for (size_t b = 0; b < dj; ++b) {
-      const size_t ib = oj + b;
-      const double* vab = u.v + (a * dj + b) * skl;
-      if (Ja) {
-        const double dab = Dd[ia * n + ib];
-        double s = 0.0;
-        for (size_t cc = 0; cc < dk; ++cc) {
-          const double* vr = vab + cc * dl;
-          const double* Dr = Dd + (ok + cc) * n + ol;
-          double* Jr = Ja + (ok + cc) * n + ol;
-          for (size_t dd = 0; dd < dl; ++dd) {
-            s += vr[dd] * Dr[dd];
-            Jr[dd] += vr[dd] * dab;
-          }
-        }
-        Ja[ia * n + ib] += s;
-      }
-      if (Ka) {
-        const double* Da = Dd + ia * n;  // row a
-        const double* Db = Dd + ib * n;  // row b
-        double* Kra = Ka + ia * n;
-        double* Krb = Ka + ib * n;
-        for (size_t cc = 0; cc < dk; ++cc) {
-          const size_t kc = ok + cc;
-          const double* vr = vab + cc * dl;
-          const double dac = Da[kc], dbc = Db[kc];
-          double sac = 0.0, sbc = 0.0;
-          for (size_t dd = 0; dd < dl; ++dd) {
-            const double x = vr[dd];
-            sac += x * Db[ol + dd];   // K[a][c] += (ab|cd) D[b][d]
-            sbc += x * Da[ol + dd];   // K[b][c] += (ab|cd) D[a][d]
-            Krb[ol + dd] += x * dac;  // K[b][d] += (ab|cd) D[a][c]
-            Kra[ol + dd] += x * dbc;  // K[a][d] += (ab|cd) D[b][c]
-          }
-          Kra[kc] += sac;
-          Krb[kc] += sbc;
-        }
+/// The chunk buffers of build_jk and their fold into the target in chunk order, by row slices. As OrderedFold
+/// (drivers/contracted_detail.hpp), every element receives the chunk buffers in chunk order 0, 1, 2, ..., so the
+/// result is bit-identical for every thread count, but
+///  * a buffer records which shells' rows its chunk wrote (J: the bra shell I and the ket shells K of its
+///    quartets; K: the bra shells I and J), and only those rows are zeroed for reuse and folded: the others hold
+///    +0.0, and the target, a sum of such buffers starting at +0.0, is never -0.0, so adding them changes no bit;
+///  * the rows are cut into slices of shells, each with its own next chunk, and any thread that hands in a buffer
+///    folds whichever slices are free (one thread per slice at a time, outside the common lock), so several
+///    threads fold at once. With many densities a buffer is large (2 x 69 x nbf^2 doubles: 35 MB for heptane
+///    def2-SVP) and a single folding thread was the bottleneck of the whole call.
+class SlicedFold {
+ public:
+  struct Buf {
+    std::unique_ptr<double[]> p;
+    std::vector<unsigned char> dj, dk;  // rows of shell s written (J part, K part)
+  };
+
+  /// on_folded: called (outside the fold's own lock) every time a chunk becomes folded in every slice, i.e. every
+  /// time folded() grows, by whichever thread folded its last slice; build_jk wakes its window waiters there.
+  SlicedFold(size_t nchunks, size_t len, double* target, const RowLayout& lay, size_t nslices,
+             std::function<void()> on_folded)
+      : len_(len), target_(target), lay_(lay), on_folded_(std::move(on_folded)), slot_(nchunks, nullptr),
+        remaining_(nchunks, 0) {
+    // slices of consecutive shells with about equal numbers of rows
+    const size_t ns = lay.O->size(), nbf = lay.O->nbf;
+    nslices = std::clamp<size_t>(nslices, 1, std::max<size_t>(ns, 1));
+    start_.push_back(0);
+    size_t rows = 0;
+    for (size_t sh = 0; sh < ns; ++sh) {
+      rows += lay.O->dim[sh];
+      if (start_.size() < nslices && rows * nslices >= start_.size() * nbf && sh + 1 < ns) start_.push_back(sh + 1);
+    }
+    start_.push_back(ns);
+    next_.assign(start_.size() - 1, 0);
+    smtx_ = std::make_unique<std::mutex[]>(next_.size());
+  }
+
+  /// A buffer of zeros (rows written by its last chunk are zeroed here, by the acquiring thread).
+  Buf* acquire() {
+    Buf* b = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      if (!free_.empty()) {
+        b = free_.back();
+        free_.pop_back();
       }
     }
+    if (b) {
+      for (size_t sh = 0; sh < b->dj.size(); ++sh) {
+        if (b->dj[sh]) lay_.ranges(0, sh, [&](size_t o, size_t l) { std::fill(b->p.get() + o, b->p.get() + o + l, 0.0); });
+        if (b->dk[sh]) lay_.ranges(1, sh, [&](size_t o, size_t l) { std::fill(b->p.get() + o, b->p.get() + o + l, 0.0); });
+      }
+      std::fill(b->dj.begin(), b->dj.end(), 0);
+      std::fill(b->dk.begin(), b->dk.end(), 0);
+      return b;
+    }
+    auto fresh = std::make_unique<Buf>();  // allocated and faulted in outside the lock (as OrderedFold)
+    fresh->p = std::make_unique<double[]>(len_);
+    fresh->dj.assign(lay_.O->size(), 0);
+    fresh->dk.assign(lay_.O->size(), 0);
+    b = fresh.get();
+    std::lock_guard<std::mutex> lk(m_);
+    store_.push_back(std::move(fresh));
+    return b;
   }
-}
 
-// Ket dims fixed at compile time for s, p, spherical d and cartesian d (1, 3, 5, 6). With run-time trip counts
-// the inner loops of one to six iterations were dominated by loop overhead and mispredicted exits (synthetic
-// water18-like quartets, AKL007 head node 2026-12-10: 6.6 -> 3.8 ns per integral; fixing di / dj as well gave
-// only 3.7). Other dims take the run-time form.
-using UpdateFn = void (*)(const UpdateArgs&);
-constexpr size_t kFixedDims[4] = {1, 3, 5, 6};
-template <size_t C>
-constexpr UpdateFn fixed_update() {
-  return &quartet_update<kFixedDims[C / 4], kFixedDims[C % 4]>;
-}
-template <size_t... C>
-constexpr std::array<UpdateFn, sizeof...(C)> fixed_updates(std::index_sequence<C...>) {
-  return {fixed_update<C>()...};
-}
-constexpr std::array<UpdateFn, 16> kFixedUpdates = fixed_updates(std::make_index_sequence<16>{});
+  /// Hands in the finished buffer of chunk c and folds what is ready in every slice that no other thread folds.
+  void submit(size_t c, Buf* b) {
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      slot_[c] = b;
+      remaining_[c] = next_.size();
+    }
+    for (size_t k = 0; k < next_.size(); ++k) drain((c + k) % next_.size());
+  }
 
-inline int fixed_dim_index(size_t d) {
-  for (int i = 0; i < 4; ++i)
-    if (kFixedDims[i] == d) return i;
-  return -1;
-}
+  /// Folds whatever is ready in the slices no other thread folds (after all chunks: what is left).
+  void finish() {
+    for (size_t s = 0; s < next_.size(); ++s) drain(s);
+  }
 
-inline UpdateFn update_for(size_t dk, size_t dl) {
-  const int k = fixed_dim_index(dk), l = fixed_dim_index(dl);
-  return k < 0 || l < 0 ? &quartet_update<0, 0> : kFixedUpdates[static_cast<size_t>(k * 4 + l)];
-}
+  /// Chunks 0 .. folded() - 1 are folded in every slice (their buffers are free again).
+  size_t folded() {
+    std::lock_guard<std::mutex> lk(m_);
+    return *std::min_element(next_.begin(), next_.end());
+  }
+
+ private:
+  void drain(size_t s) {
+    for (;;) {
+      if (!smtx_[s].try_lock()) return;  // its folder will see the new buffer (re-check below)
+      for (;;) {
+        Buf* b = nullptr;
+        size_t c = 0;
+        {
+          std::lock_guard<std::mutex> lk(m_);
+          c = next_[s];
+          if (c < slot_.size()) b = slot_[c];
+        }
+        if (!b) break;
+        const double* src = b->p.get();
+        auto add = [&](size_t o, size_t l) {
+          double* t = target_ + o;
+          const double* x = src + o;
+          for (size_t i = 0; i < l; ++i) t[i] += x[i];
+        };
+        for (size_t sh = start_[s]; sh < start_[s + 1]; ++sh) {
+          if (b->dj[sh]) lay_.ranges(0, sh, add);
+          if (b->dk[sh]) lay_.ranges(1, sh, add);
+        }
+        bool whole = false;
+        {
+          std::lock_guard<std::mutex> lk(m_);
+          next_[s] = c + 1;
+          if (--remaining_[c] == 0) {
+            slot_[c] = nullptr;
+            free_.push_back(b);
+            whole = true;
+          }
+        }
+        // folded() just grew: whatever path got here (a submit, a waiting thread's finish), the waiters must hear it
+        if (whole && on_folded_) on_folded_();
+      }
+      smtx_[s].unlock();
+      std::lock_guard<std::mutex> lk(m_);
+      if (next_[s] >= slot_.size() || slot_[next_[s]] == nullptr) return;  // nothing arrived meanwhile
+    }
+  }
+
+  size_t len_;
+  double* target_;
+  RowLayout lay_;
+  std::function<void()> on_folded_;
+  std::mutex m_;
+  std::vector<Buf*> slot_;
+  std::vector<size_t> remaining_;  // slices still to fold, per chunk
+  std::vector<size_t> start_;      // first shell of each slice, then nshell
+  std::vector<size_t> next_;       // next chunk to fold, per slice
+  std::unique_ptr<std::mutex[]> smtx_;
+  std::vector<std::unique_ptr<Buf>> store_;
+  std::vector<Buf*> free_;
+};
 
 }  // namespace
 
@@ -153,8 +257,25 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   require_ptr(D, ndens * n2, "density");
   const bool wantJ = J != nullptr, wantK = K != nullptr;
   if (ndens == 0 || n == 0 || (!wantJ && !wantK)) return;
+  // Under ExecOptions::workspace_bytes_max the J-engine's Hermite densities (ThreadNeed::shared, held once) come off
+  // the cap first and the rest is divided over the threads (Q22's rule, applied here so that this branch needs no
+  // change of WorkspaceBudget; the budget then sees shared = 0).
+  ExecOptions ob = opt;
+  drv::ThreadNeed need;
+  const bool capped = opt.workspace_bytes_max != 0 && drv::detail::current_probe() == nullptr &&
+                      drv::detail::current_budget() == nullptr;
+  if (capped) {
+    WorkspaceArgs a;
+    a.ndens = ndens;
+    need = drv::thread_need(Workload::BuildJK, orb, opt, a);
+    const std::size_t sh = need.shared * sizeof(double), one = sh + need.total * sizeof(double);
+    if (opt.workspace_bytes_max < one) drv::throw_budget_too_small("bite::build_jk", opt.workspace_bytes_max, one);
+    ob.workspace_bytes_max = opt.workspace_bytes_max - sh;
+    need.shared = 0;
+  }
+  const drv::WorkspaceBudget budget(ob, "bite::build_jk", [&] { return need; });
   const int nt = opt.nthreads;
-  const double tau = screen_threshold(opt);
+  const double tau = screen_threshold_finite(opt, D, ndens * n * n);
   const bool scr = tau > 0.0;
 
   // Only K sees the extra antisymmetric planes. Its quartet images contribute -Kacc[Da]^T,
@@ -177,6 +298,18 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   });
   double wglob = 0.0;
   for (double w : Dmax) wglob = std::max(wglob, w);
+  // Many densities: the density-interleaved layout (element e of density d at e * ndk + d, buffers alike), so a
+  // quartet's integrals are applied to all densities by one contiguous loop (quartet_update_multi; per density
+  // the same operations in the same order as the planar quartet_update, so the same bits)
+  const bool inter = ndk >= kInterleaveMin;
+  std::vector<double> Dt;
+  if (inter) {
+    Dt.resize(ndk * n2);
+    parallel_for(n, nt, [&](size_t a, ThreadState&) {
+      for (size_t b = 0; b < n; ++b)
+        for (size_t d = 0; d < ndk; ++d) Dt[(a * n + b) * ndk + d] = Ds[d * n2 + a * n + b];
+    });
+  }
 
   // shell pairs (natural order) with pair data and Schwarz factors
   std::vector<PairIJ> all;
@@ -203,27 +336,86 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     kd[p] = Dmax[pr.i * ns + pr.j];
   }
   // Quartet (p, q) is skipped if Q_p Q_q min(1, w) < tau, w = the largest density block it touches (J: the bra
-  // and the ket pair block; K: the four cross blocks). The test runs twice per quartet (cost model, chunk loop),
-  // so the bra part is hoisted out of the ket loop (Bra). Max is exact: the decisions are those of the plain form.
+  // and the ket pair block w_J; K: the four cross blocks w_K). The test runs twice per quartet (cost model, chunk
+  // loop), so the bra part is hoisted out of the ket loop (Bra). Max is exact: the decisions are those of the plain
+  // form. A computed quartet takes the full path (integral block, J and K update) if K is requested and
+  // Q_p Q_q min(1, w_K) >= tau (or without screening), else the J-engine path (J only: Hermite densities, no AO
+  // block). Q_p Q_q min(1, max(w_J, w_K)) >= tau iff one of the two separate tests passes (rounding is monotone), so
+  // the computed quartets are exactly those of the single test; the split only decides how J is formed.
   struct Bra {
     double q, d;
     const double *ri, *rj;  // Dmax rows of the bra shells
   };
+  enum Path : int { kSkip = 0, kFull = 1, kJeng = 2 };
+  // J-only quartets exist whenever J is wanted and K is not, or with screening on; use_je (the J-engine path for them)
+  // is decided below from the cost model's sums (J + K) and is true for J alone, in both cases only for a single
+  // density with bounded Hermite densities (jk_rule.hpp; problem data only). Without the J-engine the single test (as
+  // before Q27) decides; split selects the two-test form.
+  size_t herm = 0;  // Hermite-density doubles of one density (nprim nherm summed over the kept pairs)
+  if (wantJ && ndens <= drv::kJEngineMaxDensities)
+    for (size_t p = 0; p < K_; ++p)
+      herm += static_cast<size_t>(tab.d[kept[p]].nprim) * static_cast<size_t>(tab.d[kept[p]].nherm);
+  bool use_je = wantJ && ndens <= drv::kJEngineMaxDensities && ndens * herm <= drv::kJEngineMaxHermite &&
+                (!wantK || scr);
+  bool split = use_je;
   auto bra = [&](size_t p) { return Bra{kq[p], kd[p], Dmax.data() + ki[p] * ns, Dmax.data() + kj[p] * ns}; };
-  auto skip = [&](const Bra& b, size_t q) {
-    if (!scr) return false;
-    double w = wantJ ? std::max(b.d, kd[q]) : 0.0;
+  auto path = [&](const Bra& b, size_t q) -> int {
+    if (!scr) return wantK || !use_je ? kFull : kJeng;
+    if (!split) {
+      double w = wantJ ? std::max(b.d, kd[q]) : 0.0;
+      if (wantK) {
+        const std::uint32_t c = ki[q], e = kj[q];
+        w = std::max(w, std::max(std::max(b.ri[c], b.ri[e]), std::max(b.rj[c], b.rj[e])));
+      }
+      return b.q * kq[q] * std::min(1.0, w) < tau ? kSkip : kFull;
+    }
+    const double qq = b.q * kq[q];
     if (wantK) {
       const std::uint32_t c = ki[q], e = kj[q];
-      w = std::max(w, std::max(std::max(b.ri[c], b.ri[e]), std::max(b.rj[c], b.rj[e])));
+      const double wk = std::max(std::max(b.ri[c], b.ri[e]), std::max(b.rj[c], b.rj[e]));
+      if (qq * std::min(1.0, wk) >= tau) return kFull;
     }
-    return b.q * kq[q] * std::min(1.0, w) < tau;
+    if (wantJ && qq * std::min(1.0, std::max(b.d, kd[q])) >= tau) return kJeng;
+    return kSkip;
   };
-  auto qcost = [&](const Bra& b, size_t p, size_t q) { return pcost[p] * pcost[q] * (skip(b, q) ? 0.01 : 1.0); };
+  // shortcut: the cost model weighs a J-engine quartet as 1/4 of a full one (measured ratio for def2-SVP classes:
+  // see docs/benchmarks.md, Q27); the weights only move chunk boundaries (load balance), never results
+  auto qcost = [&](const Bra& b, size_t p, size_t q) {
+    const int w = path(b, q);
+    return pcost[p] * pcost[q] * (w == kSkip ? 0.01 : w == kJeng ? 0.25 : 1.0);
+  };
 
   // fixed chunks of the linear quartet order (thread-count independent)
   const std::uint64_t NQ = tri(K_);
   std::vector<double> rowcost(K_, 0.0);
+  if (use_je && wantK) {
+    // J + K: the J-engine pays off only where J-only quartets are a large part of the work (W52 Q27: small or compact
+    // molecules have few, cheap ones, and the J-engine's fixed costs then made J + K about 3 % slower). The share of
+    // the J-only quartets in the work of all computed ones is taken over the quartets with (p + q) % m == 0 (m = 32
+    // from 1024 kept pairs on, else 1: a lattice across all rows and columns; the pass costs about 0.1 % of a J + K
+    // call), per row in q order and summed in row order, so the decision depends only on the problem (basis,
+    // densities, threshold), never on the thread count.
+    // shortcut: a sampled share (only the J-engine yes / no decision depends on it, never the values; the lattice
+    // matched the full sum to 0.001 on the calibration systems, e.g. C33H68 0.1935 against 0.1933)
+    const size_t m = K_ >= 1024 ? 32 : 1;
+    std::vector<double> rowjo(K_, 0.0), rowall(K_, 0.0);
+    parallel_for(K_, nt, [&](size_t p, ThreadState&) {
+      const Bra b = bra(p);
+      double jo = 0.0, all = 0.0;
+      for (size_t q = (m - p % m) % m; q <= p; q += m) {
+        const int w = path(b, q);
+        const double pq = pcost[p] * pcost[q];
+        if (w == kJeng) jo += pq;
+        if (w != kSkip) all += pq;
+      }
+      rowjo[p] = jo;
+      rowall[p] = all;
+    });
+    double jo = 0.0, all = 0.0;
+    for (size_t p = 0; p < K_; ++p) jo += rowjo[p], all += rowall[p];
+    use_je = jo >= kJengMinShare * all;
+    split = use_je;
+  }
   parallel_for(K_, nt, [&](size_t p, ThreadState&) {
     const Bra b = bra(p);
     double c = 0.0;
@@ -270,41 +462,164 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   if (bounds.back() != NQ) bounds.push_back(NQ);
   const size_t nch = bounds.size() - 1;
 
+  // J-engine: Hermite densities of every kept pair, DH[ndens hoff[p] + d lh[p] + k nherm + h] =
+  // sum_row E_p[k][h][row] Ds[d][row] (the symmetric parts: J of a non-symmetric density is J of its symmetric part),
+  // lh[p] = nprim nherm of pair p; hoff = prefix sums of lh
+  std::vector<size_t> hoff;
+  std::vector<double> DH;
+  size_t maxlh = 0, maxrows = 0;
+  std::vector<std::uint8_t> kL;  // L of every kept pair
+  if (use_je) {
+    hoff.assign(K_ + 1, 0);
+    for (size_t p = 0; p < K_; ++p) {
+      const kernel::ShellPairData& d = tab.d[kept[p]];
+      const size_t lh = static_cast<size_t>(d.nprim) * static_cast<size_t>(d.nherm);
+      hoff[p + 1] = hoff[p] + lh;
+      maxlh = std::max(maxlh, lh);
+      maxrows = std::max(maxrows, static_cast<size_t>(d.nrows));
+    }
+    kL.resize(K_);
+    for (size_t p = 0; p < K_; ++p) kL[p] = static_cast<std::uint8_t>(tab.d[kept[p]].L);
+    DH.resize(ndens * hoff[K_]);
+    parallel_for(K_, nt, [&](size_t p, ThreadState& st) {
+      const kernel::ShellPairData& d = tab.d[kept[p]];
+      const size_t I = ki[p], Jn = kj[p], di = O.dim[I], dj = O.dim[Jn], oi = O.v[I].offset, oj = O.v[Jn].offset;
+      const size_t nr = di * dj, lh = hoff[p + 1] - hoff[p];
+      if (lh == 0) return;
+      st.fit(st.w, ndens * nr);
+      for (size_t e = 0; e < ndens; ++e)
+        for (size_t a = 0; a < di; ++a)
+          for (size_t b = 0; b < dj; ++b) st.w[e * nr + a * dj + b] = Ds[e * n2 + (oi + a) * n + oj + b];
+      kernel::hermite_density(d, ndens, st.w.data(), lh, DH.data() + ndens * hoff[p]);
+    });
+  }
+
   const size_t lenJ = wantJ ? ndens * n2 : 0, lenK = wantK ? ndk * n2 : 0;
   std::vector<double> acc(lenJ + lenK, 0.0);
-  OrderedFold fold(nch, lenJ + lenK, acc.data());
-  // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
-  // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
-  // increasing order, so the oldest unfolded chunk is always running (never waiting): no deadlock. The window
-  // decides only WHEN a chunk runs, never what it adds or in which order buffers are folded.
-  const size_t buf_bytes = std::max<size_t>(1, (lenJ + lenK) * sizeof(double));
-  const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
   std::mutex wmtx;
   std::condition_variable wcv;
-  std::vector<char> finished(nch, 0);
-  size_t folded = 0;
+  // slices: about one per 32768 doubles of a buffer (one for a single small density), at most 64. Every growth of
+  // fold.folded() -- the only state besides `aborted` that a window waiter tests -- notifies: lock / unlock wmtx
+  // first, so a waiter between its test and its wait cannot miss it. (2026-12-24, R21: the pre-wait fold below
+  // advanced folded() without a notify and build_jk could hang.)
+  SlicedFold fold(nch, lenJ + lenK, acc.data(), RowLayout{n, lenJ, ndens, ndk, inter, wantJ, wantK, &O},
+                  std::min<size_t>(64, (lenJ + lenK) / 32768 + 1), [&] {
+                    { std::lock_guard<std::mutex> lk(wmtx); }
+                    wcv.notify_all();
+                  });
+  // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
+  // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
+  // increasing order, so the oldest unfolded chunk is always running or being folded (never waiting): no
+  // deadlock. The window decides only WHEN a chunk runs, never what it adds or in which order buffers are folded.
+  const size_t buf_bytes = std::max<size_t>(1, (lenJ + lenK) * sizeof(double));
+  const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
   bool aborted = false;
   auto chunk_body = [&](size_t c, ThreadState& st) {
-    // shortcut: every chunk zeroes and folds whole n x n J and K planes (1 % of the thread time, water18 at 32
+    // shortcut: every chunk zeroes and folds the whole rows its quartets wrote (SlicedFold; before 2026-12-24 whole
+    // n x n J and K planes: 1 % of the thread time, water18 at 32
     // threads). A shell-pair-blocked layout of the planes and buffers (contiguous quartet blocks) was measured
     // bit-identical but no faster (synthetic update 6.9 against 6.6 ns per integral; build_jk at 24 threads
     // 1.01-1.03 times, inside the noise; AKL007 2026-12-10): the update cost was loop overhead, not locality
-    double* buf = fold.acquire();
+    SlicedFold::Buf* const B = fold.acquire();
+    double* const buf = B->p.get();
+    unsigned char* const rowJ = B->dj.data();
+    unsigned char* const rowK = B->dk.data();
+    if (inter) st.fit(st.tmp, 2 * ndk);
+    // J-engine potentials: st.buf = [bra pair p: ndens lh[p]] [ket pairs of the current J block, DH layout from
+    // hoff[jb]]; st.w = one pair's J rows (ndens x nrows). A ket potential is zeroed when its first quartet arrives.
+    // Sized by the largest pair (kJBlock maxlh for the block, not the actual block): per-thread memory then depends
+    // only on the shell shapes, as bite::workspace_bytes estimates it.
+    double* VB = nullptr;
+    double* VK = nullptr;
+    if (use_je) {
+      st.fit(st.buf, ndens * (kJBlock + 1) * maxlh);
+      st.fit(st.w, ndens * maxrows);
+      VB = st.buf.data();
+      VK = VB + ndens * maxlh;
+    }
+    // J[rows of the pair block] += E_p^T V (V: ndens x lh[p], ld lh[p]); planar or density-interleaved buffer
+    auto japply = [&](size_t p, const double* V) {
+      const kernel::ShellPairData& d = tab.d[kept[p]];
+      const size_t I = ki[p], Jn = kj[p], di = O.dim[I], dj = O.dim[Jn], oi = O.v[I].offset, oj = O.v[Jn].offset;
+      const size_t nr = di * dj;
+      double* jr = st.w.data();
+      std::fill_n(jr, ndens * nr, 0.0);
+      kernel::hermite_apply(d, ndens, V, hoff[p + 1] - hoff[p], jr);
+      rowJ[I] = 1;
+      for (size_t e = 0; e < ndens; ++e)
+        for (size_t a = 0; a < di; ++a) {
+          const double* src = jr + e * nr + a * dj;
+          if (inter) {
+            double* dst = buf + ((oi + a) * n + oj) * ndens + e;
+            for (size_t b = 0; b < dj; ++b) dst[b * ndens] += src[b];
+          } else {
+            double* dst = buf + e * n2 + (oi + a) * n + oj;
+            for (size_t b = 0; b < dj; ++b) dst[b] += src[b];
+          }
+        }
+    };
+    // J-engine kets of one bra row in the current J block: one kernel call per ket L (q ascending within one L)
+    std::array<std::uint32_t, kJBlock> jq{}, jt{};
+    std::array<kernel::JEngineKet, kJBlock> jk{};
+    std::array<unsigned char, kJBlock> kused{};
+    auto jflush = [&](size_t p, size_t njq, std::uint64_t jb) {
+      const size_t lp = hoff[p + 1] - hoff[p];
+      if (njq == 0 || lp == 0) return;
+      // stable counting sort by ket L
+      std::array<std::uint32_t, kMaxPairL + 2> cntL{};
+      for (size_t i = 0; i < njq; ++i) ++cntL[kL[jq[i]] + 1];
+      for (int l = 0; l <= kMaxPairL; ++l) cntL[l + 1] += cntL[l];
+      for (size_t i = 0; i < njq; ++i) jt[cntL[kL[jq[i]]]++] = jq[i];
+      std::fill_n(VB, ndens * lp, 0.0);
+      const double fp = ki[p] != kj[p] ? 2.0 : 1.0;
+      size_t nk = 0;
+      for (size_t i = 0; i < njq; ++i) {
+        const size_t q = jt[i], lq = hoff[q + 1] - hoff[q];
+        if (lq == 0) continue;  // no primitive pair: zero block
+        double* vk = VK + ndens * (hoff[q] - hoff[jb]);
+        if (!kused[q - jb]) {
+          std::fill_n(vk, ndens * lq, 0.0);
+          kused[q - jb] = 1;
+        }
+        jk[nk++] = kernel::JEngineKet{&tab.d[kept[q]], DH.data() + ndens * hoff[q], vk, lq,
+                                      fp * (ki[q] != kj[q] ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0)};
+      }
+      for (size_t g0 = 0; g0 < nk;) {
+        size_t g1 = g0 + 1;
+        while (g1 < nk && jk[g1].cd->L == jk[g0].cd->L) ++g1;
+        kernel::coulomb_4c_jengine(tab.d[kept[p]], std::span<const kernel::JEngineKet>(jk.data() + g0, g1 - g0), opt.omega,
+                                   st.ws, ndens, DH.data() + ndens * hoff[p], lp, VB);
+        g0 = g1;
+      }
+      if (nk > 0) japply(p, VB);
+    };
+    const std::uint64_t L0 = bounds[c], L1 = bounds[c + 1];
+    const std::uint64_t p0 = row_of(L0), q0 = L0 - tri(p0);
+    const std::uint64_t pl = row_of(L1 - 1), ql = L1 - 1 - tri(pl);
     auto quartet = [&](const Bra& br, size_t p, size_t q) {
       {
-        if (skip(br, q)) return;
+        const int w = path(br, q);
+        if (w == kSkip) return;
+        if (w == kJeng) return;  // the J-engine pass below
         const PairIJ bra = all[kept[p]], ket = all[kept[q]];
         const size_t I = bra.i, Jn = bra.j, Kn = ket.i, Ln = ket.j;
         const size_t di = O.dim[I], dj = O.dim[Jn], dk = O.dim[Kn], dl = O.dim[Ln];
         const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, ok = O.v[Kn].offset, ol = O.v[Ln].offset;
         const size_t nel = di * dj * dk * dl;
-        st.blk.resize(nel);
+        if (wantJ) rowJ[I] = 1, rowJ[Kn] = 1;  // J[ab] (rows of I), J[cd] (rows of K)
+        if (wantK) rowK[I] = 1, rowK[Jn] = 1;  // K[a.], K[b.]
+        st.fit(st.blk, nel);
         double* v = st.blk.data();
         kernel::coulomb_4c(tab.d[kept[p]], tab.d[kept[q]], opt.omega, st.ws, v);
         const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
         if (deg != 1.0)
           for (size_t e = 0; e < nel; ++e) v[e] *= deg;
         // updates go straight into the chunk buffer (rows of length n; the d loop runs along rows)
+        if (inter) {
+          UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, Dt.data(), wantJ ? buf : nullptr, wantK ? buf + lenJ : nullptr};
+          quartet_update_multi(u, ndens, ndk, st.tmp.data());
+          return;
+        }
         const UpdateFn update = update_for(dk, dl);
         UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, nullptr, nullptr, nullptr};
         for (size_t d = 0; d < ndk; ++d) {
@@ -315,25 +630,49 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
         }
       }
     };
-    // the chunk's quartets [L0, L1) in tiles of kTile ket pairs (ket pair data stays in cache while the
-    // bra rows pass over it); the order is fixed by the chunk alone
-    const std::uint64_t L0 = bounds[c], L1 = bounds[c + 1];
-    const std::uint64_t p0 = row_of(L0), q0 = L0 - tri(p0);
-    const std::uint64_t pl = row_of(L1 - 1), ql = L1 - 1 - tri(pl);
-    for (std::uint64_t qb = 0; qb <= pl; qb += kTile)
-      for (std::uint64_t p = p0; p <= pl; ++p) {
-        const std::uint64_t lo = std::max(qb, p == p0 ? q0 : std::uint64_t{0});
-        const std::uint64_t hi = std::min(qb + kTile, p == pl ? ql + 1 : p + 1);
-        if (lo >= hi) continue;
-        const Bra br = bra(static_cast<size_t>(p));
-        for (std::uint64_t q = lo; q < hi; ++q) quartet(br, static_cast<size_t>(p), static_cast<size_t>(q));
+    // the chunk's quartets [L0, L1) in tiles of kTile ket pairs (ket pair data stays in cache while the bra rows pass
+    // over it), the tiles in blocks of kJBlock ket pairs; after the full-path quartets of a block (none for J only)
+    // its J-engine quartets: per bra row, its kets in the block go to the kernel together and the bra potential is
+    // applied after the row; the ket potentials collect the whole block and are applied after its last row, in ket
+    // order. The order is fixed by the chunk alone.
+    for (std::uint64_t jb = 0; jb <= pl; jb += kJBlock) {
+      const std::uint64_t je = std::min<std::uint64_t>(jb + kJBlock, K_);
+      if (!use_je || wantK) {
+        for (std::uint64_t qb = jb; qb < je && qb <= pl; qb += kTile)
+          for (std::uint64_t p = p0; p <= pl; ++p) {
+            const std::uint64_t lo = std::max(qb, p == p0 ? q0 : std::uint64_t{0});
+            const std::uint64_t hi = std::min(qb + kTile, p == pl ? ql + 1 : p + 1);
+            if (lo >= hi) continue;
+            const Bra br = bra(static_cast<size_t>(p));
+            for (std::uint64_t q = lo; q < hi; ++q) quartet(br, static_cast<size_t>(p), static_cast<size_t>(q));
+          }
       }
-    fold.submit(c, buf);
+      if (!use_je) continue;
+      kused.fill(0);
+      for (std::uint64_t p = p0; p <= pl; ++p) {
+        const std::uint64_t lo = std::max(jb, p == p0 ? q0 : std::uint64_t{0});
+        const std::uint64_t hi = std::min(je, p == pl ? ql + 1 : p + 1);
+        if (lo >= hi) continue;
+        // the path is tested again (J + K: once more than for the full-path pass; about 1 % of a J + K build, and no
+        // per-chunk record whose size would grow with the system)
+        size_t njq = 0;
+        const Bra br = bra(static_cast<size_t>(p));
+        for (std::uint64_t q = lo; q < hi; ++q)
+          if (path(br, static_cast<size_t>(q)) == kJeng) jq[njq++] = static_cast<std::uint32_t>(q);
+        jflush(static_cast<size_t>(p), njq, jb);
+      }
+      for (std::uint64_t q = jb; q < je; ++q)
+        if (kused[q - jb]) japply(static_cast<size_t>(q), VK + ndens * (hoff[q] - hoff[jb]));
+    }
+    fold.submit(c, B);
   };
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
+    // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);
+    // before waiting, help with what is ready
+    if (c >= window && c - window >= fold.folded()) fold.finish();
     {
       std::unique_lock<std::mutex> lk(wmtx);
-      wcv.wait(lk, [&] { return aborted || c < folded + window; });
+      wcv.wait(lk, [&] { return aborted || c < fold.folded() + window; });
       if (aborted) return;  // another chunk threw; parallel_tasks rethrows its exception
     }
     try {
@@ -346,14 +685,27 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
       wcv.notify_all();
       throw;
     }
-    {
-      std::lock_guard<std::mutex> lk(wmtx);
-      finished[c] = 1;
-      while (folded < nch && finished[folded]) ++folded;
-    }
-    wcv.notify_all();
   });
+  fold.finish();
 
+  // element (a, b) of plane d of the accumulators: planar d n^2 + a n + b, interleaved (a n + b) stride + d
+  if (inter) {
+    parallel_for(ndens, nt, [&](size_t d, ThreadState&) {
+      const size_t plane = densities.antisymmetric_plane(d);
+      const double* A = acc.data();
+      const double* B = acc.data() + lenJ;
+      for (size_t a = 0; a < n; ++a)
+        for (size_t b = 0; b < n; ++b) {
+          if (wantJ) J[d * n2 + a * n + b] = 0.25 * (A[(a * n + b) * ndens + d] + A[(b * n + a) * ndens + d]);
+          if (wantK) {
+            K[d * n2 + a * n + b] = 0.125 * (B[(a * n + b) * ndk + d] + B[(b * n + a) * ndk + d]);
+            if (plane != JKDensityParts::symmetric_only)
+              K[d * n2 + a * n + b] += 0.125 * (B[(a * n + b) * ndk + plane] - B[(b * n + a) * ndk + plane]);
+          }
+        }
+    });
+    return;
+  }
   for (size_t d = 0; d < ndens; ++d) {
     const size_t plane = densities.antisymmetric_plane(d);
     const double* anti = plane == JKDensityParts::symmetric_only ? nullptr : acc.data() + lenJ + plane * n2;

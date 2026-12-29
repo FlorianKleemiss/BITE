@@ -37,7 +37,7 @@ Source: [docs/STATUS.md](docs/STATUS.md), [docs/benchmarks.md](docs/benchmarks.m
 |---|---|
 | `BITE_OPENMP` | OFF, SYSTEM (the compiler's own), LLVM, IOMP (Intel runtime) |
 | `BITE_BLAS` | NONE, MKL (static), ACCELERATE, OPENBLAS (density fitter only) |
-| `BITE_ARCH` | portable, x86-64-v3 (AVX2 + FMA, default on x86-64), native |
+| `BITE_ARCH` | portable (default), x86-64-v3 (AVX2 + FMA, opt-in), native |
 | `BITE_BUILD_SHARED` | default OFF |
 | `BITE_BUILD_TESTS` / `BITE_BUILD_BENCH` | tests default ON, benchmark default OFF |
 | `BITE_WITH_LIBCINT_REF` | libcint is built for tests and benchmarks only; the library never calls it |

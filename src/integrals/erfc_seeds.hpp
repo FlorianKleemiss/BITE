@@ -4,11 +4,13 @@
 #include <cmath>
 #include <cstddef>
 
+#include "core/isa.hpp"
 #include "integrals/workspace.hpp"
 #include "md/hermite_box.hpp"
 
 namespace bite::kernel {
 
+BITE_ISA_BEGIN  // an inline function must not be one weak symbol shared by the baseline and the AVX2 copy (core/isa.hpp)
 /// omega < 0: g[(k*nq + kk)*(L+1) + m] = md::hermite_seeds_scaled(L, p_k q_kk / (p_k + q_kk), R2_k, omega,
 /// pref / (p_k q_kk) sqrt(1/(p_k + q_kk)))[m] for all k < np, kk < nq (R2_k = R2k[k], or R2c if R2k is null),
 /// bit-identical to those scalar calls but vectorised across the pairs (math::boys_erfc_batch). Allocated from
@@ -34,5 +36,7 @@ inline const double* erfc_seeds_all(const double* p, int np, const double* q, in
   md::hermite_seeds_scaled_erfc_batch(L, n, al, r2, omega, sc, g, ns);
   return g;
 }
+
+BITE_ISA_END
 
 }  // namespace bite::kernel

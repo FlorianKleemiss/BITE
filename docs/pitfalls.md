@@ -369,6 +369,18 @@ Use `Screening::off()` when you need exact derivative tensors, for example in fi
 (`drivers.hpp:83-93`). The contracted drivers and `build_jk` also skip blocks whose bound times the density or
 coefficient maximum is below the threshold; each skipped block changes an element by at most
 `nfunc · threshold · max(1, w)` (`density_fitting.hpp:21-28`, `fock.hpp:16-20`). Keep `Rigorous` for reference results.
+A NaN or infinity in the density, coefficients or point factors of such a driver is not screened away: a call whose
+input has a non-finite entry runs unscreened (as `Screening::off()`), so the value reaches the output as in an unscreened
+call (`build_jk`, `StoredJK::contract`, `coulomb_4c_gradient/_hessian/_deriv_jk`, `contract_3c_*`,
+`coulomb_3c_deriv_atoms_*` including `_mo` / `_half`, `contract_point_potential*`, `coulomb_3c_gradient`, `coulomb_3c_hessian`,
+`coulomb_3c_hessian_lowrank` on every route (its general route, rank >= 10, built the pair bound from factor maxima and
+lost the NaN until W52 q29); finite input is unchanged bit for bit). `ri_jk_gradient` returns an all-NaN gradient for a
+non-finite exchange density (no eigen-decomposition exists). The
+one-electron drivers (`nuclear_gradient/_hessian`, `multipole_hessian`, `ecp_hessian`) skip a shell-pair block only when
+every weight is exactly zero; a NaN weight is not zero and is never skipped (`std::max` ignores a NaN, so a block
+maximum could not be used for that test). Exceptions that no
+screening change can reach: a `StoredJK` holds only the quartets that survived Schwarz screening at `create()`, and
+`contract_point_potential` with non-finite *coordinates* uses the per-point rule (issue #47).
 
 ## 6. C ABI
 
@@ -473,8 +485,9 @@ silently to an eigen-decomposition pseudo-inverse (`density_fitting.hpp:93-101`)
 atoms displaced by 1e-7 bohr: `method = EigenPseudoInverse`, condition inf, 113 eigenvectors dropped, note "metric not
 positive definite: Cholesky failed at column 116 of 226". Normal water/jkfit: Cholesky, condition 5.5e7.
 **Quick check:** read `info()` / `bite_fitter_info` once per auxiliary basis and log `method`, `condition`, `ndropped`.
-On the Cholesky path the factorisation and the inverse root are bit-identical for every thread count
-(fixed tiles). The eigen path (MKL `dsyevd`) may vary in the last bits across MKL thread counts: pass
+On the Cholesky path the factorisation, the inverse root and the condition estimate (hence the Auto choice) are
+bit-identical for every thread count (fixed tiles; the estimate uses BITE's own blocked solves also with MKL, whose
+threaded `dpotrs` changed it with the MKL thread count before 2026-12-23). The eigen path (MKL `dsyevd`) may vary in the last bits across MKL thread counts: pass
 `1` as the metric thread count to `DensityFitter` to hold it fixed. RI-J
 (`coulomb_matrix`) uses Coulomb three-index integrals for either fit metric.
 
@@ -503,7 +516,12 @@ shells l ≤ 9 (an exception, not silent).
 Driver results are bit-identical across thread counts. This includes the density-fitting B tensor and
 fit coefficients on the Cholesky path (`properties.test_b_tensor` compares 1, 2, 3 and 8 threads with
 `memcmp`); on the eigen path of an ill-conditioned metric hold the metric thread count at one. Use a
-numerical tolerance when comparing builds or BLAS backends.
+numerical tolerance when comparing builds or BLAS backends. A portable clang build on x86-64 (the default
+`BITE_ARCH`) runs AVX2 + FMA copies of the integral kernels when the CPU has them (`BITE_AVX2_DISPATCH`): the
+same binary gives the bits of an `x86-64-v3` build on such a CPU and other last digits on a CPU without AVX2
+(Hessians up to about 5e-15, density-fitted gradients up to about 2e-12 relative to the largest element: the metric
+amplifies any rounding change). Set `BITE_ISA=baseline` (or `sse2`; an unknown value warns and also selects the
+baseline) to get the SSE2 results everywhere; the choice never changes within a process.
 
 ### R2. Threads and engines
 **From source.**

@@ -103,6 +103,7 @@ typedef struct bite_engine bite_engine; /* opaque, one per thread */
 /* ---- library info ------------------------------------------------------------------------ */
 BITE_API int bite_version(int* major, int* minor, int* patch);
 BITE_API const char* bite_version_string(void); /* "major.minor.patch", never NULL */
+BITE_API int bite_cpu_supported(void);          /* 1 if the CPU has what this build needs (see bite::cpu_supported) */
 BITE_API const char* bite_build_info(void);     /* openmp/blas/arch of this build */
 /* Message of the last failure on the calling thread ("" if none yet). Never NULL. The only error
  * channel: every function of this header reports through it. */
@@ -112,6 +113,8 @@ BITE_API const char* bite_last_error(void);
  * next call allocates afresh. Thread-safe; call it while no driver is running (buffers in use are kept).
  * Returns 0. */
 BITE_API int bite_release_memory(void);
+/* Bytes held now by what bite_release_memory frees (bite::retained_bytes; MKL's buffers not counted). */
+BITE_API int bite_retained_bytes(int64_t* bytes);
 
 /* ---- execution options ------------------------------------------------------------------------- */
 /* Screening of the Coulomb / three-centre / contracted drivers (see bite/drivers.hpp, Screening):
@@ -132,15 +135,75 @@ typedef struct bite_exec_options {
   double omega;     /* range separation of the Coulomb classes (0, > 0 erf, < 0 erfc); finite, |omega| <= 1e100 */
   int screening;    /* bite_screening_mode */
   double threshold; /* finite absolute threshold (<= 0: off), ignored in BITE_SCREEN_OFF */
-  int64_t buffer_bytes; /* bite_build_jk: cap (bytes, >= 0) on the per-chunk accumulation buffers alive at a
-                           time; at least one is always allowed; bite_coulomb_4c_hessian: cap on its derivative
+  int64_t buffer_bytes; /* bite_build_jk, bite_coulomb_4c_deriv_jk: cap (bytes, >= 0) on the per-chunk
+                           accumulation buffers alive at a time; at least one is always allowed;
+                           bite_coulomb_4c_hessian: cap on its derivative
                            pair views (built in phases over blocks of ket tiles if all do not fit; one tile and
-                           one bra pair always allowed); results do not depend on it */
+                           one bra pair always allowed); results do not depend on it;
+                           bite_coulomb_3c_deriv_atoms_mo / _half: cap on the work buffers (not the RSS: one atom's
+                           output block, <= 256 MiB of pair data and scratch come on top; a cap below one block is
+                           exceeded by it); results depend on it at rounding level (~1e-14), bit-identical only
+                           across thread counts; 2 GiB recommended there */
 } bite_exec_options;
 
 /* nthreads = 0, omega = 0, screening = BITE_SCREEN_RIGOROUS, threshold = 1e-14,
  * buffer_bytes = 4 GiB (= what NULL means) */
 BITE_API int bite_exec_options_init(bite_exec_options* opts);
+
+/* Cap (bytes, >= 0; 0: none, the default) on the per-thread scratch of one call summed over its threads
+ * (bite::ExecOptions::workspace_bytes_max, docs/guide.md section 11.2) for the C calls made afterwards ON THE CALLING
+ * THREAD (thread-local; bite_exec_options is unchanged, so its layout and size stay as before). The covered drivers
+ * (bite_workspace_bytes) then run on fewer threads to stay within it and return BITE_ERR_OUT_OF_MEMORY, before any
+ * work and without touching the output, if one thread does not fit. A bite_fitter takes the cap in force at its
+ * creation. Negative: BITE_ERR_INVALID_ARGUMENT (the cap is left unchanged). */
+BITE_API int bite_set_workspace_bytes_max(int64_t bytes);
+BITE_API int bite_get_workspace_bytes_max(int64_t* bytes);
+
+/* Estimate (bytes) of the per-thread scratch of an entry point summed over the threads of opts (bite::workspace_bytes,
+ * bite/drivers.hpp; nthreads = 1: one thread). aux: required for BITE_WORKLOAD_THREE_CENTER and _CONTRACT_THREE_CENTER,
+ * optional for the engines, else ignored (may be NULL). ndens: densities / vectors (BUILD_JK, CONTRACT_THREE_CENTER;
+ * values < 1 count as 1); deriv: AO_VALUES order 0..4; gradient: POINT_POTENTIAL with the gradient driver (non-zero);
+ * nmo: MO_ERI columns nmo1..nmo4 (4 values; NULL elsewhere). aux is also required for B_TENSOR_Q_SLICE. */
+typedef enum bite_workload {
+  BITE_WORKLOAD_ENGINE = 0,
+  BITE_WORKLOAD_DERIV_ENGINE = 1,
+  BITE_WORKLOAD_BUILD_JK = 2,
+  BITE_WORKLOAD_THREE_CENTER = 3,
+  BITE_WORKLOAD_CONTRACT_THREE_CENTER = 4,
+  BITE_WORKLOAD_COULOMB_4C_HESSIAN = 5,
+  BITE_WORKLOAD_POINT_POTENTIAL = 6,
+  BITE_WORKLOAD_AO_VALUES = 7,
+  BITE_WORKLOAD_MO_ERI = 8,
+  BITE_WORKLOAD_B_TENSOR_Q_SLICE = 9 /* THREE_CENTER for the Q-slice bite_fitter B tensor (WorkspaceArgs::q_slice) */
+} bite_workload;
+BITE_API int bite_workspace_bytes(int workload, const bite_basis* orb, const bite_basis* aux,
+                                  const bite_exec_options* opts, int64_t ndens, int deriv, int gradient,
+                                  const int64_t* nmo, int64_t* bytes);
+
+/* The same estimate for the per-atom derivative drivers (BITE #45, #49, #51), the general Hessians (#50) and
+ * multipole_hessian, which the cap of bite_set_workspace_bytes_max also covers (docs/guide.md section 11.2). The
+ * estimate counts the per-thread scratch for every thread of opts plus the call's fixed buffers once.
+ *   NUCLEAR_DERIV_ATOMS   bite_nuclear_deriv_atoms, bite_pnucp_deriv_atoms, bite_pnucp_gradient, bite_multipole_deriv_atoms
+ *                         (natoms listed atoms, order = multipole order 0..4)
+ *   COULOMB_DERIV_ATOMS   bite_coulomb_3c_deriv_atoms_density / _coefficients (aux, ndens densities or vectors, natoms);
+ *                         aux NULL: bite_coulomb_2c_deriv_atoms with orb as the auxiliary basis
+ *   COULOMB_DERIV_ATOMS_MO  bite_coulomb_3c_deriv_atoms_mo / _half (aux, natoms, nmo = {nmo1, nmo2}; _half: nmo1 = 0)
+ *   COULOMB_4C_DERIV_JK   bite_coulomb_4c_deriv_jk (ndens, natoms)
+ *   HESSIAN_GENERAL       bite_coulomb_3c_hessian_general / _lowrank (aux, ndens = rank, natoms = natom); aux NULL:
+ *                         bite_coulomb_2c_hessian_general with orb as the auxiliary basis
+ *   MULTIPOLE_HESSIAN     bite_multipole_hessian (natoms = natom, order)
+ * Values below 1 of ndens and natoms count as 1; nmo: 2 values, only for COULOMB_DERIV_ATOMS_MO (else NULL). */
+typedef enum bite_workload_atoms {
+  BITE_WORKLOAD_NUCLEAR_DERIV_ATOMS = 10,
+  BITE_WORKLOAD_COULOMB_DERIV_ATOMS = 11,
+  BITE_WORKLOAD_COULOMB_DERIV_ATOMS_MO = 12,
+  BITE_WORKLOAD_COULOMB_4C_DERIV_JK = 13,
+  BITE_WORKLOAD_HESSIAN_GENERAL = 14,
+  BITE_WORKLOAD_MULTIPOLE_HESSIAN = 15
+} bite_workload_atoms;
+BITE_API int bite_workspace_bytes_atoms(int workload, const bite_basis* orb, const bite_basis* aux,
+                                        const bite_exec_options* opts, int64_t ndens, int64_t natoms, int order,
+                                        const int64_t* nmo, int64_t* bytes);
 
 /* ---- basis ------------------------------------------------------------------------------- */
 /* Creates a basis from flat arrays (all copied):
@@ -203,9 +266,10 @@ BITE_API int bite_pnucp(const bite_basis* basis, int64_t ncharge, const double* 
                        double* out, int64_t nout, const bite_exec_options* opts);
 
 /* ---- basis functions and potentials on grid points ------------------------------------------- */
-/* Points are xyz[3*npts], in bohr. AO output is [component][point][function] with 1, 4, 10 or 20
- * components for deriv 0, 1, 2 or 3 (value, x/y/z, then xx/xy/xz/yy/yz/zz, then
- * xxx/xxy/xxz/xyy/xyz/xzz/yyy/yyz/yzz/zzz). The subset form packs
+/* Points are xyz[3*npts], in bohr. AO output is [component][point][function] with 1, 4, 10, 20 or 35
+ * components for deriv 0, 1, 2, 3 or 4 (value, x/y/z, then xx/xy/xz/yy/yz/zz, then
+ * xxx/xxy/xxz/xyy/xyz/xzz/yyy/yyz/yzz/zzz, then xxxx/xxxy/xxxz/xxyy/xxyz/xxzz/xyyy/xyyz/xyzz/xzzz/
+ * yyyy/yyyz/yyzz/yzzz/zzzz; as bite/grid.hpp). The subset form packs
  * columns in the order of shells[nshell]; repeats are allowed. The AO drivers are serial. */
 BITE_API int bite_ao_values(const bite_basis* basis, int64_t npts, const double* xyz, int deriv,
                             double* out, int64_t nout, const bite_exec_options* opts);
@@ -230,6 +294,13 @@ BITE_API int bite_contract_point_potential_hessian(const bite_basis* basis, int6
 BITE_API int bite_contract_point_potential(const bite_basis* basis, int64_t npts, const double* xyz,
                                           const double* F, int64_t nF, double* G, int64_t nG,
                                           const bite_exec_options* opts);
+/* ndens densities in one call (bite::contract_point_potential with ndens, issue #46): F and G hold ndens
+ * [point][mu] matrices one after another (nF = ndens*npts*nbf exactly, nG >= ndens*npts*nbf); the potential
+ * integrals are evaluated once for all densities. A (pair, point) is skipped only if it would be skipped for every
+ * density, so each G_s keeps the error bound of bite_contract_point_potential; ndens = 1 gives its bits. */
+BITE_API int bite_contract_point_potential_multi(const bite_basis* basis, int64_t npts, const double* xyz,
+                                                int64_t ndens, const double* F, int64_t nF, double* G, int64_t nG,
+                                                const bite_exec_options* opts);
 
 /* Point-potential plan (bite::PointPotentialPlan): the shell-pair data of bite_point_potential and
  * bite_contract_point_potential, built once per basis for many calls with few points each. The plan copies the
@@ -261,6 +332,10 @@ BITE_API int bite_point_potential_plan_evaluate(const bite_point_potential_plan*
 BITE_API int bite_point_potential_plan_contract(const bite_point_potential_plan* plan, int64_t npts, const double* xyz,
                                                 const double* F, int64_t nF, double* G, int64_t nG,
                                                 const bite_exec_options* opts);
+/* ndens densities [s][point][mu] (nF = ndens*npts*nbf exactly, nG >= that), as bite_contract_point_potential_multi. */
+BITE_API int bite_point_potential_plan_contract_multi(const bite_point_potential_plan* plan, int64_t npts,
+                                                      const double* xyz, int64_t ndens, const double* F, int64_t nF,
+                                                      double* G, int64_t nG, const bite_exec_options* opts);
 
 /* ---- effective core potentials -------------------------------------------------------------- */
 typedef struct bite_ecp_set bite_ecp_set;
@@ -326,6 +401,10 @@ BITE_API int bite_overlap_3c_pairs(const bite_basis* orb, const bite_basis* aux,
  * BITE_ERR_BUFFER_TOO_SMALL is returned and *nwritten holds the REQUIRED number of doubles. */
 BITE_API int bite_engine_create(bite_engine** out, int spherical);
 BITE_API int bite_engine_destroy(bite_engine* engine);
+/* Bytes the engine holds now and a bound of the high-water mark of its scratch (Engine::workspace_bytes /
+ * workspace_peak_bytes);
+ * either pointer may be NULL. */
+BITE_API int bite_engine_workspace_bytes(const bite_engine* e, int64_t* held, int64_t* peak);
 
 BITE_API int bite_engine_overlap(bite_engine* e, const bite_basis* ba, int64_t ia, const bite_basis* bb,
                                      int64_t ib, double* out, int64_t nout, int64_t* nwritten);
@@ -425,6 +504,58 @@ BITE_API int bite_coulomb_3c_hessian(const bite_basis* orb, const int64_t* orb_s
                                          const int64_t* aux_shell_atom, int64_t natom, const double* D, int64_t nD,
                                          const double* c, int64_t nc, double* out, int64_t nout,
                                          const bite_exec_options* opts);
+/* General weights (bite::coulomb_2c_hessian_general / coulomb_3c_hessian_general, BITE #50): nuclear Hessians of
+ * sum_PQ G_PQ (P|Q) (G[naux][naux] row-major, nG = naux^2 exactly) and of sum_mnP Gamma_mn^P (mn|P) (Gamma[nbf][nbf][naux]
+ * row-major, nGamma = nbf^2 naux exactly; e.g. the RI-K term Gamma_mn^P = sum_ij C_mi C_nj d_ij^P); neither need be
+ * symmetric. Layout, shell atoms, natom and omega as bite_coulomb_2c_hessian / bite_coulomb_3c_hessian; the 3c form
+ * screens triples by opts->screening / threshold as the C++ form (NULL opts: rigorous, 1e-14). Shells l <= 8. */
+BITE_API int bite_coulomb_2c_hessian_general(const bite_basis* aux, const int64_t* shell_atom, int64_t natom,
+                                             const double* G, int64_t nG, double* out, int64_t nout,
+                                             const bite_exec_options* opts);
+BITE_API int bite_coulomb_3c_hessian_general(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                             const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                             const double* Gamma, int64_t nGamma, double* out, int64_t nout,
+                                             const bite_exec_options* opts);
+/* Low-rank weights (bite::coulomb_3c_hessian_lowrank): nuclear Hessian of sum_mnP Gamma_mn^P (mn|P) with
+ * Gamma_mn^P = sum_{t<rank} a[m][t] b[n][t] c[P][t]; a, b: nbf x rank (na = nb = nbf rank exactly), c: naux x rank
+ * (nc = naux rank exactly), row-major. The RI-K term: one t per pair i <= j of occupied orbitals (a = C_i, b = C_j,
+ * c = d_ij, doubled for i < j). Cheaper than the dense general form for small rank (rank <= 9: shared R evaluation;
+ * above that the callback route); the result agrees with it to 1e-13 relative. Everything else as
+ * bite_coulomb_3c_hessian_general. rank = 0: zero result. */
+BITE_API int bite_coulomb_3c_hessian_lowrank(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                             const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                             const double* a, int64_t na, const double* b, int64_t nb,
+                                             const double* c, int64_t nc, int64_t rank, double* out, int64_t nout,
+                                             const bite_exec_options* opts);
+/* Callback form of bite_coulomb_3c_hessian_general (bite::Coulomb3cWeights): the caller supplies Gamma_mn^P per
+ * orbital shell pair instead of the dense tensor (Gamma is never stored by bite).
+ *   block(user, ish, jsh, buf): write buf[x][y][P] = Gamma[offset(ish) + x][offset(jsh) + y][P] for every function x
+ *     of orbital shell ish, y of jsh and every auxiliary function P (nfunc(ish) nfunc(jsh) naux doubles, row-major,
+ *     NOT zeroed); return 0 on success, any non-zero value to abort: the call then returns BITE_ERR_INTERNAL with
+ *     "block callback returned <code>" in bite_last_error() and the result array is left UNCHANGED (it is written
+ *     only after every block / bound call has succeeded). The first failure stops new tasks, but threads that are
+ *     already working still call block / bound until their current task ends, so the callbacks must tolerate calls
+ *     after one of them has returned an error.
+ *   bound(user, ish, jsh, &B) (may be NULL): for ish >= jsh set B to an upper bound of |Gamma_mn^P| over m in ish,
+ *     n in jsh (both orders) and every P; with screening a pair whose rigorous bound is below the threshold is
+ *     skipped without calling block. Non-zero return aborts as for block. A bound that is too small breaks the
+ *     error guarantee.
+ *   symmetric: 0 = block is called for (ish, jsh) and (jsh, ish) and the pair enters as Gamma_mn + Gamma_nm (correct
+ *     for every Gamma); non-zero = the CALLER guarantees Gamma_mn^P = Gamma_nm^P for all m, n, P, block is called for
+ *     ish >= jsh only and an off-diagonal block counts twice (wrong results, not detected, otherwise).
+ * THREADING: block and bound are called CONCURRENTLY from several threads (opts->nthreads; for different pairs, the
+ * same pair is never requested twice at once) and must be thread-safe; user is passed through untouched and is
+ * shared by all threads. They run inside bite's parallel region on bite's threads and must not call back into bite
+ * handles of the same call, throw (C++ exceptions or longjmp across the call are undefined behaviour) or exit: report
+ * failure by the return code. Only block / bound are called, before the call returns. Everything else (shell atoms,
+ * natom, out, opts, screening, l <= 8) as bite_coulomb_3c_hessian_general. */
+typedef int (*bite_hessian_block_fn)(void* user, int64_t ish, int64_t jsh, double* buf);
+typedef int (*bite_hessian_bound_fn)(void* user, int64_t ish, int64_t jsh, double* bound);
+BITE_API int bite_coulomb_3c_hessian_general_cb(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                                const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                                bite_hessian_block_fn block, bite_hessian_bound_fn bound,
+                                                int symmetric, void* user, double* out, int64_t nout,
+                                                const bite_exec_options* opts);
 /* Nuclear Hessians of sum W_mn S_mn, sum D_mn T_mn and sum D_mn V_mn (bite/hessians.hpp): layout and symmetry
  * as bite_coulomb_2c_hessian (out[(3A+x)*3natom + 3B+y], nout >= 9*natom^2); shell_atom, natom, W / D and, for
  * the nuclear attraction, ncharge, charge, xyz and charge_atom (NULL: charge k on atom k; -1: fixed charge) as
@@ -449,6 +580,49 @@ BITE_API int bite_nuclear_deriv_atoms(const bite_basis* basis, const int64_t* sh
                                           int64_t ncharge, const double* charge, const double* xyz,
                                           const int64_t* charge_atom, const int64_t* atoms, int64_t natoms_list,
                                           double* out, int64_t nout, const bite_exec_options* opts);
+/* Nuclear Hessians of sum D_mn <m|(x-Ox)^i (y-Oy)^j (z-Oz)^k|n> (bite::multipole_hessian), i+j+k = order (0..4),
+ * components as bite_multipole: out[c][(3A+x)*3natom + 3B+y], ncomp = bite_multipole_ncomp(order) matrices of
+ * 3natom x 3natom, nout >= ncomp*9*natom^2, each exactly symmetric; the origin origin[3] is fixed (only the
+ * functions move), so the row sums are the origin derivative, not zero. shell_atom and natom as
+ * bite_overlap_gradient. omega is not used. Shells must have l <= 8. */
+BITE_API int bite_multipole_hessian(const bite_basis* basis, const int64_t* shell_atom, int64_t natom,
+                                        const double* origin, int order, const double* D, int64_t nD, double* out,
+                                        int64_t nout, const bite_exec_options* opts);
+/* Per-atom multipole derivative matrices (bite::multipole_deriv_atoms): out[k][x][c][mu][nu] =
+ * d<mu|(x-Ox)^i (y-Oy)^j (z-Oz)^k|nu>/dR_{atoms[k],x} (functions of the atom move, origin fixed), row-major,
+ * nout >= 3*ncomp*natoms_list*nbf^2, exactly symmetric in mu, nu. shell_atom and natom as bite_overlap_gradient;
+ * atoms[natoms_list] in [0, natom), any order, repeats allowed. omega is not used. Shells must have l <= 9. */
+BITE_API int bite_multipole_deriv_atoms(const bite_basis* basis, const int64_t* shell_atom, int64_t natom,
+                                            const double* origin, int order, const int64_t* atoms,
+                                            int64_t natoms_list, double* out, int64_t nout,
+                                            const bite_exec_options* opts);
+
+/* Derivatives of the spin-free X2C-1e integral W = sum_x <d_x mu | V_nuc | d_x nu> (bite_pnucp; bite/relativistic.hpp):
+ * bite_pnucp_deriv_atoms: out[k][x][mu][nu] = dW_mn/dR_{atoms[k],x}, arguments, layout, symmetry and checks of
+ * bite_nuclear_deriv_atoms. bite_pnucp_gradient: out[atom][xyz] = sum_mn D_mn dW_mn/dR_{atom,xyz}, arguments and
+ * checks of bite_nuclear_gradient. Functions and charges of an atom move together (charge_atom NULL: charge k on
+ * atom k; -1: fixed). omega is not used. Shells must have l <= 8. */
+BITE_API int bite_pnucp_deriv_atoms(const bite_basis* basis, const int64_t* shell_atom, int64_t natom,
+                                        int64_t ncharge, const double* charge, const double* xyz,
+                                        const int64_t* charge_atom, const int64_t* atoms, int64_t natoms_list,
+                                        double* out, int64_t nout, const bite_exec_options* opts);
+BITE_API int bite_pnucp_gradient(const bite_basis* basis, const int64_t* shell_atom, int64_t natom, int64_t ncharge,
+                                     const double* charge, const double* xyz, const int64_t* charge_atom,
+                                     const double* D, int64_t nD, double* out, int64_t nout,
+                                     const bite_exec_options* opts);
+/* Per-atom derivative J / K matrices (bite::coulomb_4c_deriv_jk) for CPHF right-hand sides:
+ * J[d][k][x][mu][nu] = sum_ls D[d]_ls d(mu nu|la si)/dR_{atoms[k],x}, K[d][k][x][mu][nu] = sum_ls D[d]_ls
+ * d(mu la|nu si)/dR_{atoms[k],x} (all centres of the atom move; D symmetrised), row-major
+ * [ndens][natoms_list][3][nbf][nbf], exactly symmetric in mu, nu. J or K may be NULL (not computed), else nJ / nK
+ * >= ndens*natoms_list*3*nbf^2. shell_atom (NULL: the basis's owners) and natom as bite_coulomb_4c_gradient;
+ * atoms[natoms_list] in [0, natom), any order, repeats allowed. omega and screening (opts) as
+ * bite_coulomb_4c_gradient (rigorous per element: each skipped quartet changes each element by less than the
+ * threshold); buffer_bytes caps the accumulation buffers alive at a time (results do not depend on it).
+ * Shells must have l <= 9. */
+BITE_API int bite_coulomb_4c_deriv_jk(const bite_basis* orb, const int64_t* shell_atom, int64_t natom,
+                                      int64_t ndens, const double* D, int64_t nD, const int64_t* atoms,
+                                      int64_t natoms_list, double* J, int64_t nJ, double* K, int64_t nK,
+                                      const bite_exec_options* opts);
 /* Density-contracted gradient. Da and Db each hold nterm row-major nbf x nbf matrices.
  * cj and ck each hold nterm weights (or NULL with length zero for no contribution).
  * out[atom][xyz]; shell_atom[nshell] or NULL to use the basis's existing owners. */
@@ -478,6 +652,7 @@ BITE_API int bite_coulomb_4c_hessian(const bite_basis* orb, const int64_t* shell
 typedef struct bite_deriv_engine bite_deriv_engine; /* opaque, one per thread */
 BITE_API int bite_deriv_engine_create(bite_deriv_engine** out, int spherical);
 BITE_API int bite_deriv_engine_destroy(bite_deriv_engine* engine);
+BITE_API int bite_deriv_engine_workspace_bytes(const bite_deriv_engine* e, int64_t* held, int64_t* peak);
 BITE_API int bite_deriv_engine_overlap(bite_deriv_engine* e, const bite_basis* ba, int64_t ia,
                                            const bite_basis* bb, int64_t ib, double* out, int64_t nout,
                                            int64_t* nwritten);
@@ -523,6 +698,47 @@ BITE_API int bite_coulomb_3c_deriv_bounds(const bite_basis* orb, const int64_t* 
                                           const bite_basis* aux, double* pair_q, double* pair_qd,
                                           int64_t pair_capacity, double* aux_q, double* aux_qd,
                                           int64_t aux_capacity, const bite_exec_options* opts);
+/* Per-atom contracted RI derivatives (bite::coulomb_3c_deriv_atoms_density / _coefficients, coulomb_2c_deriv_atoms;
+ * total derivative w.r.t. atom atoms[k], every orbital and auxiliary function of the atom moving), row-major, out
+ * overwritten (n = nbf(orb), m = nbf(aux), K = natoms_list):
+ *   density       out[d][k][x][P]      = sum_mn D[d][m][n] d(mn|P)/dR_{atoms[k],x} nout >= ndens*K*3*m, nD = ndens*n*n
+ *   coefficients  out[v][k][x][mu][nu] = sum_P c[v][P] d(mn|P)/dR_{atoms[k],x}   nout >= nvec*K*3*n*n, nc = nvec*m
+ *   2c            out[v][k][x][P]      = sum_Q d(P|Q)/dR_{atoms[k],x} c[v][Q]   nout >= nvec*K*3*m, nc = nvec*m
+ * orb / aux shell atoms and natom as bite_coulomb_3c_gradient (2c: as bite_coulomb_2c_gradient); atoms[natoms_list]
+ * in [0, natom), any order, repeats allowed. omega and screening from opts (3c forms: decided per density / vector,
+ * a triple is skipped for density d (vector v) when its rigorous element bound times the weight sum of d (v) over the
+ * triple is below the threshold, so each result equals that of a call with it alone; 2c: exact). Shells l <= 9. */
+BITE_API int bite_coulomb_3c_deriv_atoms_density(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                                 const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                                 int64_t ndens, const double* D, int64_t nD, const int64_t* atoms,
+                                                 int64_t natoms_list, double* out, int64_t nout,
+                                                 const bite_exec_options* opts);
+BITE_API int bite_coulomb_3c_deriv_atoms_coefficients(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                                      const bite_basis* aux, const int64_t* aux_shell_atom,
+                                                      int64_t natom, int64_t nvec, const double* c, int64_t nc,
+                                                      const int64_t* atoms, int64_t natoms_list, double* out,
+                                                      int64_t nout, const bite_exec_options* opts);
+BITE_API int bite_coulomb_2c_deriv_atoms(const bite_basis* aux, const int64_t* shell_atom, int64_t natom, int64_t nvec,
+                                         const double* c, int64_t nc, const int64_t* atoms, int64_t natoms_list,
+                                         double* out, int64_t nout, const bite_exec_options* opts);
+/* MO-transformed per-atom RI derivatives (bite::coulomb_3c_deriv_atoms_mo / _half; RI-K CPHF and Hessians), total
+ * derivative w.r.t. atoms[k] as above, out overwritten (n = nbf(orb), m = nbf(aux), K = natoms_list):
+ *   mo    out[k][x][p][i][P]  = sum_mn c1[m][p] c2[n][i] d(mn|P)/dR_{atoms[k],x}   nout >= K*3*nmo1*nmo2*m
+ *   half  out[k][x][mu][i][P] = sum_n c2[n][i] d(mu n|P)/dR_{atoms[k],x}          nout >= K*3*n*nmo2*m
+ * c1: n x nmo1 row-major (nc1 = n*nmo1), c2: n x nmo2 (nc2 = n*nmo2). Shell atoms, natom, atoms, omega and screening
+ * as bite_coulomb_3c_deriv_atoms_density (a triple is skipped when its rigorous element bound times the coefficient
+ * weight of its shells is below the threshold); opts->buffer_bytes caps the intermediate blocks. The streamed
+ * (callback) form of the C++ API has no C counterpart: batch the atom list instead. */
+BITE_API int bite_coulomb_3c_deriv_atoms_mo(const bite_basis* orb, const int64_t* orb_shell_atom, const bite_basis* aux,
+                                            const int64_t* aux_shell_atom, int64_t natom, const double* c1, int64_t nmo1,
+                                            int64_t nc1, const double* c2, int64_t nmo2, int64_t nc2,
+                                            const int64_t* atoms, int64_t natoms_list, double* out, int64_t nout,
+                                            const bite_exec_options* opts);
+BITE_API int bite_coulomb_3c_deriv_atoms_half(const bite_basis* orb, const int64_t* orb_shell_atom,
+                                              const bite_basis* aux, const int64_t* aux_shell_atom, int64_t natom,
+                                              const double* c2, int64_t nmo2, int64_t nc2, const int64_t* atoms,
+                                              int64_t natoms_list, double* out, int64_t nout,
+                                              const bite_exec_options* opts);
 /* ===== end of derivatives ===================================================================== */
 
 /* ===== contracted drivers (bite/density_fitting.hpp, bite/fock.hpp) ======================= *

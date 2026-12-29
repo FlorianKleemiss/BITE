@@ -33,8 +33,11 @@ builds `bite.dll`/`libbite.so` instead (section 1.1). Tests and verification: [v
 |---|---|---|
 | `BITE_OPENMP` | `OFF` / `SYSTEM` / `LLVM` / `IOMP`; default `IOMP` on Windows, `SYSTEM` on Linux, `OFF` on macOS; as a subproject `IOMP` when the parent's MKL package found libiomp5 (`MKL_THREADING=intel_thread`) | `SYSTEM`: the compiler's own runtime (`find_package(OpenMP)`; libgomp with GCC, Homebrew `libomp` on macOS with `-DOpenMP_ROOT`). `IOMP`: Intel OpenMP (`libiomp5md`). On Windows consumers need `libiomp5md.dll` next to the executable or on `PATH`; the installed package exports its location as `bite_OPENMP_RUNTIME` (examples copy it after the build). `LLVM`: LLVM `libomp` (with MKL this forces *sequential* MKL, a warning is printed). `OFF`: drivers run serially, `nthreads` is ignored. A process must contain only one OpenMP runtime; do not mix `libiomp5md` and `libomp`/`vcomp` in one program. |
 | `BITE_BLAS` | `NONE` / `MKL` / `ACCELERATE` / `OPENBLAS`; default `MKL` on Windows, `ACCELERATE` on macOS, else `NONE`; as a subproject `MKL` when the parent has a `MKL::MKL` target | Selects the backend for Cholesky, eigen-decomposition and matrix products. `MKL` links statically, and its CMake package must be available to consumers. `OPENBLAS` needs LP64 CBLAS and LAPACKE. `NONE` uses BITE's built-in routines. |
-| `BITE_ARCH` | `portable` / `x86-64-v3` / `native`; default `x86-64-v3` on x86-64, else `portable` | `x86-64-v3` needs AVX2 + FMA (Haswell/Zen or newer): the binary will not run on older CPUs. `portable`: no `-march`. `native`: this machine only. No `-ffast-math`, and `-ffp-contract=off` everywhere. |
+| `BITE_ARCH` | `portable` / `x86-64-v2` / `x86-64-v3` / `x86-64-v4` / `native`; default `portable` on every platform (changed from `x86-64-v3` by issue #52) | `portable`: no `-march`; BITE is compiled with the flags your build or parent project sets, so a parent's ISA choice is respected. `x86-64-v3` (opt-in) needs AVX2 + FMA (Haswell/Zen or newer); with clang a `portable` build gets the same kernel speed on such CPUs through `BITE_AVX2_DISPATCH` (next rows), with GCC and MSVC `portable` means SSE2 only. `x86-64-v2`: SSE4.2 + POPCNT, `x86-64-v4`: AVX-512 F/BW/CD/DQ/VL on top of v3. A library compiled for any ISA extension of `src/core/cpu_isa_table.txt` (SSE3 to SSE4.2, POPCNT, AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE, AVX-512 and its sub-extensions, GFNI, VAES, VPCLMULQDQ, ADX, SHA, ... from this option or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) checks CPU and OS support when it is loaded, before `main` (constructor in `src/core/cpu_guard.cpp`, plain C compiled without AVX): on a mismatch it prints one line naming the missing features and the build's `BITE_ARCH`, then `abort()`s, instead of a later SIGILL; `bite::cpu_supported()` / `bite_cpu_supported()` report the result. `native`: this machine only. No `-ffast-math`, and `-ffp-contract=off` everywhere. |
+| `BITE_AVX2` | `OFF` | Default portable; pass `-DBITE_AVX2=ON` for AVX2 + FMA speed (recommended for DUSK builds on modern x86); with clang the portable build already selects AVX2 kernels at run time (`BITE_AVX2_DISPATCH`, below). `ON` builds the same code as `BITE_ARCH=x86-64-v3` (the old spelling `-DBITE_ARCH=x86-64-v3` keeps working). Interaction with `BITE_ARCH`: unset or `portable` becomes `x86-64-v3`; an explicit `x86-64-v3`, `x86-64-v4` or `native` is kept; `x86-64` or `x86-64-v2` (no AVX2) is a `FATAL_ERROR`. The run-time dispatch copies are not built (the kernels are AVX2 code already). Configure-time check, only when `ON`: (a) the compiler accepts the flags (`-march=x86-64-v3`, `/arch:AVX2` with MSVC); (b) the build machine has AVX2 + FMA and OS YMM support (`try_run` of a small cpuid + xgetbv program, skipped with a STATUS message when cross-compiling): if not, a WARNING says the library will not run on this machine and configuration continues, because building for another machine is legitimate. One STATUS line sums it up (`BITE: AVX2 requested; compiler OK (...); host CPU has AVX2+FMA; BITE_ARCH=x86-64-v3`). With `OFF` there is no check. The load-time guard stays: a `BITE_AVX2` build on a CPU without AVX2 aborts at load with its message. x86 only (an ARM target is an error). |
+| `BITE_AVX2_STRICT` | `OFF` | With `BITE_AVX2=ON`: a build machine without AVX2 + FMA is a `FATAL_ERROR` instead of a warning. |
 | `BITE_AVX512_DISPATCH` | `ON` | x86-64 with clang or GCC: kernels that gain from AVX-512 (`StoredJK::contract`) also get an AVX-512 copy (x86-64-v4, 256-bit vectors), chosen at run time when the CPU has AVX-512 F/CD/BW/DQ/VL; same results bit for bit. No effect when `BITE_ARCH=native` already targets AVX-512, on other CPUs and with MSVC. `OFF`: no AVX-512 code in the library. |
+| `BITE_AVX2_DISPATCH` | `ON` | x86-64 with clang, `BITE_ARCH=portable` and build flags without AVX2 + FMA: the hot integral kernels (Boys, Hermite recursions, two-, three- and four-centre Coulomb incl. the J engine, three-centre overlap, Coulomb derivatives, overlap / kinetic, ECP, point potentials incl. COSX, `StoredJK` contraction and, with `BITE_BLAS=NONE`, the built-in linear algebra) are compiled a second time for AVX2 + FMA and chosen at run time (CPUID and XCR0, once per process). A portable library then runs these kernels at x86-64-v3 speed on CPUs that have AVX2 + FMA (measured 0.99 of the x86-64-v3 time against 1.49 without the dispatch, docs/benchmarks.md) and still runs on older ones. On such CPUs the results are bit-identical to an `x86-64-v3` build; elsewhere, and with the environment variable `BITE_ISA=baseline` (read once, at the first kernel call; values `auto` / `avx2` / `1` / `on` = the default choice, `baseline` / `sse2` / `0` / `off` = the SSE2 kernels, case and surrounding blanks ignored, any other value prints one warning on stderr and selects the SSE2 kernels), the SSE2 kernels run, whose results differ in the last digits (more after the density-fitting solve, whose metric is ill-conditioned: `docs/implementation.md`, build section). The library grows by about 3 MB of code. No effect (and no extra code) for `x86-64-v3` / `native` or a parent's `-mavx2 -mfma`, which are AVX2 code already; not available with MSVC, clang-cl and GCC. `OFF`: SSE2 kernels only. |
 | `BITE_BUILD_SHARED` | `OFF` (`BUILD_SHARED_LIBS` if set) | shared library, see section 1.1. |
 | `BITE_BUILD_TESTS` | `ON` (`OFF` as a subproject) | unit, property, golden and (if available) libcint-reference tests, plus the `install.consumer` test that installs the tree and builds + runs the C and C++ examples (and the Fortran one, when the C++ compiler is GCC or Intel and CMake finds a Fortran compiler; it links with the C++ compiler, so the two must share a toolchain) against it. |
 | `BITE_BUILD_BENCH` | `OFF` | `bite_bench` (compares against libcint); run it with `tools\run_bench.ps1`, results in [benchmarks.md](benchmarks.md). |
@@ -106,7 +109,9 @@ inherits is C++20, the include directories and the OpenMP compile flag.
   `opts = NULL` means the defaults (all threads, `omega = 0`, rigorous screening, threshold 1e-14); to change
   something call `bite_exec_options_init(&o)` and set `o.nthreads`, `o.omega`, `o.screening`, `o.threshold`,
   `o.buffer_bytes` (= `ExecOptions::buffer_bytes`: cap on the accumulation buffers of `bite_build_jk` and on the
-  derivative pair views of `bite_coulomb_4c_hessian`, default 4 GiB, must be >= 0). Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
+  derivative pair views of `bite_coulomb_4c_hessian`, default 4 GiB, must be >= 0). The cap on the per-thread
+  scratch of a call (section 11.2) is not a field: `bite_set_workspace_bytes_max(bytes)` sets it for the later
+  calls of the calling thread (0 = none, the default; `bite_get_workspace_bytes_max(&bytes)` reads it back), so the layout of `bite_exec_options` stays fixed. Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
   Shell-block engine functions have no options and take a plain `omega` where they have one.
 * **Lengths.** Outputs carry their capacity in doubles (`nout`, `nJ`, `nc`, ...): too small gives
   `BITE_ERR_BUFFER_TOO_SMALL`, nothing is written, and `out = NULL, nout = 0` is a size query. Inputs whose
@@ -122,7 +127,8 @@ inherits is C++20, the include directories and the OpenMP compile flag.
 * **Reusable objects.** `bite_fitter_*` (`DensityFitter`), `bite_stored_jk_*` (`StoredJK`) and
   `bite_point_potential_plan_*` (`PointPotentialPlan`, section 14): create once, call many times, destroy.
   The plan has `create(&plan, basis, opts)` (only `opts->nthreads` is used), `evaluate` (as
-  `bite_point_potential`), `contract` (as `bite_contract_point_potential`), `nbf`, `memory_bytes` and `destroy`;
+  `bite_point_potential`), `contract` (as `bite_contract_point_potential`), `contract_multi` (several densities in
+  one call, as `bite_contract_point_potential_multi`, section 14), `nbf`, `memory_bytes` and `destroy`;
   it copies the basis, takes `omega` and screening per call and gives the same bits as the calls with the basis.
   `bite_point_potential_plan_create_with_budget(&plan, basis, budget_bytes, opts)` caps the bytes of the pair
   data (see section 14); `create` keeps all of them. There is no gradient data (no C entry for
@@ -153,13 +159,19 @@ p shells ordered (y, z, x), contraction index slowest.
     p.coefficients = {0.6, 0.5,   // contracted function 0: coefficients[0*nprim + p]
                       0.2, 0.9};  // contracted function 1: coefficients[1*nprim + p]
     p.ncontr = 2;
-    // ... a second shell s ...
+    bite::Shell s;  // s shell, 1 primitive, 1 function, at z = 1.5 bohr
+    s.l = 0;
+    s.center = {0.0, 0.0, 1.5};
+    s.exponents = {0.8};
+    s.coefficients = {1.0};
     const bite::Basis b({p, s}, bite::Angular::Spherical);  // Normalization::Unit
+    const std::vector<double> S = bite::overlap(b);          // 7 x 7
+    std::printf("nbf = %zu, S[x1,x0] = %.12f, S[x1,y0] = %.1f\n", b.nbf(), S[5 * 7 + 2], S[5 * 7 + 0]);
 ```
 
 With `s` an s shell at z = 1.5 bohr this gives `nshell = 2`, `nbf = 7` (p: 2 x 3, s: 1), `offset(1) = 6`.
 Function `k = 1`, component `x` of shell 0 has index `0 + 1*3 + 2 = 5`; its self-overlap is 1 (`Unit`),
-its overlap with `x`, `k = 0` is 0.933131384419, with `y`, `k = 0` it is 0 (printed by the snippet).
+its overlap with `x`, `k = 0` is 0.933131384419, with `y`, `k = 0` it is 0 (printed by the snippet; the snippet is compiled and run by ctest `docs.examples_compile`).
 C: `bite_basis_create(&h, nshell, l, centers, nprim, ncontr, exponents, nexponents, coefficients, ncoefficients,
 spherical, normalization)` with flat arrays (`centers[3*i..]`, exponents of shell 0, then shell 1, ...; per shell
 `ncontr*nprim` coefficients, contraction-major; the two lengths are checked against the sums) -
@@ -275,7 +287,7 @@ definitions: conventions sections 4 and 5.
 | `DensityFitter(aux, FitOptions)` | factorises `M` once; `fit(orb, D, &results)`, `solve(...)`, `coulomb_matrix(...)` |
 | `fit_density(orb, aux, D, opt)` | one-shot fit |
 | `coulomb_matrix_ri(orb, aux, D)` | RI-J with the Coulomb-metric fit |
-| `build_jk(orb, D, want_j, want_k)` | `J`, `K` from four-centre integrals, integral-direct, 8-fold symmetric |
+| `build_jk(orb, D, want_j, want_k)` | `J`, `K` from four-centre integrals, integral-direct, 8-fold symmetric; many densities (e.g. CPHF right-hand sides) belong in ONE call: each quartet is computed once for all (69 densities: 0.07 of the time of 69 calls, `fock.hpp`) |
 | `function_integrals(basis)` | `int chi_mu d^3r` |
 
 `FitOptions`: `metric` (`Coulomb`: default; `Overlap`), `exec` (threads, `omega`, screening),
@@ -291,17 +303,16 @@ The workflow below is `examples/df_fit/main.cpp` (core-Hamiltonian density of wa
 5 doubly occupied orbitals; `N = Tr(DS) = 10`; def2-universal-jkfit, `naux = 113`):
 
 ```cpp
+    using Mat = std::vector<double>;  // row-major n x n
     const bite::JKResult jk = bite::build_jk(orb, D, /*want_j=*/true, /*want_k=*/false);
-    const double rho_rho = dot(D, jk.J);  // (rho|rho) = Tr(D J[D])
-    ...
-      bite::FitOptions opt;  // metric Coulomb, omega 0, rigorous screening 1e-14
-      opt.conserve_charge = conserve;
-      const bite::DensityFitter fitter(aux, opt);
-      std::vector<bite::FitResult> res;
-      const std::vector<double> c = fitter.fit(orb, D, &res);  // c[P], naux values for one density
-      const bite::FitResult& r = res[0];
-      const double err2 = r.error_norm(rho_rho);  // ||rho - rho_fit||^2 in the Coulomb metric
-    ...
+    const double rho_rho = dot(D, jk.J);  // (rho|rho) = Tr(D J[D]); dot = sum of elementwise products
+    bite::FitOptions opt;  // metric Coulomb, omega 0, rigorous screening 1e-14
+    opt.conserve_charge = conserve;
+    const bite::DensityFitter fitter(aux, opt);
+    std::vector<bite::FitResult> res;
+    const std::vector<double> c = fitter.fit(orb, D, &res);  // c[P], naux values for one density
+    const bite::FitResult& r = res[0];
+    const double err2 = r.error_norm(rho_rho);  // ||rho - rho_fit||^2 in the Coulomb metric
     const Mat J_ri2 = bite::coulomb_matrix_ri(orb, aux, D);  // one-shot: plain Coulomb fit
 ```
 
@@ -372,7 +383,14 @@ unscreened ones. One-electron drivers never screen. The 3c/4c derivative drivers
 element by at most `nfunc * threshold * max(1, w)`. Measured deviations at the default threshold relative
 to `max|result|` (water, benzene, decane, Fe(CO)5, water dimer at 10 A, SVP/TZVP + jkfit): Coulomb
 contraction <= 3e-15, three-centre overlap <= 2.2e-14, `J`/`K` <= 1e-15; at `1e-12` / `1e-9` the absolute
-error stays below 5e-12 / 6e-9 (`gamma`) and 8e-13 / 8e-10 (`J`, `K`).
+error stays below 5e-12 / 6e-9 (`gamma`) and 8e-13 / 8e-10 (`J`, `K`). In `build_jk` the weight of `J` and that of `K` are tested
+separately: for a single density (`ndens` = 1) a quartet only `J` needs (`J` alone, or a `K` weight below the
+threshold) goes through the J-engine (Hermite densities, no AO integral block; `J` equal to rounding, 1.4-1.7 times
+faster `J`-only builds; with two or more densities the AO path is faster and is always used). With both requested
+this happens only when such quartets are at least 30 % of the estimated work (extended molecules, e.g.
+polyglycine-15: J + K 1.18 times faster; decided from the problem alone, the same on every thread count); then `K`
+receives only the quartets whose `K` weight passes, so it equals a `K`-only call up to rounding (a difference inside
+the bound above). Otherwise J + K runs exactly as before 2026-12-25.
 
 **Switching off:** `opt.screening = bite::Screening::off();` (or `enabled = false` or `threshold = 0`;
 C: `screening = BITE_SCREEN_OFF`). Every unique shell tuple is then computed. On the water example the
@@ -413,15 +431,22 @@ Library threads are OpenMP threads (`BITE_OPENMP` != `OFF`).
   the order in which partial sums are folded do not depend on the thread count, so these are bit-identical
   too. `DensityFitter` factorises the metric and builds the inverse root in fixed tiles (one BLAS thread per
   tile, the tiles depend on naux only), so the B tensor and the fit coefficients are bit-identical for every
-  thread count on the Cholesky path. The eigen path of an ill-conditioned metric uses MKL `dsyevd`, which
-  may vary in the last bits when the MKL thread count changes. Use `DensityFitter(aux, opts, 1)` or
+  thread count on the Cholesky path; so are the condition estimate and with it the Auto choice of the
+  solver. The eigen path of an ill-conditioned metric uses MKL `dsyevd`, which
+  may vary in the last bits when the MKL thread count changes (without BLAS the built-in eigen-decomposition
+  is bit-identical for every thread count). Use `DensityFitter(aux, opts, 1)` or
   `bite_fitter_create_with_metric_threads(&fitter, aux, &opts, 1)` to run it on one MKL thread while the
   integrals and B-tensor transforms use `opts.exec.nthreads`. Solves
-  run one vector at a time, so batching densities gives the same coefficients.
+  run one vector at a time, so batching densities gives the same coefficients. These bit-identities hold within
+  one build: builds with and without hardware FMA (`BITE_ARCH`) differ in the last bits.
 * **Your OpenMP.** The drivers open their own `omp parallel num_threads(nt)` region. Called from inside
   one of your parallel regions they follow the ordinary OpenMP nesting rules (by default a nested region is
   executed by a single thread), so call them from serial code or pass `nthreads = 1` when you parallelise
-  over geometries or densities yourself. `Engine`/`DerivEngine` do no threading: use one per thread (OpenMP or
+  over geometries or densities yourself. The bits do not depend on the team a call actually gets (nested levels,
+  `omp_set_dynamic(1)` shrinking a team): no driver reads `omp_get_num_threads()`; the work split and every reduction
+  order depend on the problem size only (`tests/unit/test_nested_determinism.cpp`). With `OMP_DYNAMIC=true` the *outer*
+  team can be smaller than you asked for, so index per-call results by loop iteration, not by `omp_get_thread_num()`.
+  `Engine`/`DerivEngine` do no threading: use one per thread (OpenMP or
   `std::thread`, section 4.2).
 * **MKL threads** (`BITE_BLAS=MKL`) are used only by the linear algebra of the density fitter. With
   `nthreads > 0` the library sets MKL's *thread-local* thread count to `nthreads` for the duration of each
@@ -478,7 +503,8 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   `out[(3A+x)*3natom + 3B+y]` = `d^2 E / dR_{A,x} dR_{B,y}` at fixed weights, with the conventions of the gradient
   helpers (total derivatives with respect to atom positions through `Shell::atom`, both triangles of a weight matrix
   used as given), shells `l <= 8`. Every result is exactly symmetric, its row sums over the atoms vanish to rounding
-  when every centre is on an atom, and it is bit-identical for every thread count. No screening (`opt.screening` is
+  when every centre is on an atom (not for `multipole_hessian`, whose origin is fixed), and it is bit-identical for
+  every thread count. No screening (`opt.screening` is
   ignored). Each has a C entry point `bite_<name>_hessian` with the arguments of the matching `bite_<name>_gradient`
   and `nout >= 9 natom^2`. Costs are in units of the matching gradient (`docs/benchmarks.md`, a 5-point finite
   difference needs 12 natom gradients); each is checked against 5-point finite differences of the gradient and
@@ -492,6 +518,18 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     function-function, function-charge and charge-charge blocks. Point charges only (no omega, no finite nucleus,
     as `nuclear_gradient`). The charge-charge block of a charge alone on its atom is `-q_k` times
     `contract_point_potential_hessian(b, C_k, D)`, contact term included. About 1.8 to 2.5 gradients.
+  * `multipole_hessian(b, O, order, D)` = `sum D_{mu nu} d2M^c_{mu nu}/dR_{A x} dR_{B y}` for the multipole
+    integrals `M^c = <mu|(x-Ox)^i (y-Oy)^j (z-Oz)^k|nu>` of `multipole(b, O, order)` (same component order, order
+    0..4; order 1 is the dipole, i.e. the electron part of a uniform electric field perturbation `F . r`). Result
+    `[ncomp][3 natom][3 natom]`, one exactly symmetric Hessian per component. The origin `O` is **fixed**: only the
+    function centres move with their atoms, the operator does not, so the row sums are not zero but the origin
+    derivative, `sum_B H^c[A x][B y] = e_y(c) g^(c - e_y)[A x]` (`e_y(c)` the power of `y` in `c`, `g^(c - e_y)` the
+    gradient of the order - 1 component with one `y` less; dipole: `delta_{c y}` times the overlap gradient of
+    `D`). Its sum over all atoms is `sum D d^2M/dO dO`, zero for order <= 1. One Gauss-Hermite pass per shell pair
+    gives the AA, BB and AB blocks of every component (the balanced forms of `overlap_hessian`). Order 0 equals
+    `overlap_hessian` to rounding. C: `bite_multipole_hessian(basis, shell_atom, natom, origin, order, D, nD, out,
+    nout, opts)`, `nout >= ncomp 9 natom^2`. For the nuclear part of a dipole perturbation (`-Z_A (R_A - O)`, linear
+    in R) there is nothing to differentiate twice.
   * `coulomb_2c_hessian(aux, c, c2)` = `sum_PQ c_P c2_Q d^2(P|Q)` (any `opt.omega`; with `c2 = c` it is
     `c^T M^xy c`, which enters the RI-J Hessian as `-1/2 c^T M^xy c`). About 1.4 gradients.
   * `coulomb_3c_hessian(orb, aux, D, c)` = `sum_mnP D_mn c_P d^2(mn|P)` (the RI-J three-index term at fixed D and
@@ -503,6 +541,43 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     density bound; each skipped triple changes each element by less than the threshold): at the default 1e-14
     about 20 % of the triples of decane and 50 % of eicosane def2-SVP / def2-universal-jkfit. About 1.7 screened
     `coulomb_3c_gradient` calls at 1 thread, 1.9 to 2.0 at 8 threads.
+  * `coulomb_2c_hessian_general(aux, G)` and `coulomb_3c_hessian_general(orb, aux, Gamma)` (BITE #50) =
+    `sum_PQ G_PQ d^2(P|Q)` and `sum_mnP Gamma_mn^P d^2(mn|P)` with general weights (`G[P][Q]`, `Gamma[mu][nu][P]`
+    row-major, neither required symmetric: every ordered pair counts), for the RI-K terms whose weights do not
+    factorise: `Gamma_mn^P = sum_ij C_mi C_nj d_ij^P` and `G = sum_ij d_ij d_ij^T` are one call each instead of
+    `nocc (nocc + 1) / 2` calls of the factorised functions. `G = c c2^T` gives `coulomb_2c_hessian` bit for bit;
+    `Gamma = D (x) c` gives `coulomb_3c_hessian` to rounding (at most 4.3e-15 relative in the tests). The 3c function
+    also takes a `Coulomb3cWeights` callback instead of the `n^2 naux` tensor: `block(ish, jsh, buf)` fills
+    `buf[x][y][P]` of one orbital shell pair over every `P` (thread-safe, called concurrently for different pairs;
+    by default for both orders of a pair, correct for any `Gamma`; `symmetric = true` is an opt-in that halves the
+    calls to `ish >= jsh` and that the caller must guarantee, `Gamma_mn^P = Gamma_nm^P`: a non-symmetric `Gamma` then
+    gives a wrong result without an error; the dense form reads both orders and assumes nothing), e.g. as one small
+    GEMM from the half-transformed
+    `X[mu][j][P] = sum_i C_mi d_ij^P`; an optional `bound(ish, jsh) >= max |Gamma|` over the pair lets screening skip a
+    pair without calling `block`. Screening as `coulomb_3c_hessian`, the bound taken from the triple's own weight
+    block (rigorous for any `Gamma`). Per orbital shell pair the second-derivative views are built once and per
+    auxiliary shell the weight block is contracted between ket and bra, so one call costs about 6.6 factorised
+    calls: 70 times faster than the `nocc (nocc + 1) / 2 = 465` factorised calls of the RI-K term of
+    (H2O)6 def2-SVP / def2-universal-jkfit at 8 threads (70 at 1 thread; `docs/benchmarks.md`). C (dense form):
+    `bite_coulomb_2c_hessian_general(aux, shell_atom, natom, G, nG, ...)`,
+    `bite_coulomb_3c_hessian_general(orb, orb_shell_atom, aux, aux_shell_atom, natom, Gamma, nGamma, ...)`; the
+    callback form through a C function pointer: `bite_coulomb_3c_hessian_general_cb(..., block, bound, symmetric, user,
+    ...)` with `int block(void* user, int64_t ish, int64_t jsh, double* buf)` (0 = success; any other value aborts the
+    call with `BITE_ERR_INTERNAL` and "block callback returned N" in `bite_last_error()`, the result array is left
+    unchanged), an optional `int bound(void* user, int64_t ish, int64_t jsh, double* bound)` and the `symmetric` flag
+    of `Coulomb3cWeights`. `block` and `bound` are called concurrently from bite's threads for different pairs and
+    must be thread-safe; they must not throw or longjmp across the call (undefined behaviour) nor call bite handles of
+    the same call.
+  * `coulomb_3c_hessian_lowrank(orb, aux, a, b, c, rank)` (BITE #50 follow-up) = the same sum for weights in factor
+    form `Gamma_mn^P = sum_{t < rank} a[m][t] b[n][t] c[P][t]` (`a`, `b`: `nbf x rank`, `c`: `naux x rank`, row-major).
+    The RI-K term has one `t` per pair `i <= j` of occupied orbitals (`a_t = C_i`, `b_t = C_j`, `c_t = d_ij`, doubled
+    for `i < j`; the Hessian only sees `a b^T + b a^T`), rank `nocc (nocc + 1) / 2`. The route is a function of the
+    rank only (never of the data or the thread count): rank 1 one `coulomb_3c_hessian` call; rank 2..9 the factorised
+    driver with the rank loop inside (per auxiliary shell one kernel call shares the R evaluation of all ranks);
+    rank >= 10 `coulomb_3c_hessian_general` with a callback building the pair block from the factors (no `n^2 naux`
+    tensor). Equal to the dense general call to <= 1e-13 relative (screening off), bit-identical for every thread
+    count; never slower than the better of the dense general call and the `rank` factorised calls (measured, below
+    in `docs/benchmarks.md`). C: `bite_coulomb_3c_hessian_lowrank(..., a, na, b, nb, c, nc, rank, ...)`.
   * `coulomb_4c_hessian(orb, nterm, Da, Db, cj, ck)` = the exact four-centre J/K term
     `sum_t sum_{mn kl} W^t_{mnkl} d^2(mn|kl)` with the densities, weights, symmetry and omega of
     `coulomb_4c_gradient` (J only: `ck = nullptr` or zeros; K only: `cj`; RHF: one term, `Da = Db = D`,
@@ -542,6 +617,97 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
   unscreened `ecp_gradient`. C: `bite_ecp_deriv_atoms` (arguments of `bite_ecp_gradient` without `D`, plus
   `atoms[natoms_list]`).
 
+  `multipole_deriv_atoms(b, O, order, atoms)` is the same for the multipole integrals of `multipole(b, O, order)`:
+  `out[k][x][c][mu][nu] = dM^c_{mu nu}/dR_{atoms[k], x}` (`[atoms.size()][3][ncomp][nbf][nbf]`, derivative direction
+  before the component as in `multipole_deriv`), the functions of the atom moving and the origin `O` fixed. Each
+  matrix is exactly symmetric; `sum D out[k][x][c]` is the gradient of `sum D M^c`, and the sum over every atom is
+  the origin term `-dM^c/dO_x = e_x(c) M^(c - e_x)` (dipole: `delta_{c x} S`), to 7e-14 in the tests. The same list,
+  batching and reproducibility rules; differentiated shells `l <= 9`, order 0..4. C: `bite_multipole_deriv_atoms(basis,
+  shell_atom, natom, origin, order, atoms, natoms_list, out, nout, opts)`, `nout >= 3 ncomp natoms_list nbf^2`.
+  With the dipole of a field perturbation the CPHF right-hand side needs `-F . out[k][x]` (sign of your
+  perturbation term) next to the other derivative matrices; `multipole_hessian` is the second-derivative partner.
+
+  `pnucp_deriv_atoms(b, q, qatom, atoms)` and `pnucp_gradient(b, q, D, qatom)` (`relativistic.hpp`, BITE #45) are the
+  same two forms for the spin-free X2C-1e integral `W = sum_x <d_x mu| V |d_x nu>` of `pnucp`: the per-atom matrices
+  `out[k][x][mu][nu] = dW_{mu nu}/dR_{atoms[k], x}` with the arguments, layout, symmetry, list and batching rules of
+  `nuclear_deriv_atoms`, and the density-contracted `out[A][x] = sum D_{mu nu} dW_{mu nu}/dR_{A, x}` with those of
+  `nuclear_gradient` (charge `k` moves with atom `qatom[k]`, so the operator-centre term is included; `-1`: fixed).
+  The sign is that of every bite derivative, `dW/dA = - libcint int1e_ippnucp`. Shells `l <= 8` (the centre
+  derivative needs the `l + 1` shell); point charges only. `dW/dA` comes from the fused `pnucp` kernel's primitive
+  blocks of the shells `l + 1` and `l - 1`, the charge derivative from the same kernel on the Hermite table shifted
+  by one index, `dW/dB` from translational invariance; `pnucp_gradient` contracts `D` into one Hermite vector per
+  primitive pair and forms no block. Checked against 5-point differences of `pnucp` (5.2e-11 relative, l <= 8) and
+  libcint `int1e_ippnucp` plus `int1e_ipprinvp` per charge (1.5e-12; `docs/verification.md`); bit-identical for every
+  thread count. Cost (benzene/def2-TZVP, Slurm, `docs/benchmarks.md`): `pnucp_gradient` costs 3.5 `pnucp` calls
+  at 1 thread and 3.1 at 8, the matrices of all 12 atoms in one call 10.2 and 10.5 (def2-SVP: 3.2 / 2.8 and
+  8.5 / 8.4). Which form an X2C gradient needs: a code that differentiates the decoupling per perturbation, as
+  pyscf's `x2c/sfx2c1e_grad.py` does (DUSK's planned route, its `docs/x2c.md`), takes the per-atom matrices of the
+  decontracted basis (batch the atoms to bound memory, `3 natoms nbf^2` doubles); an adjoint formulation that folds
+  the X2C response into one matrix `G` takes `pnucp_gradient(b, q, G)`. C: `bite_pnucp_deriv_atoms`,
+  `bite_pnucp_gradient` (arguments and checks of `bite_nuclear_deriv_atoms` / `bite_nuclear_gradient`).
+
+  Per-atom contracted RI derivatives (`derivatives.hpp`, BITE #51) replace the dense `3 n^2 naux` tensors of
+  `coulomb_3c_deriv_orb/aux` and the `3 naux^2` tensor of `coulomb_2c_deriv` in RI CPHF right-hand sides and RI
+  Hessians. Each is the total derivative with respect to atom `atoms[k]` (its orbital and auxiliary functions move),
+  contracted over one index:
+  `coulomb_3c_deriv_atoms_density(orb, aux, D, atoms)` gives `out[d][k][x][P] = sum_mn D[d]_mn d(mn|P)/dR_{atoms[k] x}`,
+  `coulomb_3c_deriv_atoms_coefficients(orb, aux, c, atoms)` gives `out[v][k][x][mu][nu] = sum_P c[v]_P d(mn|P)/dR`
+  (exactly symmetric matrices), and `coulomb_2c_deriv_atoms(aux, c, atoms)` gives
+  `out[v][k][x][P] = sum_Q d(P|Q)/dR c[v]_Q`, that is `(M^x c)_P`. Several densities or vectors are stored one
+  after another. `atoms` follows the rules of `nuclear_deriv_atoms`, and `D` need not be symmetric (every ordered pair
+  counts, as in `coulomb_3c_gradient`). With `c = M^-1 gamma[D]` the first-order RI-J fit right-hand side is
+  `density(D) - 2c(c)`, and the `(mn|P)^x c` part of the skeleton derivative Coulomb matrix is `coefficients(c)`.
+  Contracting with the other weight gives `coulomb_3c_gradient` or `coulomb_2c_gradient`. Results are bit-identical
+  for every thread count, and each density, vector and atom gives the same bits as in a call of its own. The 3c forms
+  screen triples by the rigorous bound of `coulomb_3c_deriv_bounds` times the weight sum of each density or vector;
+  the 2c form is exact. Against the dense tensors contracted by plain loops (decane/def2-SVP +
+  def2-universal-jkfit, 8 threads, one density and one vector), the peak memory is 67 MiB against 1.7 GiB, at
+  0.38 of the time. C: `bite_coulomb_3c_deriv_atoms_density`, `bite_coulomb_3c_deriv_atoms_coefficients`,
+  `bite_coulomb_2c_deriv_atoms` (the arguments of `bite_coulomb_3c_gradient` / `bite_coulomb_2c_gradient` with
+  `ndens`/`nvec` and `atoms[natoms_list]`).
+  These three forms cover the RI-J terms. RI exchange (RI-K, also the erfc exchange of range-separated hybrids)
+  contracts one orbital index with MO coefficients and needs the transformed derivatives:
+  `coulomb_3c_deriv_atoms_mo(orb, aux, c1, c2, atoms)` gives
+  `out[k][x][p][i][P] = sum_mn c1_mp c2_ni d(mn|P)/dR_{atoms[k] x}` and
+  `coulomb_3c_deriv_atoms_half(orb, aux, c2, atoms)` gives `out[k][x][mu][i][P] = sum_n c2_ni d(mu n|P)/dR` (c1 = the
+  identity), with `MOCoefficients` as for `mo_eri`. For DUSK's RI Hessian, c1 = all MOs and c2 = the occupied ones give
+  `b^{pi,x}_P = (pi|P)^x` (its first `nocc` rows of p are `(ij|P)^x`); unrestricted: one call per spin. One atom's
+  block is large (all MOs x occupied: 282 MB for decane def2-SVP + jkfit), so an overload streams the blocks to a
+  callback, one list entry at a time and in list order, on the calling thread. `ExecOptions::buffer_bytes` caps the
+  intermediate blocks and the atoms held per batch (default 4 GiB, which these functions fill; 2 GiB is the
+  recommended setting: decane 0.83 of the dense route's time at 1870 MiB; the cap bounds the work buffers, not the
+  RSS, and changes results at the rounding level only; `ExecOptions::workspace_bytes_max` (BITE #44, section 11.2)
+  covers these functions too: under it the blocks and the pair-data phases take what the cap leaves beyond the
+  estimate, so a smaller cap changes the rounding in the same way as a smaller `buffer_bytes`). Atom lists, omega, screening (rigorous: element bound times the coefficient weights of the
+  shells) and the bit-identical results over thread counts follow the forms above. For all atoms of decane, the
+  streamed call takes 0.78 of the time of the dense route (dense tensors, DUSK's transformations and per-atom
+  assembly) at the default cap, which it fills (4.0 GiB peak against 3.6 GiB); with `buffer_bytes` = 512 MiB it takes
+  0.92 of the time at 627 MiB. C: `bite_coulomb_3c_deriv_atoms_mo`, `bite_coulomb_3c_deriv_atoms_half` (pointer form;
+  batch the atom list instead of a callback).
+  `coulomb_4c_deriv_jk(orb, ndens, D, atoms, J, K)` (`hessians.hpp`; vector form `coulomb_4c_deriv_jk(orb, D, atoms,
+  want_j, want_k)` returning a `JKResult`) differentiates `build_jk`: `J[d][k][x][mu][nu] = sum D_{la si}
+  d(mu nu|la si)/dR_{atoms[k], x}` and `K[d][k][x][mu][nu] = sum D_{la si} d(mu la|nu si)/dR_{atoms[k], x}` with the
+  exact four-centre integrals, all centres of the atom moving, the densities fixed and symmetrised
+  (`[ndens][atoms.size()][3][nbf][nbf]`, overwritten, exactly symmetric; `J` or `K` null = not computed). This is the
+  skeleton two-electron part of the derivative Fock matrices of an exact-integral Hessian or CPHF right-hand side:
+  restricted `J[D] - ax/2 K[D]`; unrestricted one call with `D = {Dalpha, Dbeta}`, `J[Dtot] = J[0] + J[1]` and `K` per
+  spin; a range-separated exchange part is a second call with `opt.omega` (`J = nullptr`). Contracted with a second
+  density it is the gradient: `sum D'_mn J[d][k][x]_mn` = `coulomb_4c_gradient(orb, D', D[d], cj = 1)[3 atoms[k] + x]`
+  (`K`: `ck = 1`; 4.4e-15 relative in the tests). Atom lists as for `nuclear_deriv_atoms`; memory `8 ndens
+  atoms.size() 3 nbf^2` bytes per matrix for the output, the same again for one reduction buffer, plus accumulation
+  buffers of that size per chunk in flight, at most `opt.buffer_bytes` of them (default 4 GiB; at least one, then the
+  threads take turns; measured peak about window + 1.26 buffers beside the output; results bit-identical for every
+  thread count and cap). Screening by `opt.screening` is rigorous per element (each skipped quartet changes each
+  element of `J` and `K` by less than the threshold; bound `2 max(Qd Q, Q Qd)` times `2 (S_ab + S_cd)` for `J` and
+  `c (S_ac + S_ad + S_bc + S_bd)` for `K`, `S` block sums of `|D|`, `c = 2` when the bra and ket pairs share a shell,
+  else 1). Per quartet only the centre derivatives that the listed atoms need are computed
+  (translational invariance: two kernel calls for four atoms, one when the bra or ket pair sits on one atom; one
+  single-centre call for many quartets of a one-atom list). alanine/def2-SVP, all 13 atoms, `J` and `K` of one density:
+  1.49 / 1.55 times one `coulomb_4c_gradient` call and 0.47 / 0.49 times DUSK's loop over
+  `DerivEngine::coulomb` blocks at 1 / 8 threads (`benchmarks.md`). C: `bite_coulomb_4c_deriv_jk` (arguments of
+  `bite_coulomb_4c_gradient` for the basis and atoms, `ndens`, `D`, `atoms[natoms_list]`, `J` / `K` or NULL with
+  their capacities).
+
   The RI-J/K Hessians and `ri_jk_deriv` are planned (conventions.md section 6). A one-electron energy Hessian at
   frozen `D` and `W`, and a batch of CPHF right-hand-side matrices:
 
@@ -553,6 +719,18 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     for (std::size_t e = 0; e < H.size(); ++e) H[e] += HV[e];         // ... + Tr(D V)
     const std::vector<int> batch = {0, 1, 2};                         // CPHF rhs: dV/dR of atoms 0-2
     const std::vector<double> dV = bite::nuclear_deriv_atoms(basis, q, {}, batch);  // [3][3][nbf][nbf]
+```
+
+A uniform field `F` adds `F . sum D <mu|r - O|nu>` (electron part, sign of your Hamiltonian) to the energy; its
+Hessian and CPHF matrices at fixed `D`:
+
+```cpp
+    const std::array<double, 3> O = {0.0, 0.0, 0.0};                  // the origin of the dipole operator
+    std::vector<double> H(9 * natom * natom, 0.0);                    // [3 natom][3 natom]
+    const std::vector<double> Hmu = bite::multipole_hessian(basis, O, 1, D);  // [3][3 natom][3 natom]
+    const std::size_t m = 9 * std::size_t(natom) * natom;
+    for (std::size_t e = 0; e < m; ++e) H[e] += F[0] * Hmu[e] + F[1] * Hmu[m + e] + F[2] * Hmu[2 * m + e];
+    const std::vector<double> dmu = bite::multipole_deriv_atoms(basis, O, 1, batch);  // [3 atoms][3 x][3 c][nbf][nbf]
 ```
 
 `examples/gradient/main.cpp` checks `nuclear_gradient + overlap_gradient` for water against central finite
@@ -576,7 +754,8 @@ on negligible blocks. Index formulas: [conventions.md](conventions.md#5-tensor-l
 
 ```cpp
     const auto packed = bite::coulomb_3c_packed(orb, aux);
-    ... packed[bite::packed_pair_index(mu, nu) * naux + P] ...   // mu >= nu; pair = mu(mu+1)/2 + nu
+    const std::size_t mu = 5, nu = 3, P = 10;                     // mu >= nu; pair = mu(mu+1)/2 + nu
+    const double value = packed[bite::packed_pair_index(mu, nu) * naux + P];
     const auto pairs = bite::coulomb_3c_significant_pairs(orb, aux, loose);   // std::vector<bite::ShellPair>{i, j}, i >= j
     std::vector<double> blocks(bite::pair_blocks_size(orb, aux, pairs));
     bite::coulomb_3c_pairs(orb, aux, pairs, blocks.data(), loose);
@@ -601,6 +780,9 @@ block above the screening threshold (all pairs with screening off); `pair_blocks
 | `std::out_of_range` | element not in the `BasisSet` (`make_basis`), unknown `Z` in `element_symbol` |
 | `std::length_error` | a size that cannot be represented: a tensor beyond the addressable size (`coulomb_4c` with nbf > 65535), a dimension or product of dimensions beyond the 32-bit BLAS integer range (`ri_jk_gradient`: nbf x naux, nbf^2, K terms x nbf; `mo_eri`; one shell pair's primitive pairs x Hermite functions), a count beyond `std::vector::max_size()`; thrown before the work starts |
 | `std::bad_alloc` | tensors or workspaces too large |
+
+The full table of bad inputs with their error type, what is accepted and propagates (NaN in value arrays), and what is
+undefined (destroyed handles, arrays shorter than declared) is in `docs/robustness.md`.
 
 A failed driver leaves its output buffer in an unspecified state. Printed examples:
 `bite::Basis: shell 0: exponents must be finite and > 0`; `bite: bases combined in one call must
@@ -659,6 +841,141 @@ thread-safe, but call it while no driver is running (a buffer that a concurrent 
 stays allocated). Per-call buffers (outputs, `build_jk` accumulators and `coulomb_4c_hessian` pair views capped
 by `ExecOptions::buffer_bytes`, the contracted drivers' partial sums) are always freed before a driver returns.
 
+### 11.2 Per-thread scratch: estimate and cap
+
+Besides its output, every thread of a driver call holds scratch: an integral workspace arena (primitive and
+recursion intermediates, kept between calls as in 11.1) and block / row buffers. It does not depend on the
+system size but on the largest shells (l, primitives, contractions) and, for some drivers, on `nbf`, `naux` or the
+number of MOs. Two functions in `drivers.hpp` let a program count it against its own memory limit:
+
+* `bite::workspace_bytes(Workload, orb, opt, args)` (C: `bite_workspace_bytes`, `bite_workload`): an estimate, before
+  the call, of that scratch summed over the threads of `opt` (`opt.nthreads = 1`: one thread). `Workload` names the
+  entry point (`Engine`, `DerivEngine`, `BuildJK`, `ThreeCenter`, `ContractThreeCenter`, `Coulomb4cHessian`,
+  `PointPotential`, `AOValues`, `MoEri`; C: `BITE_WORKLOAD_ENGINE`, `_DERIV_ENGINE`, `_BUILD_JK`, `_THREE_CENTER`,
+  `_CONTRACT_THREE_CENTER`, `_COULOMB_4C_HESSIAN`, `_POINT_POTENTIAL`, `_AO_VALUES`, `_MO_ERI`); `WorkspaceArgs` carries the auxiliary basis, `ndens`, the `ao_values`
+  derivative order, the MO counts and `q_slice` (C: `BITE_WORKLOAD_B_TENSOR_Q_SLICE`) for the Q-slice
+  `DensityFitter::b_tensor_pairs`, whose two batch buffers per thread add 4 x (2^17 + one pair block of `naux`)
+  doubles (each buffer holds up to 2^17 doubles plus one pair block and may double once). It runs the entry point
+  once on one thread for a small basis made of the envelope shells of `orb` (per l the most primitives and the most
+  contractions, on two centres) and records the high-water marks, then adds the parts that grow with `nbf` /
+  `naux` / `nmo`. The first call per basis and options pays for that probe, then it is cached: milliseconds for d
+  shells, about a second for g; with i shells (water cc-pV6Z) about 31 s for `Coulomb4cHessian`,
+  4.5 s for `MoEri` and 2.2 s for `BuildJK`, single-threaded. A program that sets a cap on such bases should
+  compute the estimate once, outside its timed region.
+* `ExecOptions::workspace_bytes_max` (C: `bite_set_workspace_bytes_max`, thread-local): a cap on the same quantity for
+  one call, summed over its threads. 0 (default) is no cap and changes nothing. With a cap, `build_jk`,
+  `coulomb_3c_packed` / `_pairs`, `DensityFitter::b_tensor_*` (and the drivers built on them), `contract_3c_*`
+  with the Coulomb metric, `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`),
+  `mo_eri`, `mo_eri_half` and the drivers of the table below run on at most
+  `floor((cap - fixed part) / one thread's estimate)` threads (results are
+  bit-identical for every thread count, so only the time changes), start every thread they use from fresh
+  scratch (its kept thread state from earlier calls is replaced, since it may carry doubled capacities; the kept
+  states of threads the call does not use stay, see `retained_bytes()` and `release_memory()`), reserve the
+  estimate in one block per thread and keep every thread within `cap / threads`. A cap below one thread's
+  estimate throws `bite::workspace_limit_error` (a `std::bad_alloc`; C: `BITE_ERR_OUT_OF_MEMORY` with the
+  message) before any work and before the output is touched; so does, after its task, a thread that needed more
+  than its share (the estimate was too low: a bug, raise the cap). It is a total, not a per-thread value, because a memory limit is a total and a total can always be met
+  with fewer threads, while one thread's need cannot be cut.
+* `bite::retained_bytes()` (C: `bite_retained_bytes`): what is held between calls now (11.1);
+  `Engine::workspace_bytes()` / `workspace_peak_bytes()` and the `DerivEngine` ones (C: `bite_engine_workspace_bytes`,
+  `bite_deriv_engine_workspace_bytes`): what an engine holds and its high-water mark.
+
+Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
+`coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
+(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffer of `contract_point_potential` with fewer than 48 point blocks (the second pair segments' G rows, blocks x `ndens` x nbf x 128 doubles), which is used only when it fits 64 MiB (larger calls run with one segment, so it never exceeds that). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+
+Drivers that honour `workspace_bytes_max` (`Workload` is the value for `bite::workspace_bytes` / `args`; `shared` is
+counted once in the estimate and taken off the cap before the threads, the rest is per thread):
+
+| entry points | `Workload` (args) | per thread | `shared` (once) | when the cap is tight |
+|---|---|---|---|---|
+| `build_jk`, `coulomb_3c_packed` / `_pairs`, `b_tensor_*`, `contract_3c_*` (Coulomb), `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`), `mo_eri`, `mo_eri_half` | `BuildJK`, `ThreeCenter`, ..., `MoEri` (#44) | probe + `nbf` parts | 0 | fewer threads, then `workspace_limit_error` |
+| `nuclear_deriv_atoms`, `multipole_deriv_atoms`, `pnucp_deriv_atoms`, `pnucp_gradient` (#45) | `NuclearDerivAtoms` (`natoms` listed atoms, `order`) | probe (buffers grow with `natoms`) | 0 | fewer threads, error |
+| `coulomb_3c_deriv_atoms_density` / `_coefficients`, `coulomb_2c_deriv_atoms` (#51) | `CoulombDerivAtoms` (`aux`, `ndens`, `natoms`; no `aux`: the 2c form on `orb`) | probe | pair weights `ndens n^2 / 2` (3c) | fewer threads; the pair-data phases (256 MiB) shrink to what is left (bit-identical); error |
+| `coulomb_3c_deriv_atoms_mo` / `_half` (i51b) | `CoulombDerivAtomsMo` (`aux`, `natoms`, `nmo` = {nmo1, nmo2}, nmo1 = 0 for `_half`) | probe | one auxiliary shell of work blocks R, T1, T2, Y, W | fewer threads; blocks and phases take what is left (like a smaller `buffer_bytes`: rounding-level deviation about 1e-14), sized from the cap and the problem only (see below), so the same cap gives the same bytes at any `nthreads`, `OMP_NUM_THREADS` or core count; error |
+| `coulomb_4c_deriv_jk` (#49) | `Coulomb4cDerivJK` (`ndens`, `natoms`) | probe on four centres | reduction buffer + one accumulation slot (`2 x 2 ndens natoms 3 nbf^2` doubles) + the shell-pair data of all pairs (measured per shell class, decane/def2-SVP about 215 MB) | fewer threads; the accumulation window shrinks to what is left (bit-identical: chunks are folded in order); error |
+| `coulomb_3c_hessian_general` / `_lowrank`, `coulomb_2c_hessian_general` (#50) | `HessianGeneral` (`aux`, `ndens` = rank, `natoms` = natom; no `aux`: the 2c form on `orb`) | probe over every route | chunk accumulators (`<= 128` upper triangles of `3 natom`, at most 128 MiB), transposed c, rank-1 density | fewer threads; error (the chunk plan is fixed: results are bit-identical, so it cannot shrink) |
+| `multipole_hessian` | `MultipoleHessian` (`order`, `natoms` = natom) | probe | the larger of the slot array (`<= 32 MiB`) and the chunk accumulators | fewer threads; error |
+
+```cpp
+bite::ExecOptions opt;
+opt.nthreads = 4;
+bite::WorkspaceArgs args;
+args.natoms = natom;
+args.order = 2;
+const std::size_t mp = bite::workspace_bytes(bite::Workload::MultipoleHessian, orb, opt, args);
+args.ndens = 1;
+const std::size_t jk4 = bite::workspace_bytes(bite::Workload::Coulomb4cDerivJK, orb, opt, args);
+opt.workspace_bytes_max = std::max(mp, jk4);  // the cap the two drivers can run under (fewer threads if it is tight)
+std::printf("multipole_hessian %zu bytes, coulomb_4c_deriv_jk %zu bytes\n", mp, jk4);
+```
+
+The C estimate for these is `bite_workspace_bytes_atoms` (`bite_workload_atoms`). Capped results are byte-identical to
+uncapped ones for every driver of the table except `coulomb_3c_deriv_atoms_mo` / `_half`, where a smaller cap shrinks
+the blocks of their blocked matrix products and so changes the rounding (documented for `buffer_bytes`; the tests allow
+1e-11 of the largest element, measured about 1e-14). Under a cap these drivers set the work buffers of an uncapped
+call (`buffer_bytes`, the 256 MiB pair-data phases) to what the cap leaves beyond the estimate, never above the
+uncapped value, and never below one unit (one auxiliary shell of blocks, one pair, one accumulation slot); the
+estimate counts that minimum, so a cap equal to the estimate runs, slowly. The batch of `_mo` / `_half` (and the other
+batched buffers) is the cap minus the estimate of one thread (`shared + total`), a function of the cap and the problem
+only, never of the thread count, the environment or the core count; the team is then cut to what the cap holds beside
+the batch (`floor((cap - shared - batch) / total)`, at least one thread, which always fits), which does not change
+any bit of these drivers. A cap that cannot hold the batch's minimum and one thread is an error as before. Not counted for these drivers: the
+output, the per-call weights and bound tables of the screening, and one constant: the first call after
+`release_memory()` allocates about 8 to 9 MB of one-time data and pool blocks (measured 8.1 to 9.3 MB, hexane and decane,
+any driver, 1 or 16 threads; not counted, so the cap of a small driver is exceeded by that on a cold start). Measured
+slack over the cap (decane / hexane, cap = estimate): warm calls 1.00 to 1.06; the first call the constant above
+(`coulomb_4c_deriv_jk` decane: 413 MB against 412 MB, the shell-pair data are counted now; before 2.2); the cold
+`_mo` / `_half` 1.3 (decane) to 1.8 (hexane) of a 11 to 29 MB cap. `ao_values` (#48, `deriv` 0..4) is covered with the other `AOValues` calls.
+
+How tight: estimate per thread / measured high-water mark of the busiest thread (issue #44 evaluation, Xeon 8160,
+1, 8 and 16 threads, def2-universal-jkfit, 1000 points, 8 MOs; ranges over the thread counts):
+
+| entry point | water def2-SVP (l 2) | butane def2-TZVP (l 3) | water cc-pVQZ (l 4) | MB per thread (QZ) |
+|---|---|---|---|---|
+| `build_jk` | 1.00 | 1.00 | 1.00-1.05 | 0.83 |
+| `b_tensor_packed` | 1.9-3.4 | 1.24 | 1.24-1.29 | 0.59 |
+| `contract_3c_*` | 1.00 | 1.00-1.01 | 1.00 | 0.24 |
+| `coulomb_4c_hessian` | 1.50 | 1.00 | 1.27 | 1.90 |
+| `point_potential` / `contract_` / `_gradient` | 1.95 / 1.25 / 1.25 | 3.95 / 1.11 / 2.03 | 1.85 / 1.16 / 1.34 | 0.84 / 0.84 / 1.08 |
+| `mo_eri` | 1.13 | 1.06 | 1.09-1.27 | 1.62 |
+| `ao_values` (deriv 1, 3) | 1.00 | 1.00 | 1.00 | 0.04, 0.10 |
+| `Engine` / `DerivEngine` | 1.03 / 1.01 | 1.01 / 1.01 | 1.01 / 1.01 | 0.95 / 5.7 |
+
+The estimate was never below these measurements. It is what a capped call needs, and a capped call (fresh
+scratch, the arena reserved in one block, buffers sized exactly) ran within it in every case tried, including a
+cap of exactly the estimate after uncapped calls. An uncapped call grows its arena and vectors by doubling, so its
+high-water mark can pass the estimate slightly (`build_jk`, water cc-pV6Z, 16 threads: ratio 0.98) and what a
+thread holds can reach about twice the high-water mark. With a cap of a quarter of the uncapped estimate every
+covered driver gave memcmp-identical results on a quarter of the threads, each within its share. The table shows that BITE's own
+scratch is small: a few MB per thread up to g functions; the 0.28 GB DUSK saw for `coulomb_4c_hessian` at 16 threads
+(butane def2-TZVP, `buffer_bytes` 64 MB) is not per-thread scratch but freed pair-view memory that glibc keeps
+mapped (RSS high-water mark +398 MB, against 64 MB of views alive at a time and 19 MB of thread states; +130 MB with
+`MALLOC_MMAP_THRESHOLD_=131072`). Lower `buffer_bytes` bounds the views alive at a time, not what the allocator
+keeps.
+
+### Large outputs: vector versus pointer overloads
+
+The `std::vector<double>`-returning overloads value-initialise their result serially: one thread zero-fills and
+page-faults the whole block before the (parallel) kernel starts, and a `std::vector` cannot skip that. For the dense
+`coulomb_4c` at alanine / def2-TZVP size (nbf ~ 220, 19 GB) that is about three quarters of the call at 16 threads.
+For large outputs (dense `coulomb_4c`, `coulomb_3c`, derivative tensors, point-potential stacks) call the pointer
+overload on caller-allocated memory. `bite::make_buffer(n, nthreads)` returns a `std::unique_ptr<double[]>` that is
+allocated without value-initialisation and zeroed (first touch) by the team; `bite::parallel_zero(p, n, nthreads)` does
+the same for memory you allocated. The results are bit-identical to the vector overloads (memcmp-tested at 1 and 16
+threads); `make_buffer` zeroes, so elements a driver does not write stay zero.
+
+```cpp
+bite::ExecOptions opt;
+opt.nthreads = 2;
+const std::size_t n4 = n * n * n * n;
+std::unique_ptr<double[]> eri = bite::make_buffer(n4, opt.nthreads);  // zeroed by the team, first touch in parallel
+bite::coulomb_4c(orb, eri.get(), opt);
+std::vector<double> more(n4, 1.0);
+bite::parallel_zero(more.data(), more.size(), opt.nthreads);  // the same for memory you allocated
+std::printf("eri[0] = %.6f, zeroed element = %g\n", eri[0], more[n4 - 1]);
+```
+
 ## 12. Accuracy
 
 Integrals are evaluated to double precision (target ~1e-14 absolute at the kernels' own accuracy, see the
@@ -709,13 +1026,14 @@ describe layouts, signs, screening and limits.
 
 | header | functions | computes |
 |---|---|---|
-| `grid.hpp` | `ao_values`, `ao_shell_radii`, `ao_shells_in_block`, `ao_ncomp`, `ao_nbf`, `AOShellPairBounds` | basis functions and their first, second and third derivatives at points (DFT, numerical integration; `deriv = 3` for GGA XC Hessians); `out[comp][point][mu]` with 1, 4, 10 or 20 components for `deriv` 0 to 3 (value; x y z; xx xy xz yy yz zz; xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz, the component order of pyscf `eval_gto`), the output of each order a bit-identical prefix of the next; shell selection and shell-pair product bounds on each grid block. Serial and re-entrant. |
-| `point_potential.hpp` | `point_potential`, `contract_point_potential` | `(mu nu \| 1/\|r - r_g\|)` for grid points `r_g`, as tensor or contracted with `F[g][nu]` (semi-numerical exchange, COSX); `omega` as for every Coulomb class |
+| `grid.hpp` | `ao_values`, `ao_shell_radii`, `ao_shells_in_block`, `ao_ncomp`, `ao_comp`, `ao_nbf`, `AOShellPairBounds` | basis functions and their first to fourth derivatives at points (DFT, numerical integration; `deriv = 3` for GGA XC Hessians, `deriv = 4` for Hessians of Laplacian meta-GGAs); `out[comp][point][mu]` with 1, 4, 10, 20 or 35 components for `deriv` 0 to 4 (value; x y z; xx xy xz yy yz zz; xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz; xxxx xxxy xxxz xxyy xxyz xxzz xyyy xyyz xyzz xzzz yyyy yyyz yyzz yzzz zzzz, the component order of pyscf `eval_gto`; `ao_comp(nx, ny, nz)` gives the index), the output of each order a bit-identical prefix of the next; shell selection and shell-pair product bounds on each grid block. Serial and re-entrant. |
+| `point_potential.hpp` | `point_potential`, `contract_point_potential` | `(mu nu \| 1/\|r - r_g\|)` for grid points `r_g`, as tensor or contracted with `F[g][nu]` (semi-numerical exchange, COSX), also with several `F_s` in one call (see below); `omega` as for every Coulomb class |
 | `point_potential.hpp` | `point_potential_hessian` | Second derivatives with respect to the point coordinates. Output is `[point][xx,xy,xz,yy,yz,zz][mu][nu]`. Contract with the electronic density matrix for the electronic electric-field gradient. For Coulomb the trace is the contact term, -4π times the density at the point, not zero; subtract a third of it from the diagonal for the traceless tensor. The derivative evaluates every shell pair and supports the same `omega` values. |
 | `point_potential.hpp` | `contract_point_potential_hessian` | Electronic electric-field gradient for a single AO density. Output is `[point][xx,xy,xz,yy,yz,zz]`. Projects the density once per shell pair and contracts directly in the Hermite basis. |
-| `point_potential.hpp` | `contract_point_potential_gradient` | Analytic integral contribution to the COSX gradient for two grid-by-AO factors. Returns the basis-centre response by atom and the operator response by point. |
+| `point_potential.hpp` | `contract_point_potential_gradient` | Analytic integral contribution to the COSX gradient for two grid-by-AO factors. Returns the basis-centre response by atom and the operator response by point. Screens by `opt.screening` like `contract_point_potential` (see below). |
 | `point_potential.hpp` | `PointPotentialPlan` | The shell-pair data of `point_potential`, `contract_point_potential` and `contract_point_potential_gradient`, built once per basis for many calls with few points each (see below). Overloads taking the plan instead of the basis give bit-identical results. |
 | `relativistic.hpp` | `pnucp` | `sum_x <d_x mu\| V_nuc \|d_x nu>` for spin-free X2C-1e (libcint's `int1e_pnucp`); `l <= 9` |
+| `relativistic.hpp` | `pnucp_deriv_atoms`, `pnucp_gradient` | first derivatives of `pnucp` with respect to atom positions (functions and charges of the atom move): per-atom matrices or contracted with a density (section 8); `l <= 8` |
 | `ecp.hpp`, `basis_io.hpp` | `ecp`, `ecp_gradient`; `load_gaussian94_ecp`, `make_ecp` | semi-local effective core potentials (Stuttgart-Cologne / def2 type, read from Gaussian94 files) and their nuclear gradient |
 | `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM |
 | `density_fitting.hpp` | `DensityFitter::b_tensor_packed`, `b_tensor_pairs` | `B = X (ab\|P)` with `X` the inverse square root of the metric, for RI-MP2 / RI-K style codes |
@@ -724,6 +1042,23 @@ describe layouts, signs, screening and limits.
 | `drivers.hpp` | `mo_eri` (C++) | four-centre MO integrals in `out[p][q][r][s]`, from up to four different `[AO][MO]` coefficient matrices, without a dense AO tensor. Pack a subset of columns in a coefficient matrix to compute a slice of the output. |
 | `drivers.hpp` | `mo_eri_half` (C++) | the out-of-core form of `mo_eri`: one integral pass that hands a callback, per bra shell in order, the block transformed over the second, third and fourth indices (`a_size * nmo2 * nmo3 * nmo4` doubles, buffer reused after the call). Write the blocks to disk and finish with `out = C1^T * blocks` in row batches; `mo_eri` gives the same result to round-off but uses the bra pair symmetry, which the shell-ordered stream cannot, so it computes each integral quartet about half as often (unless nmo1 is much larger than nmo2, see the header). The header gives the working memory as a formula in the largest shell size, `nbf`, the MO dimensions and the thread count. |
 | `fourier.hpp` | `fourier_overlap`, `contract_fourier_overlap`, `contract_fourier_overlap_adjoint` (C++) | products of real AOs integrated against `exp(+i k·r)`, as complex shell blocks or contracted structure factors. Pass wave vectors in inverse bohr, including any crystallographic factor of `2π`. The real adjoint maps complex weights back to a real symmetric AO matrix. |
+
+### Fourth derivatives of the basis functions (Laplacian meta-GGA Hessians)
+
+`ao_values(..., deriv = 4, ...)` writes 35 components: the 20 of `deriv = 3` (bit for bit the same values) and then
+the 15 unique fourth derivatives, ordered like every order before (axes sorted, x before y before z: xxxx xxxy xxxz
+xxyy xxyz xxzz xyyy xyyz xyzz xzzz yyyy yyyz yyzz yzzz zzzz; equivalently `nx` descending, then `ny` descending).
+`bite::ao_comp(nx, ny, nz)` gives the component of any derivative of order at most 4, for example
+`ao_comp(2, 1, 1) = 24` (xxyz). An analytic XC Hessian of a Laplacian meta-GGA (SCAN-L, r2SCAN-L, BR89) needs the
+second derivatives of the Laplacian of each function, d_i d_j lap chi = sum_k d_i d_j d_k d_k chi: three planes of
+the output per pair (i, j), for example xy: `ao_comp(3,1,0) + ao_comp(1,3,0) + ao_comp(1,1,2)` (xxxy + xyyy + xyzz),
+and its first-order response V_xc^x the gradient of the Laplacian from `deriv = 3`. All 15 components are written
+rather than the 6 grad-grad-Laplacian sums: the angular derivatives behind the sums are nearly all of them, so the
+reduced set would only save output (26 instead of 35 components) and the sums cost the caller 12 additions per
+element. Pass `deriv = 4` to `ao_shell_radii` as well, so the cutoff spheres bound the fourth derivatives. Cost:
+`docs/benchmarks.md` (`ao_d4 ... vs d3`); the per-thread batch buffer is `32 * 35 * nbf` bytes, and shells with l > 6
+use about 100 KB of stack per call at this order. The C ABI (`bite_ao_values`, `bite_ao_values_subset`,
+`bite_ao_shell_radii`) accepts `deriv` 0 to 4 with the same layout.
 
 ### Combining the COSX gradient contributions
 
@@ -741,6 +1076,62 @@ positive sign for motion of the grid point and a negative sign for motion of the
 The grid weight response and any overlap-fitting response belong to the caller's quadrature
 and choice of factors. Apply the exchange prefactor once to the complete result.
 
+The gradient call screens with `opt.screening`, like `contract_point_potential` (default threshold 1e-14; pass the
+threshold of the energy's `contract_point_potential` calls). It skips a shell pair at a point when a rigorous bound
+of the pair's centre derivatives there, from Gaussian envelopes of the shell values and of their first derivatives,
+times `max(L_a R_b, L_b R_a)` is below the threshold. Here `L_s` and `R_s` are the largest `|left[g][mu]|` and
+`|right[g][mu]|` over the functions of shell `s` at that point. Every dropped term
+`left[g][mu] right[g][nu] d(mu nu|w_g)` is then below the threshold; the header gives the resulting bounds per
+gradient element. `Screening::off()` or threshold 0 evaluates every pair at every point and gives the bits of the
+unscreened code before issue #42. Results stay bit-identical with and without a plan and for every thread count.
+On a COSX gradient shaped like DUSK's (eicosane / def2-SVP, 16 threads, threshold 1e-12) the call takes
+0.29 of its unscreened time (4.8 s -> 1.39 s) (`docs/benchmarks.md`, issue #42).
+
+### Point order and screening per point block
+
+`point_potential` and `contract_point_potential` apply their screening rule (header `point_potential.hpp`) to each
+block of 128 consecutive points before they test single points (issue #47). From the block's bounding sphere and the
+largest and smallest factor maxima over its points, a shell pair is skipped for the whole block or kept at all its
+points when that already decides the per-point rule at every point; otherwise each point is tested as before. The
+skipped (pair, point)s and the results are exactly those of the per-point rule, bit for bit, for every threshold
+and every input (a block with a NaN or infinite coordinate is tested point by point).
+Pass the points in spatial order, consecutive points close together (as a grid sorted into spatial blocks of a few
+hundred points): then the spheres are small and most decisions are made per block. On a COSX K build shaped like
+DUSK's (sucrose / def2-SVP, 97830 points in calls of 8192 with a plan, 16 threads, threshold 1e-11) the
+incremental build (a difference density of 1e-5) takes 0.79 and the full-density build 0.86 of the time before
+(`docs/benchmarks.md`, issue #47). What is left of the incremental build is mostly the integral work of the
+(pair, point)s the rule keeps, which a block test cannot remove.
+
+### Several densities per call
+
+`contract_point_potential(plan, npts, points, ndens, F, G, opt)` (also with the basis) contracts `ndens` factor
+matrices at once: UHF alpha and beta, the two factors `X D` and `X D^T` of a non-symmetric density, batched response
+densities. `F` and `G` hold the `ndens` matrices of `npts x nbf` one after another (`[s][g][mu]`). The integrals of
+a kept shell pair and point block are evaluated once and applied to every density; only the contraction with each
+`F_s` is repeated (issue #46).
+
+```cpp
+const bite::PointPotentialPlan plan(orb);                            // optional, see the next subsection
+const std::size_t nb = 2;                                           // points in this batch
+const std::vector<double> pts = {0.0, 0.0, 0.0,   0.0, 0.5, -0.5};  // x y z per point, bohr
+const bite::ExecOptions opt;
+std::vector<double> F(2 * nb * n, 1.0), G(2 * nb * n);  // [alpha, beta][point][mu]: F_s = w X D_s for this batch
+bite::contract_point_potential(plan, nb, pts.data(), 2, F.data(), G.data(), opt);
+```
+
+The screening rule is that of the single-density call with the factor maxima taken over all densities: a
+(pair, point) is skipped only if it would be skipped for every density. Each `G_s` therefore keeps the single
+call's bound `|G_s - G_s(unscreened)| < nbf * threshold`. `ndens = 1` gives the bits of the single-density call.
+With more densities, `G_s` also receives the terms of the (pair, point)s that another density keeps, each below the
+threshold and each bringing `G_s` closer to the unscreened result, so it can differ from a separate call with `F_s`
+(sucrose bench at threshold 1e-11: at most 0.022 `nbf * threshold`). Results are bit-identical for every thread
+count and with or without a plan. `contract_point_potential_gradient(plan, points, ndens, left, right,
+basis_gradient, point_gradient)` does the same for `ndens` factor pairs, with `ndens` output blocks of each kind.
+From C: `bite_contract_point_potential_multi` and `bite_point_potential_plan_contract_multi`. On the COSX K bench
+of the previous section (sucrose / def2-SVP, 97830 points, 16 threads, threshold 1e-11) one call for UHF takes
+0.59 of the time of two single calls, and one call for a non-symmetric UHF build (four densities) 0.38 of four
+(`docs/benchmarks.md`, issue #46).
+
 ### Many point-potential calls with few points each
 
 Each call without a plan rebuilds the shell-pair data of the basis first. For benzene / def2-SVP on one thread
@@ -749,9 +1140,11 @@ makes many small calls (COSX in small grid batches, an electrostatic potential p
 `bite::PointPotentialPlan` once per basis and passes it instead of the basis:
 
 ```cpp
+struct GridBatch { std::vector<double> points, F; };                // x y z per point; F[g][mu]
+const std::vector<GridBatch> batches = {{{0, 0, 0, 0, 0.5, -0.5}, std::vector<double>(2 * n, 1.0)}};
 const bite::PointPotentialPlan plan(orb, /*with_gradient=*/true);    // once per basis (geometry)
 for (const auto& batch : batches)                                   // any number of calls, any omega
-  bite::contract_point_potential(plan, batch.points, batch.F);
+  const std::vector<double> G = bite::contract_point_potential(plan, batch.points, batch.F);
 ```
 
 The results are bit-identical to the calls with the basis, for every `omega`, screening threshold and thread

@@ -5,17 +5,21 @@
 //  * finite differences in the grid point: gradient from values, second derivatives from the gradient;
 //  * shell subsets are columns of the full result; nothing exceeds the threshold outside ao_shell_radii;
 //  * deriv 3: five-point differences of deriv 2 (every parent of each mixed component: symmetry), closed forms
-//    for single s / p / d primitives, orders 0..2 bit-identical prefixes of order 3, 1 vs 8 threads bit-identical.
+//    for single s / p / d primitives, orders 0..2 bit-identical prefixes of order 3, 1 vs 8 threads bit-identical;
+//  * deriv 4: the same one order up (five-point differences of deriv 3, closed forms, prefixes 0..3, threads), and
+//    ao_comp against the component table.
 #include <doctest.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <random>
 #include "common/portable_random.hpp"
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "common/random_shells.hpp"
@@ -218,7 +222,7 @@ TEST_CASE("ao_values: finite differences, subsets, deriv levels") {
         }
       }
     CHECK(same);
-    CHECK_THROWS_AS(ao_values(b, np, pts.data(), 4, a2.data()), std::invalid_argument);
+    CHECK_THROWS_AS(ao_values(b, np, pts.data(), 5, a2.data()), std::invalid_argument);
     CHECK_THROWS_AS(ao_values(b, np, pts.data(), -1, a2.data()), std::invalid_argument);
     CHECK_THROWS_AS(ao_nbf(b, std::vector<std::size_t>{99}), std::out_of_range);
   }
@@ -305,7 +309,7 @@ TEST_CASE("ao_shell_radii: deriv = 0 unchanged, deriv bounds values and derivati
         CHECK(bound(r0[s] * (1.0 - 1e-9)) >= thr);
       }
       std::vector<double> prev = r0;
-      for (int deriv = 1; deriv <= 3; ++deriv) {
+      for (int deriv = 1; deriv <= 4; ++deriv) {
         const std::vector<double> rad = ao_shell_radii(b, thr, deriv);
         const int nc = ao_ncomp(deriv);
         for (std::size_t s = 0; s < b.nshell(); ++s) {
@@ -332,28 +336,33 @@ TEST_CASE("ao_shell_radii: deriv = 0 unchanged, deriv bounds values and derivati
       }
     }
   }
-  CHECK_THROWS_AS(ao_shell_radii(random_basis(rng, {{0, 1, 1}}, Angular::Spherical), 1e-6, 4), std::invalid_argument);
+  CHECK_THROWS_AS(ao_shell_radii(random_basis(rng, {{0, 1, 1}}, Angular::Spherical), 1e-6, 5), std::invalid_argument);
   // a threshold the bound never drops under would search outward forever
   for (double bad : {0.0, -1e-6, std::numeric_limits<double>::quiet_NaN()})
     CHECK_THROWS_AS(ao_shell_radii(random_basis(rng, {{0, 1, 1}}, Angular::Spherical), bad), std::invalid_argument);
 }
 
-// ---- deriv 3 ----------------------------------------------------------------------------------------------
+// ---- deriv 3 and 4 ----------------------------------------------------------------------------------------
 namespace {
 
-/// Derivative orders along x, y, z of output component c (0..19), the layout of bite/grid.hpp.
-constexpr int kAx[20][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {2, 0, 0}, {1, 1, 0}, {1, 0, 1},
+/// Derivative orders along x, y, z of output component c (0..34), the layout of bite/grid.hpp (written out).
+constexpr int kAx[35][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {2, 0, 0}, {1, 1, 0}, {1, 0, 1},
                             {0, 2, 0}, {0, 1, 1}, {0, 0, 2}, {3, 0, 0}, {2, 1, 0}, {2, 0, 1}, {1, 2, 0},
-                            {1, 1, 1}, {1, 0, 2}, {0, 3, 0}, {0, 2, 1}, {0, 1, 2}, {0, 0, 3}};
+                            {1, 1, 1}, {1, 0, 2}, {0, 3, 0}, {0, 2, 1}, {0, 1, 2}, {0, 0, 3},
+                            {4, 0, 0}, {3, 1, 0}, {3, 0, 1}, {2, 2, 0}, {2, 1, 1}, {2, 0, 2}, {1, 3, 0},
+                            {1, 2, 1}, {1, 1, 2}, {1, 0, 3}, {0, 4, 0}, {0, 3, 1}, {0, 2, 2}, {0, 1, 3},
+                            {0, 0, 4}};
 
 int comp_of(int ox, int oy, int oz) {
-  for (int c = 0; c < 20; ++c)
+  for (int c = 0; c < 35; ++c)
     if (kAx[c][0] == ox && kAx[c][1] == oy && kAx[c][2] == oz) return c;
   return -1;
 }
 
-/// d^o/dx^o [x^i exp(-a x^2)], o = 0..3, closed form (written out by hand):
-///   o = 3: (i(i-1)(i-2) x^(i-3) - 6 a i^2 x^(i-1) + 12 a^2 (i+1) x^(i+1) - 8 a^3 x^(i+3)) exp(-a x^2).
+/// d^o/dx^o [x^i exp(-a x^2)], o = 0..4, closed form (written out by hand):
+///   o = 3: (i(i-1)(i-2) x^(i-3) - 6 a i^2 x^(i-1) + 12 a^2 (i+1) x^(i+1) - 8 a^3 x^(i+3)) exp(-a x^2),
+///   o = 4: (i(i-1)(i-2)(i-3) x^(i-4) - 4 a i(i-1)(2i-1) x^(i-2) + 12 a^2 (2i^2+2i+1) x^i - 16 a^3 (2i+3) x^(i+2)
+///           + 16 a^4 x^(i+4)) exp(-a x^2).
 double gauss1d(int i, double a, double x, int o) {
   const double e = std::exp(-a * x * x);
   const auto pw = [&](int n) { return n < 0 ? 0.0 : std::pow(x, n); };
@@ -361,92 +370,164 @@ double gauss1d(int i, double a, double x, int o) {
     case 0: return pw(i) * e;
     case 1: return (i * pw(i - 1) - 2 * a * pw(i + 1)) * e;
     case 2: return (i * (i - 1.0) * pw(i - 2) - 2 * a * (2 * i + 1.0) * pw(i) + 4 * a * a * pw(i + 2)) * e;
-    default:
+    case 3:
       return (i * (i - 1.0) * (i - 2.0) * pw(i - 3) - 6 * a * i * i * pw(i - 1) + 12 * a * a * (i + 1.0) * pw(i + 1) -
               8 * a * a * a * pw(i + 3)) * e;
+    default:
+      return (i * (i - 1.0) * (i - 2.0) * (i - 3.0) * pw(i - 4) - 4 * a * i * (i - 1.0) * (2 * i - 1.0) * pw(i - 2) +
+              12 * a * a * (2.0 * i * i + 2 * i + 1) * pw(i) - 16 * a * a * a * (2 * i + 3.0) * pw(i + 2) +
+              16 * a * a * a * a * pw(i + 4)) * e;
   }
 }
 
 }  // namespace
 
-TEST_CASE("ao_values deriv 3: closed form for single s, p and d primitives, cartesian and spherical") {
-  // Raw normalisation, one primitive: chi = N P(x, y, z) exp(-a r^2) with P a monomial (cartesian, N = 1) or a real
-  // solid harmonic (spherical, m = -l..l; p: y, z, x; d: xy, yz, 2z^2 - x^2 - y^2, xz, x^2 - y^2; N fitted from the
-  // values). Every component of every function: |ours - closed form| <= 1e-13 max |closed form| over the points.
-  double overall = 0.0;
-  const double a = 0.83;
-  const std::array<double, 3> ctr{0.3, -0.4, 0.2};
-  std::mt19937_64 rng(31);
-  bite::testing::uniform_real_distribution<double> u(-1.6, 1.6);
-  std::vector<double> pts;
-  for (int g = 0; g < 12; ++g)
-    for (int d = 0; d < 3; ++d) pts.push_back(ctr[d] + u(rng));
-  for (int d = 0; d < 3; ++d) pts.push_back(ctr[d]);  // on the centre
-  const std::size_t np = pts.size() / 3;
-  using Poly = std::vector<std::array<double, 4>>;  // terms c x^i y^j z^k as {c, i, j, k}
-  for (Angular ang : {Angular::Cartesian, Angular::Spherical})
-    for (int l = 0; l <= 2; ++l) {
-      std::vector<Poly> poly;
-      if (ang == Angular::Cartesian || l == 0) {
-        for (int i = l; i >= 0; --i)
-          for (int j = l - i; j >= 0; --j) poly.push_back(Poly{{1.0, double(i), double(j), double(l - i - j)}});
-      } else if (l == 2) {
-        poly = {Poly{{1.0, 1.0, 1.0, 0.0}}, Poly{{1.0, 0.0, 1.0, 1.0}},
-                Poly{{2.0, 0.0, 0.0, 2.0}, {-1.0, 2.0, 0.0, 0.0}, {-1.0, 0.0, 2.0, 0.0}}, Poly{{1.0, 1.0, 0.0, 1.0}},
-                Poly{{1.0, 2.0, 0.0, 0.0}, {-1.0, 0.0, 2.0, 0.0}}};
-      } else if (l == 1) {  // m = -1, 0, 1: y, z, x
-        poly = {Poly{{1.0, 0.0, 1.0, 0.0}}, Poly{{1.0, 0.0, 0.0, 1.0}}, Poly{{1.0, 1.0, 0.0, 0.0}}};
-      }
-      const Basis b({Shell{l, ctr, {a}, {1.0}, 1, 0}}, ang, Normalization::Raw);
-      const std::size_t nf = b.nbf();
-      REQUIRE(nf == poly.size());
-      std::vector<double> ours(20 * np * nf);
-      ao_values(b, np, pts.data(), 3, ours.data());
-      for (std::size_t f = 0; f < nf; ++f) {
-        std::vector<double> ref(20 * np);
-        for (std::size_t g = 0; g < np; ++g) {
-          const double x = pts[3 * g] - ctr[0], y = pts[3 * g + 1] - ctr[1], z = pts[3 * g + 2] - ctr[2];
-          for (int c = 0; c < 20; ++c) {
-            double v = 0.0;
-            for (const auto& m : poly[f])
-              v += m[0] * gauss1d(int(m[1]), a, x, kAx[c][0]) * gauss1d(int(m[2]), a, y, kAx[c][1]) *
-                   gauss1d(int(m[3]), a, z, kAx[c][2]);
-            ref[c * np + g] = v;
-          }
+TEST_CASE("ao_comp: index of every component of orders 0..4 (the layout of bite/grid.hpp)") {
+  for (int c = 0; c < 35; ++c) {
+    CAPTURE(c);
+    CHECK(ao_comp(kAx[c][0], kAx[c][1], kAx[c][2]) == c);
+  }
+  static_assert(ao_comp(2, 1, 1) == 24 && ao_comp(0, 0, 4) == 34 && ao_ncomp(4) == 35);
+}
+
+TEST_CASE("ao_values deriv 3 and 4: closed form for single s, p and d primitives (cartesian to g), cartesian and spherical") {
+  // Raw normalisation, one primitive: chi = N P(x, y, z) exp(-a r^2) with P a monomial (cartesian, N = 1; l <= 4) or a
+  // real solid harmonic (spherical, m = -l..l; p: y, z, x; d: xy, yz, 2z^2 - x^2 - y^2, xz, x^2 - y^2; N fitted from
+  // the values). Every component of every function: |ours - closed form| <= 1e-13 max |closed form| over the points.
+  for (const int deriv : {3, 4}) {
+    const int ncp = ao_ncomp(deriv);
+    double overall = 0.0;
+    const double a = 0.83;
+    const std::array<double, 3> ctr{0.3, -0.4, 0.2};
+    std::mt19937_64 rng(31);
+    bite::testing::uniform_real_distribution<double> u(-1.6, 1.6);
+    std::vector<double> pts;
+    for (int g = 0; g < 12; ++g)
+      for (int d = 0; d < 3; ++d) pts.push_back(ctr[d] + u(rng));
+    for (int d = 0; d < 3; ++d) pts.push_back(ctr[d]);  // on the centre
+    const std::size_t np = pts.size() / 3;
+    using Poly = std::vector<std::array<double, 4>>;  // terms c x^i y^j z^k as {c, i, j, k}
+    for (Angular ang : {Angular::Cartesian, Angular::Spherical})
+      for (int l = 0; l <= (ang == Angular::Cartesian ? 4 : 2); ++l) {
+        std::vector<Poly> poly;
+        if (ang == Angular::Cartesian || l == 0) {
+          for (int i = l; i >= 0; --i)
+            for (int j = l - i; j >= 0; --j) poly.push_back(Poly{{1.0, double(i), double(j), double(l - i - j)}});
+        } else if (l == 2) {
+          poly = {Poly{{1.0, 1.0, 1.0, 0.0}}, Poly{{1.0, 0.0, 1.0, 1.0}},
+                  Poly{{2.0, 0.0, 0.0, 2.0}, {-1.0, 2.0, 0.0, 0.0}, {-1.0, 0.0, 2.0, 0.0}}, Poly{{1.0, 1.0, 0.0, 1.0}},
+                  Poly{{1.0, 2.0, 0.0, 0.0}, {-1.0, 0.0, 2.0, 0.0}}};
+        } else if (l == 1) {  // m = -1, 0, 1: y, z, x
+          poly = {Poly{{1.0, 0.0, 1.0, 0.0}}, Poly{{1.0, 0.0, 0.0, 1.0}}, Poly{{1.0, 1.0, 0.0, 0.0}}};
         }
-        double num = 0.0, den = 0.0;
-        for (std::size_t g = 0; g < np; ++g) {
-          num += ours[g * nf + f] * ref[g];
-          den += ref[g] * ref[g];
-        }
-        const double k = num / den;
-        CAPTURE(l);
-        CAPTURE(f);
-        CAPTURE(static_cast<int>(ang));
-        if (ang == Angular::Cartesian) CHECK(k == doctest::Approx(1.0).epsilon(1e-14));
-        double worst = 0.0;
-        for (int c = 0; c < 20; ++c) {
-          double mx = 0.0, d = 0.0;
+        const Basis b({Shell{l, ctr, {a}, {1.0}, 1, 0}}, ang, Normalization::Raw);
+        const std::size_t nf = b.nbf();
+        REQUIRE(nf == poly.size());
+        std::vector<double> ours(static_cast<std::size_t>(ncp) * np * nf);
+        ao_values(b, np, pts.data(), deriv, ours.data());
+        for (std::size_t f = 0; f < nf; ++f) {
+          std::vector<double> ref(static_cast<std::size_t>(ncp) * np);
           for (std::size_t g = 0; g < np; ++g) {
-            mx = std::max(mx, std::abs(k * ref[c * np + g]));
-            d = std::max(d, std::abs(ours[(c * np + g) * nf + f] - k * ref[c * np + g]));
+            const double x = pts[3 * g] - ctr[0], y = pts[3 * g + 1] - ctr[1], z = pts[3 * g + 2] - ctr[2];
+            for (int c = 0; c < ncp; ++c) {
+              double v = 0.0;
+              for (const auto& m : poly[f])
+                v += m[0] * gauss1d(int(m[1]), a, x, kAx[c][0]) * gauss1d(int(m[2]), a, y, kAx[c][1]) *
+                     gauss1d(int(m[3]), a, z, kAx[c][2]);
+              ref[c * np + g] = v;
+            }
+          }
+          double num = 0.0, den = 0.0;
+          for (std::size_t g = 0; g < np; ++g) {
+            num += ours[g * nf + f] * ref[g];
+            den += ref[g] * ref[g];
+          }
+          const double k = num / den;
+          CAPTURE(l);
+          CAPTURE(f);
+          CAPTURE(static_cast<int>(ang));
+          CAPTURE(deriv);
+          if (ang == Angular::Cartesian) CHECK(k == doctest::Approx(1.0).epsilon(1e-14));
+          double worst = 0.0;
+          for (int c = 0; c < ncp; ++c) {
+            double mx = 0.0, d = 0.0;
+            for (std::size_t g = 0; g < np; ++g) {
+              mx = std::max(mx, std::abs(k * ref[c * np + g]));
+              d = std::max(d, std::abs(ours[(c * np + g) * nf + f] - k * ref[c * np + g]));
+            }
+            REQUIRE(mx > 0.0);
+            worst = std::max(worst, d / mx);
+          }
+          CHECK(worst < 1e-13);
+          overall = std::max(overall, worst);
+        }
+        if (ang == Angular::Cartesian && l == 0)  // s by hand: d_xxx, d_xxy, d_xyz of exp(-a r^2)
+          for (std::size_t g = 0; g < np; ++g) {
+            const double x = pts[3 * g] - ctr[0], y = pts[3 * g + 1] - ctr[1], z = pts[3 * g + 2] - ctr[2];
+            const double e = std::exp(-a * (x * x + y * y + z * z));
+            CHECK(ours[10 * np + g] == doctest::Approx((12 * a * a * x - 8 * a * a * a * x * x * x) * e).epsilon(1e-13));
+            CHECK(ours[11 * np + g] == doctest::Approx((4 * a * a * y - 8 * a * a * a * x * x * y) * e).epsilon(1e-13));
+            CHECK(ours[14 * np + g] == doctest::Approx(-8 * a * a * a * x * y * z * e).epsilon(1e-13));
+            if (deriv == 4) {  // d_xxxx, d_xxyy, d_xxyz, d_yzzz of exp(-a r^2)
+              const double hx = 4 * a * a * x * x - 2 * a, hy = 4 * a * a * y * y - 2 * a;
+              const double xxxx = 16 * a * a * a * a * x * x * x * x - 48 * a * a * a * x * x + 12 * a * a;
+              CHECK(ours[20 * np + g] == doctest::Approx(xxxx * e).epsilon(1e-13));
+              CHECK(ours[23 * np + g] == doctest::Approx(hx * hy * e).epsilon(1e-13));
+              CHECK(ours[24 * np + g] == doctest::Approx(hx * 4 * a * a * y * z * e).epsilon(1e-13));
+              CHECK(ours[33 * np + g] ==
+                    doctest::Approx(-2 * a * y * (12 * a * a * z - 8 * a * a * a * z * z * z) * e).epsilon(1e-13));
+            }
+          }
+      }
+    MESSAGE("deriv " << deriv << ", s, p, d single primitives (cartesian to g): max |ours - closed form| / max |closed "
+            "form| per component = " << overall);
+  }
+}
+
+TEST_CASE("ao_values deriv 4: one-primitive shells (separable form) equal the same shell as two half primitives") {
+  // Shells of one primitive and l >= 1 take the separable form for components 20..34 (shell_ang_d4sep); the same
+  // function written as two primitives of the same exponent with half the coefficient each takes the Leibniz sum
+  // (identical radial sums: (c/2) e + (c/2) e = c e exactly). Components 0..19 must agree bit for bit, 20..34 within
+  // 1e-14 of each component's largest value over the points. l = 1..8 (7 and 8: run-time-l path, Leibniz on both sides),
+  // one and two contractions, cartesian and spherical, points near, on and far from the centre.
+  const std::array<double, 3> ctr{0.2, -0.1, 0.4};
+  std::mt19937_64 rng(77);
+  bite::testing::uniform_real_distribution<double> u(-2.0, 2.0);
+  std::vector<double> pts;
+  for (int g = 0; g < 37; ++g)
+    for (int d = 0; d < 3; ++d) pts.push_back(ctr[d] + u(rng) * (g % 3 == 0 ? 0.2 : 1.0));
+  for (int d = 0; d < 3; ++d) pts.push_back(ctr[d]);
+  for (int d = 0; d < 3; ++d) pts.push_back(ctr[d] + (d == 0 ? 9.0 : 0.0));
+  const std::size_t np = pts.size() / 3;
+  double worst = 0.0;
+  for (Angular ang : {Angular::Cartesian, Angular::Spherical})
+    for (int l = 1; l <= 8; ++l)
+      for (int nc : {1, 2}) {
+        const double a = 0.37 + 0.21 * l;
+        const std::vector<double> c1 = nc == 1 ? std::vector<double>{1.3} : std::vector<double>{1.3, -0.7};
+        std::vector<double> c2;
+        for (double c : c1) c2.insert(c2.end(), {0.5 * c, 0.5 * c});
+        const Basis b1({Shell{l, ctr, {a}, c1, nc, 0}}, ang, Normalization::Raw);
+        const Basis b2({Shell{l, ctr, {a, a}, c2, nc, 0}}, ang, Normalization::Raw);
+        const std::size_t nf = b1.nbf(), pl = np * nf;
+        REQUIRE(b2.nbf() == nf);
+        std::vector<double> o1(35 * pl), o2(35 * pl);
+        ao_values(b1, np, pts.data(), 4, o1.data());
+        ao_values(b2, np, pts.data(), 4, o2.data());
+        INFO("l = " << l << " ncontr = " << nc << (ang == Angular::Spherical ? " sph" : " cart"));
+        CHECK(std::memcmp(o1.data(), o2.data(), 20 * pl * sizeof(double)) == 0);
+        for (int c = 20; c < 35; ++c) {
+          double mx = 0.0, d = 0.0;
+          for (std::size_t i = c * pl; i < (c + 1) * pl; ++i) {
+            mx = std::max(mx, std::abs(o2[i]));
+            d = std::max(d, std::abs(o1[i] - o2[i]));
           }
           REQUIRE(mx > 0.0);
           worst = std::max(worst, d / mx);
+          CHECK(d <= 1e-14 * mx);
         }
-        CHECK(worst < 1e-13);
-        overall = std::max(overall, worst);
       }
-      if (ang == Angular::Cartesian && l == 0)  // s by hand: d_xxx, d_xxy, d_xyz of exp(-a r^2)
-        for (std::size_t g = 0; g < np; ++g) {
-          const double x = pts[3 * g] - ctr[0], y = pts[3 * g + 1] - ctr[1], z = pts[3 * g + 2] - ctr[2];
-          const double e = std::exp(-a * (x * x + y * y + z * z));
-          CHECK(ours[10 * np + g] == doctest::Approx((12 * a * a * x - 8 * a * a * a * x * x * x) * e).epsilon(1e-13));
-          CHECK(ours[11 * np + g] == doctest::Approx((4 * a * a * y - 8 * a * a * a * x * x * y) * e).epsilon(1e-13));
-          CHECK(ours[14 * np + g] == doctest::Approx(-8 * a * a * a * x * y * z * e).epsilon(1e-13));
-        }
-    }
-  MESSAGE("s, p, d single primitives: max |ours - closed form| / max |closed form| per component = " << overall);
+  std::printf("[ao_values deriv 4] separable form vs Leibniz sum: max deviation %.2e of the component maximum\n", worst);
 }
 
 TEST_CASE("ao_values deriv 3: five-point differences of deriv 2, mixed-component symmetry, prefixes, subsets") {
@@ -529,7 +610,121 @@ TEST_CASE("ao_values deriv 3: five-point differences of deriv 2, mixed-component
   }
 }
 
-TEST_CASE("ao_values: blocks evaluated from 1 and from 8 threads are bit-identical, deriv 0..3") {
+TEST_CASE("ao_values deriv 4: five-point differences of deriv 3, near and far points, prefixes, subsets") {
+  // Analytic fourth derivatives against (-f(+2h) + 8 f(+h) - 8 f(-h) + f(-2h)) / 12h of the third derivatives, h =
+  // 1e-4, 5e-5 and 2.5e-5, every (third-derivative component, direction) pair, so each mixed fourth derivative is
+  // compared with the difference of each of its parents (xxyz: d_z xxy, d_y xxz, d_x xyz). Shells l = 0..8 (l = 7, 8:
+  // runtime-l path), 1-3 primitives, general contraction; points random around the centres, and for every shell on
+  // its centre, 1e-3 and 0.3 bohr off it and 4 and 7 bohr away. Criterion: |FD - analytic| <= 1e-8 max |analytic|
+  // of that component over all points and the functions of one l (reported per l). In a first version (near points
+  // for five of the shells only) the steps of the deriv-3 test, 5e-4 .. 1e-4, left the spherical l = 6 shell at
+  // 1.4e-5, 8.6e-7 and 2.2e-8, falling as h^4 (truncation); with the steps here the error is round-off limited (it
+  // grows as h falls, 6e-11 at 1e-4 to 2.4e-10 at 2.5e-5).
+  std::mt19937_64 rng(20261223);
+  double overall = 0.0;
+  for (Angular ang : {Angular::Spherical, Angular::Cartesian}) {
+    const Basis b = random_basis(
+        rng, {{0, 3, 2}, {1, 2, 1}, {2, 3, 2}, {3, 2, 1}, {4, 2, 2}, {5, 1, 1}, {6, 2, 1}, {7, 2, 1}, {8, 1, 1}}, ang);
+    const std::size_t n = b.nbf();
+    std::vector<int> lcol(n);  // l of each column
+    for (std::size_t s = 0; s < b.nshell(); ++s)
+      for (int f = 0; f < b.shell(s).nfunc; ++f) lcol[b.shell(s).offset + static_cast<std::size_t>(f)] = b.shell(s).l;
+    bite::testing::uniform_real_distribution<double> u(-2.5, 2.5), un(-1.0, 1.0);
+    std::vector<double> pts;
+    for (int g = 0; g < 9; ++g)
+      for (int d = 0; d < 3; ++d) pts.push_back(u(rng));
+    for (std::size_t s = 0; s < b.nshell(); ++s) {  // on a centre, 1e-3 and 0.3 off it, 4 and 7 bohr away
+      const ShellView sv = b.shell(s);
+      double dir[3] = {un(rng), un(rng), un(rng)};
+      const double nrm = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+      for (double t : {0.0, 1e-3, 0.3, 4.0, 7.0})
+        for (int d = 0; d < 3; ++d) pts.push_back(sv.center[d] + t * dir[d] / nrm);
+    }
+    const std::size_t np = pts.size() / 3, pl = np * n;
+    std::vector<double> a4(35 * pl), a3(20 * pl), a2(10 * pl), a1(4 * pl), a0(pl);
+    ao_values(b, np, pts.data(), 4, a4.data());
+    ao_values(b, np, pts.data(), 3, a3.data());
+    ao_values(b, np, pts.data(), 2, a2.data());
+    ao_values(b, np, pts.data(), 1, a1.data());
+    ao_values(b, np, pts.data(), 0, a0.data());
+    // orders 0..3 are bit-identical prefixes of order 4
+    CHECK(std::memcmp(a4.data(), a3.data(), a3.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(a4.data(), a2.data(), a2.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(a4.data(), a1.data(), a1.size() * sizeof(double)) == 0);
+    CHECK(std::memcmp(a4.data(), a0.data(), a0.size() * sizeof(double)) == 0);
+
+    for (double h : {1e-4, 5e-5, 2.5e-5}) {
+      std::vector<double> f[4], q;
+      for (auto& v : f) v.resize(20 * pl);
+      double worst = 0.0, worst_l[9] = {};
+      for (int d = 0; d < 3; ++d) {
+        const double step[4] = {2 * h, h, -h, -2 * h};
+        for (int s = 0; s < 4; ++s) {
+          q = pts;
+          for (std::size_t g = 0; g < np; ++g) q[3 * g + d] += step[s];
+          ao_values(b, np, q.data(), 3, f[s].data());
+        }
+        for (int c = 10; c < 20; ++c) {
+          int o[3] = {kAx[c][0], kAx[c][1], kAx[c][2]};
+          ++o[d];
+          const int t = comp_of(o[0], o[1], o[2]);
+          REQUIRE(t >= 20);
+          for (int l = 0; l <= 8; ++l) {
+            double err = 0.0, scale = 0.0;
+            for (std::size_t g = 0; g < np; ++g)
+              for (std::size_t col = 0; col < n; ++col) {
+                if (lcol[col] != l) continue;
+                const std::size_t i = g * n + col, k = static_cast<std::size_t>(c) * pl + i;
+                const double fd = (-f[0][k] + 8.0 * f[1][k] - 8.0 * f[2][k] + f[3][k]) / (12.0 * h);
+                const double an = a4[static_cast<std::size_t>(t) * pl + i];
+                err = std::max(err, std::abs(fd - an));
+                scale = std::max(scale, std::abs(an));
+              }
+            CAPTURE(h);
+            CAPTURE(d);
+            CAPTURE(c);
+            CAPTURE(l);
+            REQUIRE(scale > 0.0);
+            CHECK(err <= 1e-8 * scale);
+            worst = std::max(worst, err / scale);
+            worst_l[l] = std::max(worst_l[l], err / scale);
+          }
+        }
+      }
+      overall = std::max(overall, worst);
+      std::string per_l;
+      for (int l = 0; l <= 8; ++l) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, " %.1e", worst_l[l]);
+        per_l += buf;
+      }
+      MESSAGE(std::string(ang == Angular::Spherical ? "sph" : "cart") << " h " << h
+              << ": max |FD - analytic| / max |analytic| over the fourth derivatives = " << worst << "; per l 0..8:"
+              << per_l);
+    }
+
+    // subset at deriv 4: columns of the full result, in list order (repeat included)
+    const std::vector<std::size_t> list = {8, 0, 3, 0, 7, 5};
+    const std::size_t ns = ao_nbf(b, list);
+    std::vector<double> sub(35 * np * ns);
+    ao_values(b, list, np, pts.data(), 4, sub.data());
+    bool same = true;
+    for (int c = 0; c < 35; ++c)
+      for (std::size_t g = 0; g < np; ++g) {
+        std::size_t col = 0;
+        for (std::size_t s : list) {
+          const ShellView sv = b.shell(s);
+          for (int fn = 0; fn < sv.nfunc; ++fn, ++col)
+            same = same && std::memcmp(&sub[(c * np + g) * ns + col], &a4[(c * np + g) * n + sv.offset + fn],
+                                       sizeof(double)) == 0;
+        }
+      }
+    CHECK(same);
+  }
+  MESSAGE("deriv 4: largest |FD - analytic| / max |analytic| over all steps, l and both angular types = " << overall);
+}
+
+TEST_CASE("ao_values: blocks evaluated from 1 and from 8 threads are bit-identical, deriv 0..4") {
   std::mt19937_64 rng(4242);
   for (Angular ang : {Angular::Spherical, Angular::Cartesian}) {
     const Basis b = random_basis(rng, {{0, 4, 2}, {1, 3, 1}, {2, 2, 2}, {3, 2, 1}, {5, 1, 1}, {7, 1, 1}}, ang, 3.0);
@@ -537,7 +732,7 @@ TEST_CASE("ao_values: blocks evaluated from 1 and from 8 threads are bit-identic
     bite::testing::uniform_real_distribution<double> u(-4.0, 4.0);
     std::vector<double> pts(3 * nblk * bp);
     for (double& x : pts) x = u(rng);
-    for (int deriv = 0; deriv <= 3; ++deriv) {
+    for (int deriv = 0; deriv <= 4; ++deriv) {
       const std::size_t sz = static_cast<std::size_t>(ao_ncomp(deriv)) * bp * n;
       std::vector<double> serial(nblk * sz);
       for (std::size_t k = 0; k < nblk; ++k) ao_values(b, bp, pts.data() + 3 * bp * k, deriv, serial.data() + k * sz);

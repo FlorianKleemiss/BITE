@@ -16,17 +16,21 @@
 #pragma once
 #include <cstddef>
 
+#include "core/isa.hpp"
+
 namespace bite::math {
 
 inline constexpr int boys_max_m = 40;
 
 // F[0..mmax] = F_m(T), m = 0..mmax. Requires 0 <= mmax <= boys_max_m and finite T >= 0
 // (T = 0, denormal T and arbitrarily large T are all fine).
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void boys(int mmax, double T, double* F) noexcept;
 
 // Batch form (structure of arrays): T[0..n) -> F[m*n + i] = F_m(T[i]), m = 0..mmax.
 // Results are bit-for-bit identical to boys(mmax, T[i], ...).
 void boys_batch(int mmax, const double* T, std::size_t n, double* F) noexcept;
+BITE_ISA_END
 
 // T at and above which the upward-recursion branch is used for a given mmax (exposed for tests).
 constexpr double boys_switch_T(int mmax) noexcept {

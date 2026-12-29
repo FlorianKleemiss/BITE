@@ -576,14 +576,14 @@ void nuclear_pair_contracted(const Shells& S, size_t i, size_t j, const double* 
   const bool diag = i == j;
   std::vector<double>& w = st.w;
   w.resize(di * dj);
-  double wmax = 0.0;
+  bool nz = false;  // any weight != 0 (a NaN counts: it must not be skipped)
   for (size_t x = 0; x < di; ++x)
     for (size_t y = 0; y < dj; ++y) {
       const size_t mu = sa.offset + x, nu = sb.offset + y;
       w[x * dj + y] = diag ? D[mu * n + nu] : D[mu * n + nu] + D[nu * n + mu];
-      wmax = std::max(wmax, std::fabs(w[x * dj + y]));
+      nz |= w[x * dj + y] != 0.0;
     }
-  if (wmax == 0.0) return;
+  if (!nz) return;
   Workspace::Scope scope(st.pair_ws);
   const kernel::DerivPair pd = kernel::make_deriv_pair(sa, sb, S.ang, kernel::kPairNeedA, st.pair_ws);
   const kernel::ContractedBra cb = kernel::contract_deriv_bra(pd, w.data(), st.pair_ws);
@@ -820,7 +820,9 @@ void coulomb_3c_gradient(const Basis& orb, const Basis& aux, const double* D, co
   //   |g pieces| <= 2 (Qd_ab Q_P + Q_ab Qd_P) sum_r |w_r| sum_f |c_f|
   // Q_P: exact (P|P) Schwarz factor; Qd_P: same for d/dC (cartesian c+ / c- shells, times the cart->sph row
   // sums); Q_ab, Qd_ab: rigorous Gaussian-envelope bounds of the pair and of its d/dA (drivers/screening.hpp).
-  const double tau = (opt.screening.enabled && opt.screening.threshold > 0.0 && std::isfinite(opt.screening.threshold))
+  // a non-finite D or c switches the value screening off for this call (Q14 / R24)
+  const double tau = (opt.screening.enabled && opt.screening.threshold > 0.0 && std::isfinite(opt.screening.threshold) &&
+                      drv::all_finite(D, n * n) && drv::all_finite(c, m))
                          ? opt.screening.threshold
                          : 0.0;
   std::vector<double> qp, qdp, csum;
@@ -866,14 +868,14 @@ void coulomb_3c_gradient(const Basis& orb, const Basis& aux, const double* D, co
       std::vector<double>& w = st.w;
       const size_t nw = di * dj;
       w.resize(nw);
-      double wmax = 0.0;
+      bool nz = false;  // any weight != 0 (a NaN counts: it must not be skipped)
       for (size_t x = 0; x < di; ++x)
         for (size_t y = 0; y < dj; ++y) {
           const size_t mu = sa.offset + x, nu = sb.offset + y;
           w[x * dj + y] = diag ? D[mu * n + nu] : D[mu * n + nu] + D[nu * n + mu];
-          wmax = std::max(wmax, std::fabs(w[x * dj + y]));
+          nz |= w[x * dj + y] != 0.0;
         }
-      if (wmax == 0.0) continue;
+      if (!nz) continue;
       double wsum = 0.0;
       for (double x : w) wsum += std::fabs(x);
       // density-contracted derivative bra (once per pair), then one contracted kernel call per aux shell

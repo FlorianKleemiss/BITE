@@ -6,26 +6,34 @@
 // f = (I!=J ? 2 : 1)(K!=L ? 2 : 1)(P!=Q ? 2 : 1) and the image-averaged weight
 //     Wavg = sum_t cj/2 (A_ab B_cd + A_cd B_ab) + ck/4 (A_ac B_bd + A_bc B_ad + A_ad B_bc + A_bd B_ac),
 // so a quartet contributes f * sum_{abcd} Wavg(abcd) d^2(ab|cd)/dX dY for every pair of centres X, Y.
-// Kernel calls (integrals/hess_4c.hpp; one R evaluation per primitive quartet and call), chosen by atom coincidence
+// Kernel calls (integrals/hess_4c.hpp, contract_coulomb_4c_hess: one call per quartet with all its blocks, one R
+// evaluation per primitive quartet, weights folded into one pair before the other), chosen by atom coincidence
 // (only atom sums enter the Hessian, and for every centre X the blocks XY summed over the four centres Y vanish):
 //   bra and ket on two atoms each:  (d2 ab|cd) -> AA, AB, BB;  (d1 ab|dC cd) -> AC, BC;  (ab|dC dC cd) -> CC;
 //                                   the D blocks by translational invariance (45 of 78 components computed);
 //   ket on one atom (C, D on it):   (d2 ab|cd) only; the ket blocks of the atom by invariance (21 components);
 //   bra on one atom:                (ab|d2 cd) only (CC, CD, DD); the bra blocks by invariance;
+//   bra and ket on one atom each:   (ab|r2 cd) only: the second derivative of the ket under a rigid shift of its atom
+//                                   (kHessNeedR2: the plain E with the Hermite index raised by two), the other blocks
+//                                   by invariance (W52 Q36: the O(mu) terms of CC, CD, DD, mu = cd/(c + d), cancel in
+//                                   CC + 2 CD + DD only in exact arithmetic, relative error ~ eps x the pair's largest
+//                                   exponent; r2 has no such terms and 6 instead of 21 components);
 //   all four on one atom:           skipped (zero).
+// A pair on one atom therefore needs only its plain data and r2 (never d/dA, d2/dA2, d1, d2).
+// Views are built component-minor (kHessCompMinor), the fast layout of contract_coulomb_4c_hess.
 // Accumulation: drv::HessianAccumulator, items = rows p of the quartet triangle (bra pair with every ket r <= p),
 // fixed chunks of the estimated cost, ket pairs in tiles of kTile within a chunk: bit-identical for every thread
 // count, exactly symmetric.
-// Memory (ExecOptions::buffer_bytes): if all views of the kept pairs (plain, d/dA, d2/dA2, d1, d2; E arrays) fit in
-// buffer_bytes they are built once and held for the whole call (resident mode). Otherwise (streamed mode) the ket
-// tiles are taken in phases: blocks of consecutive tiles whose ket views (plain, d/dA, d2/dA2, d2; on one atom plain,
-// d2) take at most half of buffer_bytes (at least one tile) are built once and shared; in a phase, groups of
-// consecutive chunks build the bra views (plain, d1, d2; on one atom plain) of their rows that meet the block and run
-// its tiles, a group starting only while the bra views of the running groups fit next to the block; a chunk that
-// does not fit alone runs alone and builds its bra views per tile in blocks of rows. The quartets, their order within
-// each chunk (tiles ascending, then rows, then kets), the chunks and the views (each built independently from the
-// plain pair data) are those of the resident mode, so the result is bit-identical for every buffer_bytes. Extra
-// cost: the bra views are rebuilt once per phase, those of split chunks once per tile.
+// Memory (ExecOptions::buffer_bytes): if all views of the kept pairs (plain, d/dA, d2/dA2, d1, d2; on one atom plain,
+// r2; E arrays) fit in buffer_bytes they are built once and held for the whole call (resident mode). Otherwise
+// (streamed mode) the ket tiles are taken in phases: blocks of consecutive tiles whose ket views (plain, d/dA,
+// d2/dA2, d2; on one atom plain, r2) take at most half of buffer_bytes (at least one tile) are built once and shared;
+// in a phase, groups of consecutive chunks build the bra views (plain, d1, d2; on one atom plain) of their rows that
+// meet the block and run its tiles, a group starting only while the bra views of the running groups fit next to the
+// block; a chunk that does not fit alone runs alone and builds its bra views per tile in blocks of rows. The
+// quartets, their order within each chunk (tiles ascending, then rows, then kets), the chunks and the views (each
+// built independently from the plain pair data) are those of the resident mode, so the result is bit-identical for
+// every buffer_bytes. Extra cost: the bra views are rebuilt once per phase, those of split chunks once per tile.
 //
 // Screening (opt.screening as coulomb_4c_gradient; Estimate is treated as Rigorous; docs/implementation.md part 2,
 // section 5.6): pair factors Q (exact: sqrt of the largest (ab|ab)), Qd >= the Coulomb norm of every first
@@ -105,12 +113,20 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
   const size_t n = O.nbf, n2 = n * n, n3 = 3 * static_cast<size_t>(natom);
   drv::require_hessian_ptr(out, n3 * n3, what, "out");
   if (count) *count = {};
-  std::fill(out, out + n3 * n3, 0.0);
-  if (nterm == 0 || n == 0 || n3 == 0 || (cj == nullptr && ck == nullptr)) return;
+  if (nterm == 0 || n == 0 || n3 == 0 || (cj == nullptr && ck == nullptr)) {
+    std::fill(out, out + n3 * n3, 0.0);
+    return;
+  }
   drv::require_hessian_ptr(Da, nterm * n2, what, "Da");
+  // the cap is checked before out is cleared: a refused call leaves out as it was
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_4c_hessian",
+                                    [&] { return drv::thread_need(Workload::Coulomb4cHessian, orb, opt, {}); });
   drv::require_hessian_ptr(Db, nterm * n2, what, "Db");
+  std::fill(out, out + n3 * n3, 0.0);
   const int nt = opt.nthreads;
-  const double tau = drv::ctr::screen_threshold(opt);
+  const double tau = drv::ctr::screen_threshold_finite(opt, Da, nterm * n2) > 0.0
+                         ? drv::ctr::screen_threshold_finite(opt, Db, nterm * n2)
+                         : 0.0;
   const bool scr = tau > 0.0;
   const Angular ang = orb.angular();
 
@@ -229,8 +245,8 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
       return npp * static_cast<size_t>(md::nherm(L + order)) * ((static_cast<size_t>(ncomp) * nr + 3) & ~size_t{3});
     };
     const size_t b0 = v(1, 0), a1 = v(3, 1), a2 = v(6, 2), d1 = v(6, 1), d2 = v(21, 2);
-    const bool one = on_one_atom(k);
-    return VSize{b0 + a1 + a2 + d1 + d2, one ? b0 : b0 + d1 + d2, one ? b0 + d2 : b0 + a1 + a2 + d2};
+    if (on_one_atom(k)) return VSize{b0 + a2, b0, b0 + a2};  // plain + r2 (6 components, L + 2, as d2/dA2)
+    return VSize{b0 + a1 + a2 + d1 + d2, b0 + d1 + d2, b0 + a1 + a2 + d2};
   };
   auto plan_sizes = [&](const std::vector<int>& nk) {
     size_t s = 0;
@@ -262,10 +278,13 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
   std::vector<kernel::HessPair> hp(resident ? K_ : 0);
   std::vector<drv::PooledArena> arena(resident ? std::min<size_t>(K_, 64) : 0);
   if (resident) {
-    constexpr unsigned kNeed = kernel::kHessNeedA | kernel::kHessNeedAA | kernel::kHessNeedD1 | kernel::kHessNeedD2;
+    constexpr unsigned kNeed = kernel::kHessNeedA | kernel::kHessNeedAA | kernel::kHessNeedD1 | kernel::kHessNeedD2 |
+                               kernel::kHessCompMinor;
+    constexpr unsigned kNeed1 = kernel::kHessNeedR2 | kernel::kHessCompMinor;  // pair on one atom
     drv::parallel_tasks(arena.size(), nt, [&](size_t c, drv::ThreadState&) {
       for (size_t k = c; k < K_; k += arena.size())
-        hp[k] = kernel::make_hess_pair(O.v[all[kept[k]].i], O.v[all[kept[k]].j], ang, kNeed, *arena[c]);
+        hp[k] = kernel::make_hess_pair(O.v[all[kept[k]].i], O.v[all[kept[k]].j], ang,
+                                       on_one_atom(k) ? kNeed1 : kNeed, *arena[c]);
     });
   }
   if (count) {
@@ -283,7 +302,7 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
       }
       const kernel::HessPair& h = hp[k];
       count->pair_doubles += view_doubles(h.base) + view_doubles(h.da) + view_doubles(h.daa) +
-                             view_doubles(h.d1) + view_doubles(h.d2);
+                             view_doubles(h.d1) + view_doubles(h.d2) + view_doubles(h.r2);
     }
     if (resident) count->held_doubles = count->pair_doubles;
     count->streamed = !resident;
@@ -398,15 +417,26 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
       sym6(v + 15, deg, G[c0 + 1][c0 + 1]);
     };
     double v21[21];
-    if (bra1) {  // ket second derivatives; the bra (one atom) by invariance
-      kernel::contract_coulomb_4c_deriv(ab.base, cd.d2, opt.omega, st.ws, W, 21, false, v21);
+    using kernel::Hess4cBlock;
+    if (bra1 && ket1) {  // rigid-shift second derivative of the ket atom; the bra atom by invariance
+      double v6[6];
+      const Hess4cBlock b{&ab.base, 1, &cd.r2, 6, v6, true, true};
+      kernel::contract_coulomb_4c_hess(ab.base, cd.base, opt.omega, st.ws, W, &b, 1);
+      sym6(v6, deg, G[2][2]);
+      S[0] = 2;
+      ns_ = 1;
+      atk = at[0];
+    } else if (bra1) {  // ket second derivatives; the bra (one atom) by invariance
+      const Hess4cBlock b{&ab.base, 1, &cd.d2, 21, v21, true, true};
+      kernel::contract_coulomb_4c_hess(ab.base, cd.base, opt.omega, st.ws, W, &b, 1);
       put21(v21, 2);
       S[0] = 2;
       S[1] = 3;
       ns_ = 2;
       atk = at[0];
     } else if (ket1) {  // bra second derivatives; the ket (one atom) by invariance
-      kernel::contract_coulomb_4c_deriv(ab.d2, cd.base, opt.omega, st.ws, W, 21, true, v21);
+      const Hess4cBlock b{&ab.d2, 21, &cd.base, 1, v21, true, true};
+      kernel::contract_coulomb_4c_hess(ab.base, cd.base, opt.omega, st.ws, W, &b, 1);
       put21(v21, 0);
       S[0] = 0;
       S[1] = 1;
@@ -414,9 +444,10 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
       atk = at[2];
     } else {  // A, B, C computed; D by invariance
       double v18[18], v6[6];
-      kernel::contract_coulomb_4c_deriv(ab.d2, cd.base, opt.omega, st.ws, W, 21, true, v21);
-      kernel::contract_coulomb_4c_deriv2(ab.d1, cd.da, opt.omega, st.ws, W, 6, 3, v18);
-      kernel::contract_coulomb_4c_deriv(ab.base, cd.daa, opt.omega, st.ws, W, 6, false, v6);
+      const Hess4cBlock b[3] = {{&ab.d2, 21, &cd.base, 1, v21, true, true},
+                                {&ab.d1, 6, &cd.da, 3, v18, true, true},
+                                {&ab.base, 1, &cd.daa, 6, v6, true, true}};
+      kernel::contract_coulomb_4c_hess(ab.base, cd.base, opt.omega, st.ws, W, b, 3);
       put21(v21, 0);
       for (int e = 0; e < 9; ++e) {
         G[0][2][e] = deg * v18[e];
@@ -475,9 +506,10 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
     // ascending, kets ascending.
     auto make = [&](size_t k, bool as_bra, Workspace& w) {
       const bool one = on_one_atom(k);
-      const unsigned nd = as_bra ? (one ? 0u : kernel::kHessNeedD1 | kernel::kHessNeedD2)
-                                 : (one ? kernel::kHessNeedD2
-                                        : kernel::kHessNeedA | kernel::kHessNeedAA | kernel::kHessNeedD2);
+      const unsigned nd = kernel::kHessCompMinor |
+                          (as_bra ? (one ? 0u : kernel::kHessNeedD1 | kernel::kHessNeedD2)
+                                  : (one ? kernel::kHessNeedR2
+                                         : kernel::kHessNeedA | kernel::kHessNeedAA | kernel::kHessNeedD2));
       return kernel::make_hess_pair(O.v[all[kept[k]].i], O.v[all[kept[k]].j], ang, nd, w);
     };
     const size_t ntile = (K_ + kTile - 1) / kTile;

@@ -217,6 +217,9 @@ Derivative components come first: `[centre][xyz]` for blocks, `[xyz]` for the wh
 | `nuclear_charge_deriv` | `[ncharge][3]` | `3k + x` |
 | `*_gradient` helpers | `[natom][3]` | `3*atom + x` |
 | `*_hessian` helpers (`hessians.hpp`) | `[3 natom][3 natom]` | `(3*A + x)*3*natom + 3*B + y` |
+| `multipole_hessian(b, O, order, D)` | `[comp][3 natom][3 natom]` | `(k*3*natom + 3*A + x)*3*natom + 3*B + y` |
+| `nuclear_deriv_atoms`, `ecp_deriv_atoms` | `[atoms][3][mu][nu]` | `((k*3 + x)*n + mu)*n + nu` |
+| `multipole_deriv_atoms` | `[atoms][3][comp][mu][nu]` | `(((k*3 + x)*ncomp + c)*n + mu)*n + nu` |
 
 ### Contracted drivers (`density_fitting.hpp`, `fock.hpp`)
 
@@ -274,15 +277,20 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   | `nuclear_hessian(b, q, D, qatom)` | `sum D_mn d^2 V_mn`, `V = -sum_k q_k/\|r - C_k\|` (all blocks, charges included) | `bite_nuclear_hessian` |
   | `coulomb_2c_hessian(aux, c, c2)` | `sum c_P c2_Q d^2(P\|Q)` | `bite_coulomb_2c_hessian` |
   | `coulomb_3c_hessian(orb, aux, D, c)` | `sum D_mn c_P d^2(mn\|P)` (density convention of `coulomb_3c_gradient`) | `bite_coulomb_3c_hessian` |
+  | `coulomb_2c_hessian_general(aux, G)` | `sum G_PQ d^2(P\|Q)` (general weights, BITE #50; `G = c c2^T` gives `coulomb_2c_hessian` bit for bit) | `bite_coulomb_2c_hessian_general` |
+  | `coulomb_3c_hessian_general(orb, aux, Gamma)` | `sum Gamma_mn^P d^2(mn\|P)` (general weights, e.g. the RI-K term; dense `[mu][nu][P]` or a `Coulomb3cWeights` callback per shell pair) | `bite_coulomb_3c_hessian_general` (dense), `bite_coulomb_3c_hessian_general_cb` (callback) |
+  | `coulomb_3c_hessian_lowrank(orb, aux, a, b, c, rank)` | `sum Gamma_mn^P d^2(mn\|P)`, `Gamma_mn^P = sum_t a_mt b_nt c_Pt` (factor form of the RI-K term, rank `nocc (nocc + 1) / 2`; route chosen from the rank) | `bite_coulomb_3c_hessian_lowrank` |
   | `coulomb_4c_hessian(orb, Da, Db, cj, ck)` | `sum_t cj[t] Da_mn Db_ls d^2(mn\|ls) + ck[t] Da_ml Db_ns d^2(mn\|ls)` (arguments and density conventions of `coulomb_4c_gradient`) | `bite_coulomb_4c_hessian` |
   | `ecp_hessian(b, centers, D)` (`ecp.hpp`) | `sum D_mn d^2 U_mn`, semi-local ECP (function and ECP-centre blocks; centres move with `EcpCenter::atom`, `-1` fixed, as `ecp_gradient`) | `bite_ecp_hessian` |
+  | `multipole_hessian(b, O, order, D)` | `sum D_mn d^2 M^c_mn` per multipole component `c` (order 0..4, components of `multipole`), `[comp][3 natom][3 natom]`; origin `O` fixed, so the row sums are the origin derivative `e_y(c) g^(c - e_y)`, not zero | `bite_multipole_hessian` |
 
   `opt.omega` selects the operator of the Coulomb classes as everywhere and is checked as everywhere (finite,
   `|omega| <= max_abs_omega`, else `std::invalid_argument`); the one-electron and ECP classes ignore it unchecked.
   Every exponent `Basis` accepts (`<= max_exponent(l)`) gives finite Hessians up to `l = 8`.
   libcint's `ipip` / `ip1ip2` integrals apply two electron gradients, so the signs cancel: bite `d^2/dA dA` =
   libcint `int1e_ipipovlp` / `ipipkin` / `ipipnuc` / `int2c2e_ipip1`, `d^2/dA dB` = `int1e_ipovlpip` / `ipkinip` /
-  `ipnucip` / `int2c2e_ip1ip2`, the charge blocks of `V` = `int1e_ipiprinv` / `iprinvip`; for `(ab|c)`:
+  `ipnucip` / `int2c2e_ip1ip2`, the charge blocks of `V` = `int1e_ipiprinv` / `iprinvip`, the dipole blocks of
+  `multipole_hessian` (order 1) = `int1e_ipipr` (`[u][v][c]`) / `int1e_iprip` (`[u][c][v]`) with the common origin `O`; for `(ab|c)`:
   `int3c2e_ipip1` (AA), `ipvip1` (AB), `ip1ip2` (AC), `ipip2` (CC); for `(ab|cd)`: `int2e_ipip1` (AA), `ipvip1` (AB),
   `ip1ip2` (AC). A function on an ECP centre (same atom and
   position) moves with it, as in `ecp_gradient`. The RI-J/K Hessians follow (design: `S6_HESSIAN_DESIGN.md`); every
@@ -297,7 +305,37 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
   Differentiated shells `l <= 9` (a first derivative). `ecp_deriv_atoms(b, centers, atoms)` (`ecp.hpp`; C:
   `bite_ecp_deriv_atoms`) is the same for the ECP matrix `U`: functions of the atom and ECP centres with
   `EcpCenter::atom` equal to it move, `sum D out[k][x]` = `ecp_gradient` component `3 atoms[k] + x` (screening off),
-  shells `l <= 10` (the limits of `ecp_gradient`). `ri_jk_deriv` follows.
+  shells `l <= 10` (the limits of `ecp_gradient`). `multipole_deriv_atoms(b, O, order, atoms)` (C:
+  `bite_multipole_deriv_atoms`) is the same for the multipole integrals: `out[k][x][c][mu][nu]`, functions of the atom
+  moving, origin `O` fixed, so the sum over every atom is `-dM^c/dO_x = e_x(c) M^(c - e_x)` (dipole: `delta_{c x} S`),
+  not zero; shells `l <= 9`, order 0..4. `ri_jk_deriv` follows.
+* Derivatives of the X2C-1e integral `W` of `pnucp` (`relativistic.hpp`, BITE #45): `pnucp_deriv_atoms(b, q, qatom,
+  atoms)` (C: `bite_pnucp_deriv_atoms`) and `pnucp_gradient(b, q, D, qatom)` (C: `bite_pnucp_gradient`) follow
+  `nuclear_deriv_atoms` and `nuclear_gradient` in everything (layouts, atom mapping of shells and charges, argument
+  checks, symmetry, bit-identical threads); `sum D out[k][x]` = `pnucp_gradient` component `3 atoms[k] + x`. bite
+  `dW/dA = -` libcint `int1e_ippnucp`. Differentiated shells `l <= 8` (the centre derivative needs `l + 1`).
+* Per-atom contracted RI derivatives (`derivatives.hpp`, BITE #51; C: `bite_coulomb_3c_deriv_atoms_density`,
+  `bite_coulomb_3c_deriv_atoms_coefficients`, `bite_coulomb_2c_deriv_atoms`): the total derivative with respect to atom
+  `atoms[k]` (orbital and auxiliary functions through `Shell::atom`), contracted over one index. Layouts are row-major
+  and `out` is overwritten: `coulomb_3c_deriv_atoms_density(orb, aux, D, atoms)` writes
+  `[ndens][atoms.size()][3][naux]`, `coulomb_3c_deriv_atoms_coefficients(orb, aux, c, atoms)` writes
+  `[nvec][atoms.size()][3][nbf][nbf]` (exactly symmetric) and `coulomb_2c_deriv_atoms(aux, c, atoms)` writes
+  `[nvec][atoms.size()][3][naux]`. `D` follows the density convention of `coulomb_3c_gradient` (not required
+  symmetric). The atom list follows the rules of `nuclear_deriv_atoms`, any `opt.omega`, shells `l <= 9`. Contracting
+  with `c` or `D` gives `coulomb_3c_gradient`, and contracting the 2c form gives `coulomb_2c_gradient`.
+* Per-atom derivative J and K matrices (`hessians.hpp`, BITE #49): `coulomb_4c_deriv_jk(orb, ndens, D, atoms, J, K)` (C:
+  `bite_coulomb_4c_deriv_jk`) gives the derivative Coulomb and exchange matrices `J[d][k][x][mu][nu] = sum D_{la si}
+  d(mu nu|la si)/dR_{atoms[k], x}` and `K[d][k][x][mu][nu] = sum D_{la si} d(mu la|nu si)/dR_{atoms[k], x}`
+  (`[ndens][atoms.size()][3][nbf][nbf]`; the `J`, `K` of `build_jk` differentiated, `D` symmetrised, `J` or `K` null =
+  not computed): `sum D' J[d][k][x]` = `coulomb_4c_gradient(orb, D', D[d], cj = 1)` component `3 atoms[k] + x` (`K`:
+  `ck = 1`). The same list and batching rules (an atom's matrices agree for every list to rounding: the list changes
+  only the summation order); shells `l <= 9`.
+* MO-transformed per-atom RI derivatives (`derivatives.hpp`, follow-up of BITE #51; C:
+  `bite_coulomb_3c_deriv_atoms_mo`, `bite_coulomb_3c_deriv_atoms_half`): the same total derivative with the orbital
+  indices transformed. `coulomb_3c_deriv_atoms_mo(orb, aux, c1, c2, atoms)` writes `[atoms.size()][3][nmo1][nmo2][naux]`
+  with `out[k][x][p][i][P] = sum_mn c1[m][p] c2[n][i] d(mn|P)/dR`, `coulomb_3c_deriv_atoms_half(orb, aux, c2, atoms)`
+  writes `[atoms.size()][3][nbf][nmo2][naux]` (c1 = identity). Coefficients are row-major `[AO][MO]`
+  (`MOCoefficients`). The streamed overloads pass `block = out[k]` to `sink(k, block)` for k in list order.
 
 ## 7. Equality and symmetry guarantees
 
@@ -307,3 +345,14 @@ C ABI: identical layouts; every array argument carries its length (`nout`, `nD`,
 * Driver results are bit-identical across thread counts, the `DensityFitter` Cholesky path included (fixed-tile
   factorisation and inverse root). Only its eigen path needs the metric thread count held fixed, see
   [guide.md](guide.md#7-threading).
+
+## 8. Code examples in the documents
+
+Every ```` ```cpp ```` and ```` ```c ```` fence in `README.md` and `docs/*.md` is compiled by the ctest `docs.examples_compile`
+(`tools/check_doc_examples.py`, shared setup `tests/docs/prelude.hpp`: water / def2-SVP with `atoms`, `basis` (= `orb`), `aux`,
+`D`, `W`, `n`, `natom`, `naux`, `nuclei`, `batch`, ...). A block with `int main(` is a complete program, built and run from the
+source directory (a `// prints: text` comment must then appear in its output). Any other block is a snippet: compiled as a function body,
+`#include` lines hoisted, run. Fence flags: ```` ```cpp compile-only ```` (compile, do not run), ```` ```cpp nocompile ```` (pseudo-code or a
+fragment of a larger program, skipped). `inline`/`template` blocks go to file scope. A block directly under a
+`Source: ...` line is a verbatim source excerpt checked by `tools/report/check_excerpts.py` instead. ````c` blocks are complete
+programs, syntax-checked against `bite.h`. Change an API: run the test, fix the document, do not mark it `nocompile`.

@@ -6,6 +6,7 @@
 // is never range separated).
 //   point_potential           out[g][mu][nu] = A[g][mu][nu]                   npts * nbf^2 doubles (small cases, tests)
 //   contract_point_potential  G[g][mu] = sum_nu A[g][mu][nu] F[g][nu]          F, G: npts x nbf row-major
+//                             (also for ndens F_s at once, A evaluated once: issue #46, see the overload)
 // The contracted form never stores A (production entry: 1e4..1e6 points). points = 3 * npts doubles (x y z per
 // point). Outputs are OVERWRITTEN. A is exactly symmetric in mu <-> nu (point_potential mirror elements are
 // bit-identical).
@@ -27,9 +28,26 @@
 //                              => |G_screened - G_unscreened| < nbf * threshold for every element.
 // (Up to the rounding of the bound, ~1e-16 relative.) Default threshold 1e-14; Screening::off() computes every
 // (pair, point) combination.
+// The rule is first applied per block of 128 consecutive points (blocks of 8 or more; issue #47): with the block's
+// bounding sphere and, per shell, the largest and the smallest of the points' factor maxima, a pair is skipped for the
+// whole block if its bound at the sphere's nearest distance times the largest factors is below the threshold, and kept
+// at every point without a per-point test if its bound at the farthest distance times the smallest factors is not. Each
+// outcome implies the per-point rule's outcome at every point of the block (compared with a 1e-12 relative margin, far
+// above the rounding), so the skipped (pair, point)s and the results are exactly those of the per-point rule
+// (bit-identical to the code before issue #47 for every threshold and every input; a block with a NaN or infinite
+// coordinate takes the per-point test). The block tests pay off for points in spatial order, consecutive points close
+// together (a grid sorted into spatial blocks); scattered points fall through to the per-point test.
 //
-// REPRODUCIBILITY. Tasks are blocks of points; each G row (A slice) is owned by one task and accumulated over the
-// shell pairs in a fixed order: results are BIT-IDENTICAL for every thread count.
+// REPRODUCIBILITY. Tasks are blocks of points, or consecutive ranges of a block's shell pairs (segments; their number
+// depends on the data shape only: contracted values below 48 blocks of 128 points whose second segments' G rows fit
+// 64 MiB, every gradient call); each G row (A slice) is accumulated over the pairs of a task in a fixed order and the
+// segments' partial sums are added in segment order: results are BIT-IDENTICAL for every thread count. Since W52 Q24
+// (segments; for small products one fused multiply-add chain per element for the Hermite-to-AO product instead of
+// the BLAS) results differ from earlier versions by rounding only (about 1e-15 of the largest element; gradient up to
+// 1e-14). The baseline kernels (BITE_ISA=baseline) differ from the default AVX2 ones by rounding only: potentials up
+// to 7e-15, gradients up to 6e-14 of the largest element (review R29 of 251def4, shells up to l = 9).
+// MEMORY: contracted values with two segments hold the second segments' G rows in a per-call buffer (blocks x ndens
+// x nbf x 128 doubles, at most 64 MiB) outside ExecOptions::workspace_bytes_max.
 //
 // PLAN. Every call without a plan rebuilds the shell-pair data (benzene / def2-SVP, 1 thread: about 0.7 ms, half of
 // a one-point call). PointPotentialPlan builds them once per basis; the overloads taking a plan give results
@@ -57,6 +75,23 @@ void point_potential(const Basis& basis, std::size_t npts, const double* points,
 /// G[g][mu] = sum_nu A[g][mu][nu] F[g][nu]; F and G npts x nbf row-major (G overwritten, must not alias F).
 void contract_point_potential(const Basis& basis, std::size_t npts, const double* points, const double* F, double* G,
                               const ExecOptions& opt = {});
+
+/// Several densities in one call (issue #46): G_s[g][mu] = sum_nu A[g][mu][nu] F_s[g][nu] for s < ndens, with A
+/// evaluated once per (shell pair, point block) and applied to every F_s (UHF alpha / beta, the two factors of a
+/// non-symmetric density, batched response densities). F and G hold ndens npts x nbf matrices one after another
+/// ([s][g][mu], index (s * npts + g) * nbf + mu; G overwritten, must not overlap F). ndens = 0: nothing to do.
+/// SCREENING. The rule of the single-density call with the factor maxima taken over all densities: a (pair, point)
+/// is skipped only if the single-density rule skips it for EVERY F_s (fl(S f) is monotone in f, so the kept set is
+/// exactly the union of the single-density kept sets, block tests included). Every dropped term |A F_s| is still
+/// below the threshold, so each G_s keeps the single call's bound |G_s - G_s(unscreened)| < nbf * threshold.
+/// BIT-IDENTITY. ndens = 1 is bit-identical to the single-density call (same code path). For ndens > 1 each G_s
+/// equals the single call with F_s exactly when no other density keeps a (pair, point) that F_s alone would skip;
+/// otherwise G_s gains those terms (each |A F_s| < threshold, i.e. closer to the unscreened result) and the kept
+/// (pair, point)s of a block form a larger gemm, so G_s can differ from the single call by those terms plus
+/// rounding (bounded by nbf * threshold + rounding per element). Bit-identical for every thread count, and with
+/// and without a plan; G_s depends on the other densities only through the kept set.
+void contract_point_potential(const Basis& basis, std::size_t npts, const double* points, std::size_t ndens,
+                              const double* F, double* G, const ExecOptions& opt = {});
 
 /// npts = points.size() / 3 (must divide exactly).
 std::vector<double> point_potential(const Basis& basis, std::span<const double> points, const ExecOptions& opt = {});
@@ -97,10 +132,40 @@ std::vector<double> contract_point_potential(const Basis& basis, std::span<const
 /// point_gradient[point][xyz] gives the operator response of each point, with the AOs fixed.
 /// Both outputs are overwritten and must be disjoint from one another and the inputs.
 /// All shell atom indices must be in [0, basis_gradient.size()/3), and shell l must be <= 9.
-/// Supports Coulomb, erf and erfc.
-/// The derivative evaluates all shell pairs with the usual primitive screening. Results are bit-identical
-/// across integral thread counts for the same inputs.
+/// Supports Coulomb, erf and erfc. Results are bit-identical across integral thread counts for the same inputs.
+///
+/// SCREENING (opt.screening, as contract_point_potential: default threshold 1e-14, Estimate treated as Rigorous;
+/// Screening::off() or threshold 0 evaluates every (pair, point), bit-identical to the unscreened code before
+/// issue #42). With the Gaussian envelopes of the shell values and of their first centre derivatives
+/// (|d/dA_x f(r)| <= M' exp(-a' |r - A|^2), from the l+1 / l-1 shells of the derivative; internal
+/// drivers/hessian_bounds.hpp), the pair envelopes Da (A derivative times b) and Db (a times B derivative), with
+/// heights S = W (pi/p)^{3/2}, bound every centre derivative of every element of the pair:
+///     |d/dA_x (mu nu|w_g)|, |d/dB_x (mu nu|w_g)| <= Bd_ab(r_g) = max over Da, Db of S min(2 sqrt(p/pi), 1/|P - r_g|).
+/// A (pair, point) is skipped if Bd_ab(r_g) * max(L_a R_b, L_b R_a) < threshold, with L_s / R_s the largest
+/// |left[g][mu]| / |right[g][mu]| over the functions of shell s, i.e. every dropped term
+/// |left[g][mu] right[g][nu] d(mu nu|w_g)| is below the threshold. Hence each skipped (pair, point) changes each of
+/// its gradient components by less than 2 n_a n_b threshold (n_a, n_b: functions of the shells), the basis
+/// gradient of an atom by at most twice that, and point_gradient[g] by less than 2 nbf^2 threshold in total (up
+/// to the rounding of the bound, ~1e-16 relative). A whole block of 128 points is tested first with its bounding
+/// sphere: skipped if the bound at the nearest distance times the block maxima of the factors is below the
+/// threshold, kept whole (no per-point test) if the bound at the farthest distance times the block minima of the
+/// per-point factors is not; a pair is dropped for all points if its bound at distance 0 times the maxima over all
+/// points is below the threshold. A (pair, point) the rule would skip may thus be kept, never the reverse. The
+/// plan overload uses the same rule (envelopes kept in the plan).
 void contract_point_potential_gradient(const Basis& basis, std::span<const double> points,
+                                       std::span<const double> left, std::span<const double> right,
+                                       std::span<double> basis_gradient, std::span<double> point_gradient,
+                                       const ExecOptions& opt = {});
+
+/// ndens factor pairs in one call (issue #46): for s < ndens the gradient of sum_g left_s[g]^T A[g] right_s[g],
+/// with the derivative integrals evaluated once per (shell pair, point block) and contracted with every pair.
+/// left and right hold ndens [point][AO] matrices one after another (each npts * nbf), basis_gradient ndens
+/// [atom][xyz] blocks (natom = basis_gradient.size() / (3 ndens)), point_gradient ndens [point][xyz] blocks
+/// (ndens * 3 * npts). ndens = 0 requires empty factors and outputs. Screening: the rule above with lr the largest
+/// over the factor pairs (a (pair, point) is skipped only if it would be skipped for every pair, the block tests
+/// likewise), so each density keeps the per-element bounds above. ndens = 1 is bit-identical to the call above;
+/// for ndens > 1 a density can gain (pair, point)s another density keeps (each such term below the threshold).
+void contract_point_potential_gradient(const Basis& basis, std::span<const double> points, std::size_t ndens,
                                        std::span<const double> left, std::span<const double> right,
                                        std::span<double> basis_gradient, std::span<double> point_gradient,
                                        const ExecOptions& opt = {});
@@ -172,11 +237,19 @@ void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, 
                               double* G, const ExecOptions& opt = {});
 std::vector<double> contract_point_potential(const PointPotentialPlan& plan, std::span<const double> points,
                                              std::span<const double> F, const ExecOptions& opt = {});
+/// The ndens-density contract_point_potential with the plan's basis and pair data (same layout and results).
+void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, const double* points,
+                              std::size_t ndens, const double* F, double* G, const ExecOptions& opt = {});
 
 /// contract_point_potential_gradient with the plan's basis and pair data; the plan must have been built with
 /// with_gradient = true (else std::invalid_argument). Same layout and results as the overload with a Basis.
 void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span<const double> points,
                                        std::span<const double> left, std::span<const double> right,
+                                       std::span<double> basis_gradient, std::span<double> point_gradient,
+                                       const ExecOptions& opt = {});
+/// The ndens-factor-pair contract_point_potential_gradient with the plan's data (same layout and results).
+void contract_point_potential_gradient(const PointPotentialPlan& plan, std::span<const double> points,
+                                       std::size_t ndens, std::span<const double> left, std::span<const double> right,
                                        std::span<double> basis_gradient, std::span<double> point_gradient,
                                        const ExecOptions& opt = {});
 

@@ -89,7 +89,7 @@ struct Contract3 {
   std::vector<size_t> lgrp;           // l groups of jset: [lgrp[g], lgrp[g + 1])
 
   Contract3(const Shells& o, const Shells& x, FitMetric m, Mode md, const ExecOptions& op, size_t ndv, const double* inp)
-      : O(o), X(x), metric(m), mode(md), opt(op), tau(screen_threshold(op)), nd(ndv), in(inp) {
+      : O(o), X(x), metric(m), mode(md), opt(op), tau(screen_threshold_finite(op, inp, md == Mode::Gamma ? ndv * o.nbf * o.nbf : ndv * x.nbf)), nd(ndv), in(inp) {
     const bool scr = tau > 0.0;
     const int nt = opt.nthreads;
     const size_t n = O.nbf, naux = X.nbf;
@@ -483,6 +483,13 @@ struct Contract3 {
   }
 };
 
+drv::ThreadNeed contract_need(const Basis& orb, const Basis& aux, const ExecOptions& opt, size_t nd) {
+  WorkspaceArgs a;
+  a.aux = &aux;
+  a.ndens = nd;
+  return drv::thread_need(Workload::ContractThreeCenter, orb, opt, a);
+}
+
 }  // namespace
 
 void contract_3c_density(const Basis& orb, const Basis& aux, FitMetric metric, std::size_t ndens, const double* D,
@@ -499,6 +506,9 @@ void contract_3c_density(const Basis& orb, const Basis& aux, FitMetric metric, s
     std::fill(gamma, gamma + ndens * m, 0.0);
     return;
   }
+  // Coulomb metric only (the estimate's); the overlap metric ignores workspace_bytes_max
+  const drv::WorkspaceBudget budget(metric == FitMetric::Coulomb ? opt : ExecOptions{}, "bite::contract_3c_density",
+                                    [&] { return contract_need(orb, aux, opt, ndens); });
   const Contract3 c3(O, X, metric, Mode::Gamma, opt, ndens, D);
   c3.run_gamma(gamma);
 }
@@ -528,6 +538,8 @@ void contract_3c_coefficients(const Basis& orb, const Basis& aux, FitMetric metr
     std::fill(J, J + nvec * n * n, 0.0);
     return;
   }
+  const drv::WorkspaceBudget budget(metric == FitMetric::Coulomb ? opt : ExecOptions{},
+                                    "bite::contract_3c_coefficients", [&] { return contract_need(orb, aux, opt, nvec); });
   const Contract3 c3(O, X, metric, Mode::J, opt, nvec, c);
   c3.run_j(J);
 }

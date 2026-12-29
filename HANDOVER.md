@@ -652,7 +652,7 @@ be deleted; ask Daniel first if disk space is not a problem he raised.
 | `tools/report/` | `check_excerpts.py` (verifies that the code excerpts in `implementation.md` and `pitfalls.md` are still verbatim source; run it after changing code those documents quote, and update line numbers), page generator for the report artifact |
 
 Build options: `BITE_OPENMP` (OFF, SYSTEM, LLVM, IOMP), `BITE_BLAS` (NONE, MKL, ACCELERATE,
-OPENBLAS), `BITE_ARCH` (portable, x86-64-v3, native), `BITE_BUILD_SHARED`,
+OPENBLAS), `BITE_ARCH` (portable (default), x86-64-v3, native), `BITE_BUILD_SHARED`,
 `BITE_BUILD_TESTS`, `BITE_BUILD_BENCH`, `BITE_WITH_LIBCINT_REF` (default ON on Windows,
 uses `D:/NoSpherA2_work/libcint` with NoSpherA2's clang-cl patch step, see
 `cmake/LibcintRef.cmake`). Presets: `win-clang-release`, `win-clang-debug`, `win-clang-asan`;

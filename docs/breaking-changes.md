@@ -20,7 +20,84 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ---
 
+## W52 q29 (cross-review fixes, branch claude/w52-q29-xrevfix)
+
+Valid finite inputs give the same bits, except the portable clang build of the two per-atom 3c derivative drivers
+below.
+
+- `coulomb_3c_hessian`, `coulomb_3c_hessian_general` and `coulomb_3c_hessian_lowrank` (C++) throw
+  `std::invalid_argument` for a NaN screening threshold with screening enabled, as every other screening driver and
+  their C functions do (`docs/robustness.md` section 2); they ran unscreened.
+- `ri_jk_gradient` with a NaN or inf in an exchange density returns an all-NaN gradient; it threw
+  `std::invalid_argument` (MKL) or `std::runtime_error` (no BLAS); C status `BITE_OK` instead of
+  `BITE_ERR_INVALID_ARGUMENT` / `BITE_ERR_INTERNAL`.
+- `coulomb_3c_hessian_lowrank` with a non-finite factor and rank >= 10 returns the NaN as with `Screening::off()`
+  (it dropped it).
+- Portable clang builds on AVX2 + FMA CPUs: `coulomb_3c_deriv_atoms_density` / `_coefficients` (and their C functions)
+  now run the AVX2 copies of their kernels and give the bits of an `x86-64-v3` build (rounding-level change).
+- **On your side:** nothing; DUSK passes its finite `integral_threshold`, and neither consumer relies on the exceptions.
+
+---
+
+## W52 q19 (robustness, branch claude/w52-q19-robust)
+
+Stricter validation only; valid inputs give the same bits.
+
+- `Basis` throws `std::invalid_argument` for an `Angular` or `Normalization` value that is not an enumerator (the C API
+  rejected them already).
+- `pair_blocks_size` throws `std::invalid_argument` when the two bases have different `Angular` (it returned a size
+  that no 3c driver accepts).
+- `bite_ao_values`, `bite_ao_values_subset`, `bite_ao_shell_radii` reject `nthreads` > 4096 as every other function
+  with options does (they ignored it, being serial).
+- Additions: `docs/robustness.md`, `tests/unit/test_robustness.cpp`, `tests/fuzz/fuzz_capi.cpp` (CMake option
+  `BITE_BUILD_FUZZ`).
+- **On your side:** nothing; DUSK and NoSpherA2 call none of these with the rejected values.
+
+---
+
 ## Not yet released (after 808ff6a)
+
+- **`contract_point_potential_gradient` (with and without a `PointPotentialPlan`) now honours
+  `ExecOptions::screening`** (issue #42; it was ignored and every shell pair was evaluated at every point). With the
+  default threshold (1e-14) results change within the per-term allowance documented in `bite/point_potential.hpp`
+  (every dropped term `left[g][mu] right[g][nu] d(mu nu|w_g)` below the threshold): benzene / def2-SVP, 18000
+  points, by up to 3.3e-12 at 1e-14 and 1.1e-9 at 1e-12, against a largest gradient component of 24. What to change
+  on your side: nothing, unless you need the old bits: pass `Screening::off()` or threshold 0, which give the
+  unscreened results bit for bit. DUSK (`src/cosx/cosx.cpp:477`) already passes its `integral_threshold` in these
+  options, which is what issue #42 asked for.
+
+- New (BITE #45): `pnucp_deriv_atoms` and `pnucp_gradient` in `bite/relativistic.hpp` (C: `bite_pnucp_deriv_atoms`,
+  `bite_pnucp_gradient`), first derivatives of `pnucp` with the conventions of `nuclear_deriv_atoms` /
+  `nuclear_gradient`. Additions only; the code of `pnucp` itself is unchanged. What to change on your side: nothing.
+
+- **`BITE_ARCH` defaults to `portable` on every platform** (issue #52; was `x86-64-v3` on x86-64 except Apple).
+  BITE is then compiled with the flags the build or the parent project sets, no longer with a hard `-march=x86-64-v3`
+  that overrode a parent's ISA choice (NoSpherA2's SSE4.2 build got AVX2/FMA objects and died with SIGILL).
+  `x86-64-v3` and `native` stay available. **What to change on your side:** a parent that relied on the old default
+  now gets ITS OWN flags for BITE, which for most parents means SSE2 and a silent slowdown (measured 1.48x the time,
+  geometric mean over 3c/4c cases, 1.16x to 1.83x, `docs/benchmarks.md`): DUSK (`add_subdirectory` without `BITE_ARCH`)
+  must pass `-DBITE_ARCH=x86-64-v3` or build with `-mavx2 -mfma` (the latter measured 0.98x, i.e. no loss); NoSpherA2
+  already forces `portable`; standalone builds, CI scripts and benchmarks that rely on the default pass
+  `-DBITE_ARCH=x86-64-v3` (verify and `ab.sh` already do). Results can differ in the last digits between the settings.
+  Since the AVX2 dispatch (issue #52 follow-up i52b, `BITE_AVX2_DISPATCH`, default `ON`) a portable build with clang
+  on x86-64 runs the hot integral kernels as AVX2 + FMA copies where the CPU has them: measured 0.992 of the
+  `x86-64-v3` time on the issue #52 cases (0.67 of a portable build without the copies; build_jk 0.99, derivative
+  suite 1.00), with the bits of an `x86-64-v3` build. The advice above still holds for GCC and MSVC builds, which get no copies,
+  and the environment variable `BITE_ISA=baseline` or `sse2` (new; an unknown value warns and selects them too)
+  selects the SSE2 kernels.
+- **New option `BITE_AVX2` (not breaking, W52 q11).** Default `OFF`: the portable default of issue #52 is unchanged. `-DBITE_AVX2=ON` builds for AVX2 + FMA, the same code as `-DBITE_ARCH=x86-64-v3` (which keeps working): `BITE_ARCH` unset or `portable` becomes `x86-64-v3`, `x86-64-v3` / `v4` / `native` are kept, `x86-64` / `x86-64-v2` is a configure error. Only with `ON`, configure checks the compiler flags and the build machine (warning when the machine lacks AVX2 + FMA, error with `BITE_AVX2_STRICT=ON`, skipped when cross-compiling). Default portable; pass `-DBITE_AVX2=ON` for AVX2 speed (recommended for DUSK builds on modern x86); with clang the portable build already selects AVX2 kernels at run time. Nothing changes for installed packages (`biteConfig.cmake` carries no ISA flags, as before).
+- **Load-time CPU check.** A library compiled for any ISA extension of `src/core/cpu_isa_table.txt` (SSE3 ... SSE4.2,
+  POPCNT, AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE, AVX-512 and its sub-extensions, GFNI, VAES, VPCLMULQDQ, ADX, SHA, ...;
+  from `BITE_ARCH=x86-64-v2`/`v3`/`v4`/`native` or a parent's `-mavx2`, `-march=...`, `/arch:AVX2`) verifies CPU and OS support when it
+  is loaded, before `main`, and on a mismatch prints one line to stderr (missing features, "rebuild with
+  `-DBITE_ARCH=portable`") and `abort()`s, instead of dying with SIGILL somewhere later. There is no exception and no
+  status code. Every public-header entry point (`Basis`, `Engine`, `parse_gaussian94`, the C API, ...) pulls the guard
+  into a static link; internal-namespace functions (`bite::math::boys` ...) do not, so a program that links only
+  those without any public entry point is not checked (a shared library is always checked at load). Additions: `bite::cpu_supported()`, C `bite_cpu_supported()`.
+  Follow-up (W52 q3): the mask is read from every ISA macro of the compiler through a table, so a `-march=icelake-server` /
+  `znver4` / `native` build now also checks AVX512VNNI/VBMI/..., GFNI, VAES, VPCLMULQDQ, SHA, ADX, ... (before: 13 bits),
+  and `x86-64-v2` builds check SSE4.2 + POPCNT. `BITE_ARCH` accepts `x86-64-v2` and `x86-64-v4` as well.
+  The test hook `BITE_CPU_GUARD_TEST_HIDE` is no longer part of libbite in any configuration.
 
 - `Engine` and `DerivEngine` reject a hand-built `ShellView` (one not taken from a `Basis`) whose exponent is zero,
   negative, NaN or infinite, or whose centre has a non-finite coordinate, when it is a cached shell: `a` and `b` of
@@ -136,6 +213,37 @@ Additions:
   (`PointPotentialPlan`: `_create`, `_destroy`, `_nbf`, `_memory_bytes`, `_evaluate`, `_contract`; bit-identical
   to the C++ plan and to `bite_point_potential` / `bite_contract_point_potential`). The plan has no memory cap and
   no gradient data in C.
+- Workspace cap extended to the per-atom derivative drivers, the general Hessians and `multipole_hessian` (W52 Q22,
+  addition; docs/guide.md section 11.2). `Workload` gained `NuclearDerivAtoms`, `CoulombDerivAtoms`,
+  `CoulombDerivAtomsMo`, `Coulomb4cDerivJK`, `HessianGeneral`, `MultipoleHessian` (10..15; 9 stays the C-only Q-slice
+  value), `WorkspaceArgs` the members `natoms` and `order` (last: source-compatible, recompile), and the C ABI
+  `bite_workspace_bytes_atoms` / `bite_workload_atoms` (new). `workspace_bytes` counts a fixed per-call part once
+  (the Hessian chunk accumulators, the multipole slots, one batch unit). With `workspace_bytes_max` = 0 nothing
+  changes (bytes and speed); with a cap the listed drivers run on fewer threads or throw `workspace_limit_error`.
+- Per-thread scratch: an estimate and a cap (issue #44; docs/guide.md, section 11.2). `ExecOptions::workspace_bytes_max`
+  (C: `bite_set_workspace_bytes_max` / `bite_get_workspace_bytes_max`) caps the scratch every thread of a call holds,
+  summed over the team; 0, the default, is no cap and changes nothing. With a cap the covered drivers (`build_jk`,
+  `coulomb_3c_packed` / `_pairs`, `DensityFitter::b_tensor_*`, `contract_3c_*` with the Coulomb metric,
+  `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`), `mo_eri`, `mo_eri_half`) run
+  on fewer threads (bit-identical results) and throw `bite::workspace_limit_error` (a `std::bad_alloc`; C:
+  `BITE_ERR_OUT_OF_MEMORY` with the message) if one thread does not fit. `bite::workspace_bytes(Workload, orb, opt,
+  args)` (C: `bite_workspace_bytes`, `bite_workload`; `WorkspaceArgs::q_slice` / `BITE_WORKLOAD_B_TENSOR_Q_SLICE` for
+  the Q-slice `b_tensor_pairs`) estimates that scratch before a call; `bite::retained_bytes()`
+  (C: `bite_retained_bytes`) gives what is held between calls; `Engine::workspace_bytes()` /
+  `workspace_peak_bytes()` and the `DerivEngine` ones (C: `bite_engine_workspace_bytes`,
+  `bite_deriv_engine_workspace_bytes`) what an engine holds.
+  **C++: source-compatible, not binary-compatible.** `ExecOptions` gained a member (the last), so its size and
+  layout changed (as in 9874f79): recompile everything that includes `bite/drivers.hpp` against the new headers and
+  do not mix object files built against the old and the new header; code that fills `ExecOptions` by member name
+  or by designated initialisers needs no change. `WorkspaceArgs` is new.
+  **C: binary-compatible.** `bite_exec_options` and `bite_fit_options` (which embeds it) keep their layout and size
+  (40 and 64 bytes; static_asserts in src/capi/capi.cpp guard it), so old binaries and bindings that declare the
+  structs (examples/python_ctypes) work unchanged. The cap is set instead with `bite_set_workspace_bytes_max(bytes)`,
+  which applies to the later C calls of the calling thread (thread-local, like `bite_last_error`; 0 = none, the
+  default; a `bite_fitter` takes it at creation). A setter was chosen over a size-prefixed `bite_exec_options_ex`
+  with `_ex` twins of every entry point because it adds two functions instead of doubling the driver surface, and
+  a memory cap is a per-process / per-thread policy rather than a per-call parameter. The `bite_workload` enum is
+  new; only additions to the ABI.
 
 ---
 

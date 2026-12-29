@@ -26,10 +26,56 @@ job's allowed set):
 Summarise either kind of run with `py -3 tools/overnight_summary.py <out dir> --md <file.md>` (needs scipy).
 
 - Suites: `1e`, `2c`, `3c`, `4c`, `micro` (single shell block), `batch` (SIMD helpers vs their scalar
-  versions); `--suite all` runs these. `mt` (thread scaling of the tensor drivers), `deriv`, `contracted` and
-  `scf` run only when named.
+  versions); `--suite all` runs these. `mt` (thread scaling of the tensor drivers), `deriv`, `contracted`,
+  `scf` and `eri4c` run only when named. `eri4c` (pinned, one thread) profiles `kernel::coulomb_4c` per class
+  (la lb|lc ld): `eri4c classes <system>` samples the Schwarz-surviving quartets of decane, sucrose or gly15
+  (def2-SVP / def2-TZVP) and prints per class the share, primitive quartets, ns per quartet and the share of the
+  kernel time; `eri4c highl` times random contracted classes up to l = 5 and some l = 6 ones. With
+  `BITE_BENCH_ERI4C_DUMP=<prefix>` every case writes its blocks, and `bench/eri4c_compare.py` compares the dumps of
+  two builds (memcmp count, largest deviation relative to the block maximum).
 - Pinning: the single-thread suites are pinned to one logical CPU. `mt`, `contracted`, `scf` and the driver
   cases of `deriv` release the pin and set the thread count with `num_threads` only.
+
+## Comparing two builds (`tools/bench_ab.py`)
+
+Every claim "A is faster than B" needs an interleaved comparison; one run of each build says nothing about drift,
+neighbours or the frequency governor. `tools/bench_ab.py` (Python >= 3.8, standard library only) does it on any
+machine, with no cluster scripts:
+
+    # 1. two trees, two build directories, bench on
+    git worktree add ../bite-old <old commit>
+    cmake -S ../bite-old -B ../bite-old/build -DCMAKE_BUILD_TYPE=Release -DBITE_BUILD_BENCH=ON && cmake --build ../bite-old/build -j8 --target bite_bench
+    (same for the tree under test, `../bite-new`)
+    # 2. compare: OLD NEW are bench executables or build directories; the bench options are the bite_bench ones
+    tools/bench_ab.py ../bite-old/build ../bite-new/build --suite scf --filter vecfill --n 15 --threads 16 --pin 0 --json ab.json
+
+Rounds run `old new old new ...` with the order swapped every round. Per case the tool takes the bench's own minimum time
+of each run, forms the ratio new/old inside each round (paired), and reports the median of the two builds, the median
+ratio and a 95 % interval of it. `--ci exact` (default) is the distribution-free order-statistic interval of the median
+(needs n >= 6; n = 10 gives the 2nd to the 9th ratio, n = 15 the 4th to the 12th); `--ci bootstrap` resamples the
+rounds 10000 times. `--summarize DIR` analyses the `old-rNN.*` / `new-rNN.*` files of a cluster `ab.sh` directory the
+same way. Exit status 0: no case slower; 1: at least one case slower; 2: error or no usable data.
+
+Reading the result: the ratio is new/old, **below 1 means the new build is faster**. The verdict is "faster" or "slower"
+only when the whole interval lies on one side of 1; an interval that contains 1 is "no difference", and that is the
+statement to publish (together with the interval, which says how small a difference could still hide in it). Use
+n >= 10 for any claim in the repository; with n < 6 there is no interval. Cases that one build lacks (new cases, a filter
+that matches nothing in the old tree) or that failed in some rounds are dropped for those rounds and listed as notes.
+
+Pitfalls
+- Turbo and frequency: a single pinned thread on an otherwise idle package boosts higher than 16 busy cores. Compare only
+  runs with the same `--threads` and pinning, and never a 1-thread number with a 16-thread number. A warm-up round
+  (`--warmup 1`) takes the first-run cold-cache and page-fault cost out of the data; interleaving takes care of slow drift,
+  not of a governor that changes its mind inside a run.
+- Shared nodes: other jobs move the timings in bursts. On a shared node, pin (`--pin`, single-thread suites) and check the load (uptime, top) before and after;
+  an interval much wider than the run-to-run spread of one build means that someone else was on the node.
+  Claims about thread scaling need an exclusive node (Slurm `--exclusive`).
+- Both builds must be the same kind: Release, same compiler, same architecture option, same BLAS. A pair built
+  differently measures the build, not the change. The old tree is rebuilt, not reused from an unknown state.
+- Memory-bound and allocation-heavy cases move with the first touch of fresh pages and with the allocator state;
+  keep the rounds in separate processes (the tool does) and do not compare a case against itself within one process.
+- Do not mine many cases for the one that "wins": with 12 cases an interval of 95 % misses about one in twenty by
+  chance. State the number of cases next to the result.
 
 ## Method
 - Same shell tuples, same order, both sides spherical. bite calls `bite::kernel::*` with one warm
@@ -303,6 +349,56 @@ threads, eicosane 7735 / 1230 ms against 4503 / 620 ms = 1.72 / 1.99; with the r
 (decane) 14.2 % of the triples are skipped, 1860 / 297 ms = 1.69 / 1.94 gradients (before: 1.91 / 1.98). The
 Hessian speeds up 6.3 times from 1 to 8 threads, the gradient 7.2 times (backlog row 28).
 
+### General weights: the RI-K three-index Hessian term in one call (W52 i50, BITE #50, AKL007, 2026-12-23)
+
+(H2O)6 (3 x 2 x 1 grid, O-O 3.0 A) def2-SVP (144 functions) / def2-universal-jkfit (678 functions), nocc = 30:
+`Gamma_mn^P = sum_ij C_mi C_nj d_ij^P` from core-guess orbitals and Coulomb-fitted `d_ij` (built by the test, 1.1 s),
+default screening. One `coulomb_3c_hessian_general` call (dense tensor, 100 MB; or the callback building each pair
+block from `X[mu][j][P] = sum_i C_mi d_ij^P`) against the `nocc (nocc + 1) / 2 = 465` `coulomb_3c_hessian` calls with
+`D = C_i C_j^T + C_j C_i^T`, `c = d_ij` that give the same term (results agree to 1.9e-13 relative). One Slurm job on
+a shared node (AKL005, 16 cpus = 8 cores with their hyperthreads, OMP_PROC_BIND=close), interleaved rounds with
+alternating order; ratio = factorised / general, geometric mean over the rounds with 95 % t-interval; times are
+medians. Not an `ab.sh` run: both sides are in one binary (`properties.test_hessian_general_weights`, "measure:" case,
+`--no-skip`, BITE_I50_THREADS / BITE_I50_ROUNDS).
+
+| threads | rounds | general, dense (s) | general, callback (s) | 465 factorised calls (s) | speed-up dense | speed-up callback |
+|---|---|---|---|---|---|---|
+| 8 | 15 | 0.302 | 0.306 | 21.11 | 70.2 [68.4, 72.0] | 69.6 [68.2, 71.1] |
+| 1 | 10 | 2.10 | 2.16 | 152.6 | 70.3 [66.8, 73.9] | 69.3 [66.1, 72.7] |
+
+One general call costs about 6.6 factorised calls (per triple the weight block is contracted between the ket and
+the pair's uncontracted views, `implementation.md` part 2 section 5.5), so the gain is about
+`nocc (nocc + 1) / 2 / 6.6` and grows with nocc; building the blocks through the callback costs about as much as
+reading the dense tensor.
+
+### Low-rank weights: the RI-K three-index Hessian term for small nocc (W52 q7, AKL007, 2026-12-24)
+
+`coulomb_3c_hessian_lowrank(a, b, c, rank)` with `rank = nocc (nocc + 1) / 2` (the first nocc core-guess orbitals of the
+(H2O)6 def2-SVP / def2-universal-jkfit system above, `c` = Coulomb-fitted pair coefficients, default screening, 8
+threads) against the dense `coulomb_3c_hessian_general` call (tensor built outside the timing, 100 MB) and against the factorised loop of `rank` `coulomb_3c_hessian` calls. `ab.sh` (suite scf,
+filter "hess3c rik", n = 12, exclusive node AKL005 / AKL006, trees identical except for the route in `bench/scf_cases_hess3c.hpp`),
+ratio new / old, geometric mean with 95 % interval:
+
+| nocc | rank | route | vs dense general | vs factorised loop |
+|---|---|---|---|---|
+| 1 | 1 | one `coulomb_3c_hessian` | 0.197 [0.193, 0.201] | 1.008 [0.993, 1.024] (same code) |
+| 2 | 3 | fused | 0.427 [0.416, 0.438] | 0.762 [0.744, 0.780] |
+| 3 | 6 | fused | 0.697 [0.684, 0.710] | 0.713 [0.698, 0.729] |
+| 5 | 15 | general (callback from factors) | no difference (inside interval) | 0.419 [0.414, 0.423] |
+| 10 | 55 | general (callback from factors) | 1.035 [1.022, 1.047] | 0.118 [0.116, 0.119] |
+
+At rank >= 10 the call is the general call plus building the pair blocks from the factors: 1.014 [1.012, 1.015] of the
+dense call alone at nocc 10 (n = 15, same-binary rounds), and it needs no `n^2 naux` tensor (the caller's own build of
+it costs `n^2 naux rank` multiply-adds, 0.8 G at rank 55 and 6.5 G at the rank 465 of nocc 30). Crossover (same-binary interleaved rounds,
+`properties.test_hessian_general_weights` "measure: low-rank ...", `--no-skip`, BITE_LR_NOCC / BITE_LR_RANKS /
+BITE_I50_THREADS): fused / general at rank 7, 8, 9, 10, 12 = 0.76, 0.85, 0.94, 1.05, 1.25 of the dense call (fused / factorised
+loop 0.69 throughout, 0.72 at rank 3, 0.65 at rank 55), hence the route switches above rank 9. The same ratios at 1
+thread (n = 10): nocc 1, 2, 3, 5, 10 vs dense 0.19, 0.40, 0.68, 1.00, 1.025; vs factorised 1.02 [0.97, 1.08], 0.72, 0.70, 0.44, 0.12. The fused
+driver shares the seeds and R boxes of the ranks, the factorised loop does not: 0.69 of the loop's time per rank.
+Deviation from the dense call (relative to max|H|, screening default): 1.1e-14 (nocc 1), 4.2e-13 (3), 9.6e-15 (5), 1.5e-15 (10);
+the factorised loop deviates 1.1e-14 to 6.2e-12 (its screen is looser), so with screening the routes skip different triples
+(each changes an element by less than 1e-14); screening off: <= 1e-13 asserted, water jkfit 2.2e-14 at most.
+
 ### `coulomb_4c_hessian` against the gradient (S6-15/16, AKL007, 2026-12-12)
 
 RHF two-electron term (one term, Da = Db = core-Hamiltonian density, cj = 1/2, ck = -1/4), spherical, omega 0,
@@ -369,6 +465,60 @@ evaluated every charge for every pair, took 14.4 ms). A call for one atom visits
 the charges on that atom for pairs without a shell there, about 0.4 gradients per atom; batches of several atoms
 amortise the pair setup. No backlog row.
 
+### Per-atom contracted RI derivatives against the dense tensors (AKL007, 2026-12-23, BITE #51)
+
+The three forms of BITE #51 with all atoms in one call (`coulomb_3c_deriv_atoms_density` + `_coefficients` +
+`coulomb_2c_deriv_atoms`) against the dense route that DUSK used. That route computes `coulomb_3c_deriv_orb`,
+`coulomb_3c_deriv_aux` and `coulomb_2c_deriv` one after another and contracts each by OpenMP loops into the same
+three outputs. One process per run (peak RSS from `getrusage`), def2-SVP + def2-universal-jkfit, spherical, default
+screening, 8 threads (`OMP_PROC_BIND=close`), shared Slurm node AKL006 (16 cpus reserved). The order alternates over 10
+paired rounds. Each ratio is the geometric mean of new/old with a 95 % t-interval (program and raw data:
+`audit/w52/i51/` under the BITE root, `results-2927082.jsonl`, `summary.py`). The outputs agree to at most 9.0e-15
+relative.
+
+| System (n, naux, atoms) | densities = vectors | per-atom route (s) | dense route (s) (tensors alone) | ratio | ratio to the tensors alone | peak memory over set-up: per-atom / dense |
+|---|---|---|---|---|---|---|
+| alanine (119, 582, 13) | 1 | 0.089 | 0.191 (0.170) | 0.459 [0.442, 0.477] | 0.517 [0.498, 0.538] | 16 / 200 MiB |
+| alanine | 4 | 0.133 | 0.251 (0.174) | 0.529 [0.522, 0.536] | 0.764 [0.749, 0.778] | 31 / 214 MiB |
+| decane (250, 1146, 32) | 1 | 0.556 | 1.462 (1.289) | 0.377 [0.367, 0.388] | 0.428 [0.415, 0.441] | 67 / 1704 MiB |
+| decane | 4 | 0.927 | 1.975 (1.320) | 0.470 [0.464, 0.476] | 0.703 [0.691, 0.715] | 207 / 1850 MiB |
+
+The dense route never holds more than one tensor here; DUSK's assembly held a tensor and its half-transformed copy
+together. For the per-atom route, the memory is the output: `3 natom nbf^2` doubles per vector for the coefficient
+form (48 MB for decane), less for the others. Decane with one density takes 0.301 s for the density form, 0.245 s
+for the coefficient form and 0.009 s for the 2c form. Both 3c forms contract inside the Hermite kernel. The density
+form contracts the rows of the pair's Hermite-to-AO matrices with the densities once per pair, and the coefficient
+form contracts the ket intermediate with the vectors, so the per-triple products run over `ndens` or `nvec` instead of
+`nrows` or the auxiliary functions. A first version that contracted full blocks after the kernel took 1.5 to 1.6
+times as long on alanine (head node, 4 threads, indicative). The two 3c forms each evaluate the same R tensors and ket
+gathers. A combined call for one density and its fitted coefficients would share them (backlog row 31).
+
+### MO-transformed per-atom RI derivatives against the dense route (AKL007, 2026-12-24, follow-up of BITE #51)
+
+The blocks `b^{pi,x}_P = (pi|P)^x` (p: all MOs, i: occupied; random coefficients) of every atom, in the form DUSK's RI
+Hessian consumes them, one atom at a time. New: `coulomb_3c_deriv_atoms_mo` (streamed form, all atoms in one call), at
+the default `buffer_bytes` (4 GiB) and at 512 MiB. Dense route, as in DUSK's `hessian/analytic.cpp`:
+`coulomb_3c_deriv_orb`, then `O = C^T d3` (MKL dgemm), `coulomb_3c_deriv_aux`, then `Aa = C^T d3 Co`, then the per-atom
+assembly of `bx` from `O` and `Aa` (OpenMP loops). One process per run (peak RSS from `getrusage`, minus the RSS after
+set-up), def2-SVP + def2-universal-jkfit, spherical, default screening, 8 threads (`OMP_PROC_BIND=close`), shared Slurm
+node AKL005 (16 cpus reserved), Slurm job 2927468. The order alternates over 10 paired rounds. Each ratio is the
+geometric mean of new/dense with a 95 % t-interval (program and raw data: `audit/w52/i51b/` under the BITE root,
+`bench_mo.cpp`, `results-2927468.jsonl`, `summary.py`). The blocks agree to 8.0e-14 relative (decane, check run).
+
+| System (n, naux, nocc, atoms) | dense route (s): tensors / transforms / assembly | new, default cap (s) | ratio | new, 512 MiB (s) | ratio | peak over set-up: dense / new / new 512 MiB |
+|---|---|---|---|---|---|---|
+| decane (250, 1146, 41, 32) | 3.026: 1.276 / 0.375 / 0.940 | 2.353 | 0.779 [0.776, 0.783] | 2.782 | 0.922 [0.918, 0.925] | 3691 / 4045 / 627 MiB |
+| C14H30 (346, 1590, 57, 44) | 9.352: 3.105 / 1.232 / 3.869 | 7.080 | 0.756 [0.753, 0.759] | 8.240 | 0.879 [0.875, 0.883] | 9737 / 2808 / 1396 MiB |
+
+One atom's output block is 282 MB (decane) or 750 MB (C14H30), and the blocks of all atoms total 9.0 GB and 33 GB:
+both routes are bounded by writing them. The default cap lets the streamed form hold the blocks of 7 (decane) or 2
+(C14H30) atoms per batch, which shares the integrals of pairs that span them; at 512 MiB each batch is one atom, and the
+triples of pairs on two atoms and the pair data are computed again per batch. Profile of the decane call at the default
+cap (stage timers, 8 threads, indicative): integrals into the rows and the auxiliary part 1.09 s (0.77 s in a single
+batch), first products 0.45 s, output terms 0.78 s, zeroing 0.09 s. A first version that zeroed the output blocks
+serially and value-initialised its buffers took 4.24 s (0.78 s of zeroing in the stages, 1.5 s for the output blocks).
+Backlog row 37.
+
 ### ECP Hessian and per-atom ECP derivative matrices against the gradient (AKL007, 2026-12-11)
 
 `ecp_hessian` (full 3N x 3N) and `ecp_deriv_atoms` (all atoms in one call) against `ecp_gradient` (random
@@ -389,6 +539,29 @@ the other function's block (two calls). Memory: the accumulator's chunk buffers 
 peak RSS of the process rose by 24 MB (1 thread) and 164 MB (8 threads) over the gradient runs, mainly the per-thread
 angular-table caches of the higher projection degrees (at most 64 MiB per thread, as for `ecp`); the `ecp_deriv_atoms`
 output is 20 MB (`3 natom nbf^2` doubles) and its work that of one unscreened gradient. No backlog row.
+
+### `coulomb_4c_deriv_jk` against DUSK's `DerivEngine::coulomb` loop and `coulomb_4c_gradient` (#49, AKL007, 2026-12-24)
+
+Bench case `scf/derivjk` (a35acf5): alanine/def2-SVP (13 atoms, 119 functions, 1.37 M unique quartets), core density,
+default screening, the derivative matrices `J - K/2` of all 13 atoms (`J` and `K` requested) against (a) DUSK's
+`add_jk_deriv_exact` (8ea8a18, ported into the bench: unique quartets, `DerivEngine::coulomb` per quartet, one 3N nbf^2
+accumulator per thread; same result to 6.9e-15 relative) and (b) one `coulomb_4c_gradient` call of the RHF term (a contracted
+quantity; cost placement only). `ab.sh` with the same tree on both sides, n = 12 rounds x 2 runs, minimum of 3
+repetitions per run, shared node (Xeon Platinum 8160); ratio = time of `coulomb_4c_deriv_jk` / time of the
+alternative, geometric mean over rounds with 95 % t-interval:
+
+| threads | `coulomb_4c_deriv_jk` | vs DUSK loop | vs `coulomb_4c_gradient` |
+|---|---|---|---|
+| 1 | 4.96 s | 0.470 [0.469, 0.471] (loop 10.53 s) | 1.489 [1.481, 1.497] (gradient 3.33 s) |
+| 8 | 0.709 s | 0.491 [0.486, 0.496] (loop 1.441 s) | 1.546 [1.537, 1.554] (gradient 0.457 s) |
+
+Profile at 1 thread (gperftools, before the last two changes): four-centre kernels on the derivative views about 55 %,
+`quartet_update` about 18 %, zeroing and folding the chunk buffers about 11 % (then the chunk cap `kFoldDoubles`
+2^28 -> 2^27 and in-place single-centre groups: 5.16 -> 4.88 s). Results bit-identical for every thread count.
+
+K bound doubled for quartets with a shared shell (R12, 77b5c04) against 5a49073: `ab.sh` n = 10, shared node AKL002G,
+`RESULT: 0 faster / 0 slower / 4 no difference`; 1 thread 1.001 [0.999, 1.003] (4.44 s), 8 threads 0.997
+[0.957, 1.040] (0.67 s). (`bench/20261224-041012-i49-r12fix`)
 
 ## Density-contracted drivers (suite `contracted`)
 Sizes: decane/def2-SVP nbf 250, naux 1146; benzene/def2-TZVP nbf 222, naux 558; benzene/def2-SVP nbf 114.
@@ -2456,3 +2629,983 @@ Not done: keeping chunk buffers between calls (I70 found no gain; after (1)-(2) 
 page faults left, a full-density call ~3600 = ~14 MB, a few tenths of a ms spread over the threads); fusing the J
 unpack into the symmetrisation (~0.2 ms of a call); caching the density-independent set-up (ket records, shapes,
 chunk bounds: ~0.13 ms).
+
+## AKL007, 2026-12-23: `ao_values` fourth derivatives (issue #48)
+
+`ao_values(deriv = 4)` (35 components, for Hessians of Laplacian meta-GGAs) against `deriv = 3` in the same binary,
+new cases `scf/ao_d4 <system> <all|list> @<N>t vs d3` (as the `ao_d3` cases: the 256-point blocks of part 1, OpenMP over
+the blocks, 4 passes per run, minimum of 7 runs, the two orders interleaved). `ab.sh` old = a442c42 (`w52-base`), new =
+this change, suite `scf`, filter `ao_d`, n = 10, AKL005 shared (16 cpus), `bench/20261223-180258-i48-ao-d4`. Time per
+point and function (minimum over the 10 rounds of the new build) and the geometric mean of the per-round ratio with
+its 95 % interval:
+
+| case | d4 ns/(pt*bf) | d3 ns/(pt*bf) | d4/d3 |
+|---|---:|---:|---|
+| benzene def2-TZVP, all functions, 1 thread | 56.6 | 30.7 | 1.838 [1.790, 1.887] |
+| benzene def2-TZVP, shell lists, 1 thread | 55.2 | 30.1 | 1.881 [1.828, 1.935] |
+| benzene def2-TZVP, all functions, 8 threads | 11.0 | 5.75 | 1.890 [1.871, 1.910] |
+| benzene def2-TZVP, shell lists, 8 threads | 11.0 | 5.69 | 1.924 [1.909, 1.938] |
+| benzene cc-pVQZ, all functions, 1 thread | 63.3 | 30.9 | 2.026 [2.000, 2.053] |
+| benzene cc-pVQZ, shell lists, 1 thread | 64.9 | 32.4 | 2.047 [2.007, 2.087] |
+| benzene cc-pVQZ, all functions, 8 threads | 10.8 | 5.41 | 1.967 [1.948, 1.987] |
+| benzene cc-pVQZ, shell lists, 8 threads | 10.9 | 5.61 | 1.940 [1.925, 1.956] |
+
+Order 4 writes 1.75 times the output of order 3 (35 against 20 components) and costs 1.84 to 2.05 times as much (g
+functions on C in cc-pVQZ: more angular terms per function). No speed pass of its own (backlog row 1, `shortcut:` in
+`src/core/ao_grid.cpp`). The first twenty components of every block at order 4 equal order 3 bit for bit (memcmp in the
+bench, all blocks, every round).
+
+Order 3 unchanged: the `ao_d3` cases of the same job, new against old, 8 of 8 no difference (geometric mean 1.000,
+0.989 [0.950, 1.028] to 1.008 [0.995, 1.021]). The d0-d2 object code of `ao_grid.cpp` is that of a442c42 (every
+function except `ao_shell_radii` the same instructions at the same offsets; disassembly compared); in `ao_grid_d3.cpp`
+only the entry `eval_d3` changed (the deriv-4 dispatch), the `shell_out<3, ...>` and `cart_all<3, ...>` bodies are
+the same instructions, 64 bytes further on.
+
+## AKL005, 2026-12-23: built-in blocked Cholesky, L^-T and condition estimate without BLAS (issue #41, backlog F6)
+
+DUSK's config B (BITE built with `BITE_BLAS=NONE`) spent 0.99 s in `ri_fitter` (the `DensityFitter` constructor) on
+sucrose against 0.09 s with MKL. Profile of the old no-BLAS constructor (sucrose / def2-universal-jkfit, naux 2143,
+4 threads, AKL033): metric 0.031 s, Cholesky 1.40 s (unblocked, one thread: 94 %), condition estimate 0.026 s;
+`inverse_root()` (forward substitution + transpose) another 1.13 s. Now `cholesky_fixed_tiles`, `cholesky_condition`
+and `inverse_transpose_lower_fixed` of the no-BLAS build are blocked like the MKL path (128 tiles, 6 x 8 register
+tiles with `simd::fmadd`, OpenMP over tiles; naux <= 128 unchanged). New case `fitter_setup` (constructor; constructor +
+`inverse_root`). `ab.sh` cannot build BLAS-free variants, so the same interleaved scheme by hand
+(`scratch-w52-i41/ab_noblas.sh`: BITE_BLAS=NONE bite_bench of both trees, OpenMP IOMP and OFF, one Slurm job, order
+alternating per round, summarised with `ab.sh --summary`): AKL005 shared node (16 cpus, Xeon 8160), n = 12, old =
+a442c42 + the bench case (`bench/20261223-191704-i41-noblas`). Ratio new / old with 95 % interval, median times:
+
+| Case | OpenMP | 1 thread | 4 threads | 8 threads |
+|---|---|---|---|---|
+| construct | on | 0.301 [0.287, 0.316] (0.797 -> 0.237 s) | 0.124 [0.117, 0.132] (0.735 -> 0.091 s) | 0.093 [0.091, 0.095] (0.709 -> 0.067 s) |
+| construct + inverse_root | on | 0.256 [0.252, 0.260] (1.418 -> 0.367 s) | 0.100 [0.099, 0.102] (1.349 -> 0.134 s) | 0.075 [0.071, 0.078] (1.337 -> 0.097 s) |
+| construct | off | 0.296 [0.288, 0.305] (0.793 -> 0.232 s) | (serial) 0.285 | (serial) 0.293 |
+| construct + inverse_root | off | 0.262 [0.256, 0.269] (1.414 -> 0.367 s) | (serial) 0.270 | (serial) 0.269 |
+
+Config A (MKL) on the same node type, `ab.sh` n = 10 (`bench/20261223-193043-i41-mkl-fitter`): construct 0.163 /
+0.075 / 0.060 s at 1 / 4 / 8 threads, unchanged (6 of 6 cases no difference; L, X and the estimate memcmp-equal to
+a442c42). No-BLAS / MKL for the constructor: 1.45x / 1.22x / 1.12x (before 4.9x / 9.8x / 11.9x). Rounding: L differs
+from the old no-BLAS factor by 4.8e-10 of max|L| (old no-BLAS vs MKL: 4.8e-10), X by 1.9e-8 of max|X| (1.5e-8), the
+condition estimate (9.8e9) by 2.2e-8 relative (4.3e-9); L, X and the estimate are bit-identical for 1 and 4 threads.
+
+## AKL007, 2026-12-23: `contract_point_potential_gradient` (pair, point) screening (issue #42, backlog row 30)
+
+Question (DUSK, issue #42): sucrose / def2-SVP HF, 89898 COSX points, 16 threads: gradient 33.6 s, of which
+`contract_point_potential_gradient` 26.4 s, one K build 5.4 s; the derivative call evaluated every shell pair at every
+point. It now screens by `opt.screening` like `contract_point_potential` (rule and contract in
+`bite/point_potential.hpp`): a (pair, point) is skipped when a rigorous bound of every centre derivative of the pair
+(Gaussian envelopes of the values and of the first derivatives, `drivers/hessian_bounds.hpp` `point_grad_envelope`)
+times max(L_a R_b, L_b R_a) is below the threshold. Threshold 0 / `Screening::off()` give the bits of a442c42
+(memcmp of 76392 doubles: ammonia, benzene cartesian, water dimer; omega 0, 0.4, -0.4; 1 and 8 threads; with and
+without a plan).
+
+Bound tightness (ammonia / def2-SVP, every shell pair moved to a two-shell basis, 40 points 0.2 to 8 bohr from an
+atom, both angular types, 8400 (pair, point)s, true = largest |derivative element| of the pair from one-hot factors):
+true / bound min 2.7e-5, p10 0.0035, p25 0.0090, median 0.037, p75 0.075, p90 0.16, max 0.56; no element above the
+bound (also the unit test over random shells l <= 4: largest 0.056). Kept share of the bench case below (24000 -> 4000
+points of the same distribution, per-point rule at 1e-12): 22.0 % of the (pair, point)s, 21.1 % of the
+cost (nprim pairs x Hermite x rows); with the bound scaled by 0.1 / 0.037 / 0.01 it would be 18.6 / 17.5 / 16.1 %, so
+a tighter bound gains little here. Largest screened error in the tests: water dimer / def2-SVP, factors X D,
+threshold 1e-7 / 1e-10 / 1e-14: max |difference| 1.7e-7 / 1.8e-10 / 6.1e-14 (sums of many dropped terms; at most
+0.012 of the per-element contract).
+
+`ab.sh` (old = a442c42 plus the bench case only, branch `claude/w52-i42-ppgrad-screen-base` 2d4dd59; new = this
+change), `pointpot` cases of the scf suite, n = 12 paired rounds, exclusive node AKL006 (Xeon Platinum 8160),
+`bench/20261223-192159-i42-ppgrad2`, new / old with 95 % interval:
+
+| case | new / old | old -> new (min of 3) |
+|---|---|---|
+| COSX gradient eicosane / def2-SVP, 24000 points in calls of 2048 with a gradient plan, 16 threads, threshold 1e-12 | 0.287 [0.281, 0.294] | 4.82 s -> 1.39 s |
+| same, 4000 points, `Screening::off()` | 0.999 [0.959, 1.041] | 0.81 s -> 0.81 s |
+| small-call gradient benzene / def2-SVP 512 points in 8 / 64 points, 1 and 8 threads (default threshold 1e-14, nothing to skip with O(1) factors) | 1.004 to 1.019, all inside their intervals | |
+| the other 22 `pointpot` cases (value paths, unchanged) | 0.988 to 1.007; 1 faster, 1 slower (decane contract 8 threads 1.007 [1.000, 1.014]), 20 no difference | |
+
+A first version without the block-keep test (every point tested whenever the block was not skipped) measured the
+small-call gradient cases at 1.035 [1.015, 1.056] (shared node, `bench/20261223-180542-i42-ppgrad`; main case 0.280
+[0.279, 0.280]); the block-keep test removed that overhead. In DUSK terms the issue's 26.4 s would become about
+0.29 x 26.4 = 7.6 s, about 1.4 K builds, if the kept share of its grid and factors is like the bench case's (not
+measured on DUSK's data).
+
+## AKL007, 2026-12-23: `pnucp_gradient` and `pnucp_deriv_atoms` against `pnucp` (BITE #45)
+
+`bench/scf_cases_pnucp.hpp`, benzene (nuclei as charges, spherical), `pnucp_gradient` with a fixed non-symmetric
+`D` and `pnucp_deriv_atoms` for all 12 atoms in one call, each against `pnucp` of the same basis in the same binary,
+interleaved; `ab.sh w52-base w52-i45-pnucp-deriv scf --filter pnucp --n 15 --threads 8`, exclusive node AKL006 (Xeon
+Platinum 8160), job 2927029, `bench/20261223-203926-i45-pnucp-deriv`. Ratio = minimum time of the derivative /
+minimum time of `pnucp` per round; median over the 15 rounds, 95 % t-interval of the geometric mean:
+
+| basis (nbf) | threads | `pnucp` (ms) | `pnucp_gradient` (ms) | ratio | `pnucp_deriv_atoms` (ms) | ratio |
+|---|---|---|---|---|---|---|
+| def2-SVP (114) | 1 | 3.93 | 12.55 | 3.21 [3.19, 3.21] | 33.17 | 8.45 [8.43, 8.47] |
+| def2-SVP (114) | 8 | 0.60 | 1.68 | 2.79 [2.76, 2.81] | 5.21 | 8.41 [8.35, 8.56] |
+| def2-TZVP (222) | 1 | 11.36 | 39.07 | 3.45 [3.44, 3.45] | 109.29 | 10.20 [10.17, 10.27] |
+| def2-TZVP (222) | 8 | 1.70 | 5.19 | 3.06 [3.06, 3.08] | 17.60 | 10.47 [10.44, 10.56] |
+
+The gradient evaluates per primitive pair the charge-summed R table one order higher than `pnucp`, two `pnucp`
+contractions (shells la + 1 and la - 1), one transposed contraction of the density and three dot products per
+charge. The per-atom matrices add three contractions per listed atom with charges and per shell pair (the output
+itself is 3 natom times that of `pnucp`): under one `pnucp` call per atom. For comparison, DUSK's finite-difference
+X2C term takes 6 natom rebuilds of the whole decoupling (DUSK `docs/x2c.md`). `pnucp` itself (code unchanged) in the
+same run, new/old: 5 of 8 cases inside the interval, 0.994 [0.991, 0.997] twice (def2-TZVP, 1 thread) and 1.020
+[1.008, 1.033] once (def2-SVP, 8 threads): code-layout noise.
+
+### Issue #52: `BITE_ARCH` default `portable` (2026-12-23)
+
+Suites 3c and 4c (7 cases: 3c water/benzene def2-SVP + jkfit, benzene def2-TZVP + jkfit; 4c water/benzene def2-SVP,
+water cc-pVTZ), 1 thread, Release, clang 22.1.8, Xeon Platinum 8160 (AVX-512 node AKL005, shared, pinned), `ab.sh` n = 10
+paired rounds, old = a442c42 built as before (`x86-64-v3`). The stock `ab.sh` builds both sides with `x86-64-v3`, so a
+copy (`audit/w52/i52/scripts/ab.sh`, new side with `NEW_ARCH` / `NEW_XF` env) built the new side as stated:
+
+- (a) new = `BITE_ARCH=portable`, no extra flags (`bench/20261223-174527-i52-a-portable`): geometric mean new/old
+  **1.477**, per case 1.159 [1.154, 1.164] (3c benzene `<abP>`) to 1.832 [1.791, 1.874] (4c water cc-pVTZ); 0 faster,
+  7 slower. This is what a standalone build that does not pass `-DBITE_ARCH=x86-64-v3` loses (SSE2 only: 2-wide SIMD, no FMA).
+- (b) new = `BITE_ARCH=portable` + `CMAKE_CXX_FLAGS="-mavx2 -mfma"` (`bench/20261223-175038-i52-b-portable-avx2`):
+  geometric mean **0.981**, per case 0.970 [0.967, 0.973] to 0.988 [0.984, 0.991]; 5 faster, 0 slower, 2 no difference
+  (4c water cc-pVTZ, 4c water def2-SVP). So the parent's `-mavx2 -mfma` recovers the whole speed: 4-wide AVX2 and FMA are what matters. The 2 % in favour of the new side is not explained by missing features (that side has fewer BMI/F16C instructions, not more); it is a small effect, probably code layout or scheduling of a build without the `x86-64-v3` tuning, and was not investigated. `-march=x86-64-v3` is not needed for speed when the parent already sets AVX2/FMA.
+- build_jk (scf suite) was not measured. Not measured here: results of the two ISA settings differ in the last digits.
+
+## AKL005, 2026-12-23: condition estimate thread-count independent with every back end (W52 i41c, backlog F2)
+
+The #41 review (`audit/w52/R5_I41.md`) found the MKL build's condition estimate different between thread counts in 22 of
+144 test matrices (1, 2, 3, 5, 8, 16 threads), with L and X identical. Cause: the estimator's solves were
+`LAPACKE_dpotrs` with one right-hand side and the caller's MKL thread count, and MKL's threaded triangular solves sum in
+a different order from 2 threads on: on the sucrose / def2-universal-jkfit factor (naux 2143) the solution differs
+from the 1-thread one by 1.3e-12 and 5e-13 of max\|x\| for the two estimator vectors at every count >= 2
+(`scratch-w52-i41b/r5/potrs.cpp`). BITE's 1-norm and the Hager / Higham iteration were already serial. Now
+`cholesky_condition` uses BITE's blocked solves (`cholesky_solve_blocked`, 256 diagonal blocks, off-diagonal updates in
+pieces fixed by n; n <= 128 the per-vector solves) with every back end. The review harness on this tree's MKL build: 144
+of 144 matrices thread-identical (before 122), failing columns, L and X unchanged, estimates changed by at most 9.5e-16
+relative (sucrose: 9795186966.5384598 at 1 / 4 / 8 threads, before ...5532 at 1 and ...5475 at 4 / 8; the B tensor is
+memcmp-equal to a442c42). Cost, `ab.sh` config A, AKL005 exclusive, n = 12
+(`bench/20261223-223814-w52-i41b-base-vs-w52-i41b-noblas-btensor-scf`), `fitter_setup construct` (metric, Cholesky,
+estimate) against 5b59b65: 0.985 [0.980, 0.990] at 1 thread (0.163 -> 0.161 s), 0.981 [0.969, 0.992] at 4 (0.084 ->
+0.081 s), 0.982 [0.971, 0.993] at 8 (0.067 -> 0.064 s): no cost, slightly faster than the MKL solves.
+
+## AKL006, 2026-12-23: built-in blocked B-tensor product without BLAS (W52 i41b, backlog F7)
+
+DUSK issue #41 (config B, BITE built with `BITE_BLAS=NONE`): the B tensor took 18 s before DUSK's own LAPACK / `dtrmm`
+path and 1.7 s after. In BITE the no-BLAS `trmm_right_upper*` was `fallback::trmm_right_upper`, one axpy per row of U
+and row of B. Profile (gperftools; own harness `scratch-w52-i41b/bt.cpp`: `DensityFitter::b_tensor_packed` on sucrose
+def2-SVP + def2-universal-jkfit, nbf 432, naux 2143, 93528 packed rows, X outside the timing; AKL006, Xeon 8160):
+without OpenMP 88 % of the samples in `fallback::trmm_right_upper` (B 62.6 s, of it 2.3 s three-index integrals), at 4
+threads 78 % (15.7 s). Other BLAS fallbacks on the RI paths without BLAS: `la::gemm` (eigen path of the B tensor, RI-J/K
+gradients, `mo_eri`, point potentials) was a plain k-blocked axpy loop; the per-vector solves of `apply_inverse` / `fit`
+and the `FitResult` gemv are O(naux^2) per density and stay (the same code as with MKL); `StoredJK` uses no BLAS. Now
+`trmm_right_upper*` and `gemm` (m n k > 32^3) of the no-BLAS build share one packed, register-tiled kernel (6 x 8 tiles
+of `simd::fmadd` chains, k chunks of 256, 128-row passes; the triangular product stays in place by running the chunks
+from the last to the first) with an 8 x 16 AVX-512 clone chosen by CPUID (as `StoredJK`) that runs the same per-element
+chains. The parallelism is where it was, in the callers' fixed row blocks (`apply_inverse_root`, the batches of
+`b_tensor_pairs`). Profile after (AVX2 kernel, without OpenMP): the tiles 53 % of the samples, packing and copies 8 %,
+the three-index integrals most of the rest.
+
+Timing: own interleaved loop (`ab.sh` builds MKL only), one Slurm job on AKL006 (shared, 16 cpus), n = 12 rounds, the
+order old / new alternating, one `b_tensor_packed` per process; binaries and rounds in
+`bench/20261223-220854-i41b-noblas-btensor` (`summary.txt`, from `scratch-w52-i41b/summ.py`: geometric mean of the paired
+ratios with a 95 % t-interval). Old = 5b59b65 (#41), MKL = a442c42 in config A; median times:
+
+| Build | old | new | new / old | MKL | new / MKL (old / MKL) |
+|---|---|---|---|---|---|
+| OpenMP (IOMP), 4 threads | 15.92 s | 2.60 s | 0.163 [0.148, 0.180] | 2.04 s | 1.27 [1.20, 1.35] (7.8) |
+| OpenMP (IOMP), 8 threads | 8.71 s | 1.57 s | 0.180 [0.171, 0.188] | 1.15 s | 1.38 [1.32, 1.44] (7.7) |
+| OpenMP off | 67.2 s | 8.66 s | 0.131 [0.126, 0.136] | 7.45 s (1 thread) | 1.17 [1.13, 1.21] (8.9) |
+
+Rounding: new against old no-BLAS max\|dB\| 1.7e-12 (8.0e-13 of max\|B\| 2.18); new against MKL 4.4e-10 (2.0e-10), the
+same as old against MKL (from X). Bit-identical: OpenMP at 1 / 4 / 8 threads and the OpenMP-off build (one hash),
+the AVX-512 and the AVX2 kernel (`-DBITE_NO_AVX512_DISPATCH`), `b_tensor_pairs` over Q [600, 1600) against the
+columns of the full two-pass tensor. The MKL B tensor of this tree is memcmp-equal to a442c42 at 1 / 4 / 8 threads.
+The rest of the gap to MKL: its product runs faster per core (AVX-512 `dtrmm` / `dgemm` tiles). Not done: the no-BLAS
+eigen decomposition (`fallback::eigh`).
+## AKL005 / AKL006, 2026-12-24: B tensor, W52 item 8 (q8): benzene 16 threads, tile, aligned no-BLAS panels (backlog F8)
+
+Benzene 16-thread question (backlog row 16, 1.080 of 2026-11-29): `ab.sh` a442c42 against the W52 integration head
+(b7abd01 + bench cases), benzene def2-SVP + jkfit, `b_tensor_packed`, n = 15, exclusive AKL005: MKL 1.002 [0.998, 1.005],
+1.002 [0.991, 1.013], 1.004 [0.962, 1.048] at 1 / 8 / 16 threads (no difference; the 16-thread time is 0.61 of the
+8-thread one); no-BLAS 0.254 / 0.291 / 0.292 (the i41b kernel). Not reproduced; row 16 stays settled. The `_v0` / `_v1`
+B-tensor paths were deleted on 2026-11-30 / 2026-12-10; none is left in `src/`, `bench/`, `tests/` or the consumers.
+DUSK's `dgemm` after `b_tensor_pairs` (row 15): not re-measured (not reproduced in isolation on 2026-12-10).
+
+MKL tile (`kTriangularTile` 256): bench case `b_tensor_trmm` (AKL006, 4 repetitions, random T and X), blocks of 64
+and 256 rows (`apply_inverse_root` uses 64, 128 for naux > 2048): tile 128 and 512 are within 5 % of 256 at naux
+1000 / 2000 / 4000 and 1 / 8 threads (e.g. naux 2000, 64 rows, 8 threads: 576 / 604 / 582 GFLOP/s for 128 / 256 / 512;
+the largest gain, naux 4000, 256 rows, 8 threads, tile 512: 1.04); not changed, so the MKL B tensor keeps its bits.
+
+No-BLAS product (row F7 kernel): breakdown (`b_tensor_breakdown`, base) sucrose transform alone 48.9 GFLOP/s at 1
+thread against 80.8 with MKL, but 62 GFLOP/s for the same calls (128-row blocks of 76968 x 2143, same U) in a small
+harness (`scratch-w52-q8/tk.cpp`). Same library, same data: a harness that also builds a `DensityFitter`
+(`scratch-w52-q8/dz.cpp`) ran the identical loop in 6.9-7.1 s against 5.6-5.7 s. Not subnormals (none in the
+integrals or the result), not data, not the OpenMP region, not code alignment (`-falign-loops=64`,
+`-mbranches-within-32B-boundaries`: no change). The packed panel buffer placed at a 4096-byte boundary plus an offset
+(both harnesses, 1 thread): offset 0 or 512 bytes 5.60-5.64 s, offset 16 or 32 bytes 6.88-7.25 s: a panel row is 64
+bytes, and off a cache line every vector load from it is split over two lines. The buffers are now 64-byte aligned
+(`aligned64` in `linalg.cpp`, the packed operands of `trmm_rn_blocked` and `gemm_blocked`); same instructions, same
+bits. Harness after: sucrose transform alone 7.16 -> 5.81 s at 1 thread, 128-row calls at 48 threads 0.288 -> 0.248 s,
+benzene-sized calls at 16 threads 0.0036 -> 0.0031 s.
+
+`ab.sh` base (w52-q8-base, the same bench cases) against the branch, n = 10 paired rounds, exclusive AKL005 / AKL006,
+ratio new / old of the minimum time with 95 % interval at 1 / 8 / 16 / 48 threads (bench build with `BITE_BLAS=NONE`
+from a copy of `ab.sh`, `scratch-w52-q8/ab_blas.sh`):
+
+| Case | no-BLAS | MKL |
+|---|---|---|
+| benzene packed | 0.933 [0.918, 0.947] / 0.967 [0.931, 1.005] / 0.943 [0.896, 0.993] / 0.968 [0.908, 1.031] | 1.001 [0.998, 1.004] / 0.997 [0.982, 1.013] / 0.964 [0.925, 1.004] / 0.961 [0.892, 1.035] |
+| benzene pairs | 0.929 [0.918, 0.940] / 0.963 [0.922, 1.007] / 0.938 [0.900, 0.979] / 0.935 [0.874, 1.000] | 1.000 [0.995, 1.004] / 0.996 [0.989, 1.003] / 0.981 [0.955, 1.008] / 0.949 [0.891, 1.010] |
+| decane packed | 0.934 [0.904, 0.965] / 0.937 [0.924, 0.950] / 0.934 [0.919, 0.950] / 0.975 [0.937, 1.015] | 0.998 [0.991, 1.006] / 0.998 [0.979, 1.018] / 1.004 [0.990, 1.019] / 1.019 [0.949, 1.094] |
+| decane pairs | 0.912 [0.893, 0.932] / 0.959 [0.945, 0.973] / 0.957 [0.937, 0.977] / 1.067 [0.993, 1.146] | 1.000 [0.993, 1.006] / 0.994 [0.971, 1.018] / 1.002 [0.981, 1.024] / 0.989 [0.929, 1.051] |
+| sucrose packed | 0.894 [0.845, 0.946] / 0.936 [0.911, 0.962] / 0.980 [0.963, 0.998] / 0.987 [0.971, 1.004] | 0.993 [0.977, 1.008] / 0.998 [0.985, 1.011] / 1.001 [0.991, 1.011] / 1.014 [0.992, 1.036] |
+| sucrose pairs | 0.952 [0.902, 1.004] / 0.979 [0.950, 1.009] / 1.012 [0.989, 1.035] / 1.012 [0.975, 1.049] | 0.999 [0.995, 1.002] / 0.997 [0.977, 1.017] / 1.000 [0.970, 1.031] / 1.013 [0.952, 1.078] |
+
+`b_tensor_setup` (code unchanged): no difference except benzene no-BLAS 48 threads 0.869 [0.808, 0.935] and MKL
+benzene 1 thread 1.023, decane 8 / 16 threads 1.018 / 1.012 (identical `linalg.cpp` object code on both sides, so
+this is the noise floor of these millisecond cases). Nodes: AKL005 / AKL006 (2 x 24 cores), no-BLAS decane on AKL003G and
+MKL sucrose pairs on AKL002G (48 logical CPUs: 48 threads there share cores). The sucrose runs used the branch before
+the factorisation helpers were set back to the base (aligned there too in a first version); the timed code is the same.
+Directories `bench/20261224-*-q8-*`; per-thread table `scratch-w52-q8/q8sum.py <dir>`.
+
+No-BLAS sucrose `b_tensor_packed` 9.41 -> 8.02 s at 1 thread (MKL 6.89 s). The gain falls with the thread count: the
+worker threads' buffers come from other malloc arenas and are often aligned already, and the three-index integrals and
+memory traffic weigh more. Bits: no-BLAS sucrose B memcmp-equal to the base at 1 / 8 / 16 / 48 threads (hash
+2570e14d22ca7636, as i41b), `b_tensor_pairs` hash and the Q-range check unchanged; MKL B memcmp-equal to the base at
+1 / 8 / 16 / 48 threads (b4df0f6599a22236), the MKL object code of `linalg.cpp` is identical. Also tried, bit-preserving,
+not kept: A packed in micro-panels (slower), U packed once per chunk for several row passes (slower), the chain of a
+chunk carried across steps of 128 / 64 k so that a panel pair stays in L1 (+3 % at 1 thread, none at 48 threads). k
+chunks of 128 instead of 256 were 6-8 % faster on sucrose-sized calls but change the rounding of the no-BLAS B tensor.
+## AKL005, 2026-12-23: `contract_point_potential` screening per point block (issue #47, backlog row 33)
+
+Question (DUSK, issue #47): sucrose / def2-SVP HF, grid level 1, 97837 points, 16 threads: a full COSX K build takes
+7-8 s, an incremental one (max |dD| 1e-2 .. 6e-6) still 7.1 .. 4.1 s; DUSK suspected the per-(pair, point) bound.
+Bench case (new): sucrose / def2-SVP (432 functions, 204 shells), 2174 points per atom (97830) at 0.1 .. 8 bohr,
+weights 4 pi r^2 dr times a fuzzy partition, sorted into spatial blocks of <= 256 points like DUSK's grid; F = w X D
+(density-like D) or w X dD (dD = 1e-5 times another such matrix), calls of 8192 points with a plan, threshold 1e-11
+(DUSK's K screening at level 1: 10 x integral_threshold). Base: difference density 1.65 s, full 3.15 s (median of 12,
+AKL005): the same "half a build" floor.
+
+Where the incremental build went (gperftools, 16 threads, share of the call; base -> new):
+per-(pair, point) screening test 18 % -> 5 %; Hermite R / Boys kernels 30 % -> 35 %; contraction with F (indexed
+fma / gathers) 14 % -> 15 %; MKL gemm 11 % -> 13 %; OpenMP wait at the ends of the calls 10 % -> 12 %; memset /
+memcpy / libm 7 % -> 9 %. Only 17 % of the (pair, point)s are computed at 1e-11 (3.6e8 of 2.0e9), but at about
+twice the cost per (pair, point) of the full build (~110 ns against ~55 ns): a partly kept (pair, block) pays the
+gemm call, the gathers and the R set-up for few points.
+
+Change: per block of 128 consecutive points the bounding sphere and, per shell, the largest and smallest per-point
+factor maxima; per pair `block_screen` skips the block (bound at the nearest distance times the largest factors
+below the threshold), keeps every point (bound at the farthest distance times the smallest factors not below), or
+leaves it to the per-point rule. Both outcomes imply the per-point outcome at every point (distances moved
+outwards and the comparisons made with a 1e-12 relative margin; only for thresholds >= 1e-100 and blocks of >= 8
+points), so the computed (pair, point)s are those of the per-point rule. The per-point rule now computes flags
+(vectorised) before the kept indices, and a partly kept block of a pair of two non-s shells is contracted on the
+gathered kept points (each G element gets the same products in the same order). Outcomes
+(share of (pair, block)s skipped / kept whole / per point), 1e-11: difference density 37 / 1 / 62 %, full density
+10 / 51 / 39 %; at 1e-14: 17 / 24 / 59 % and 6 / 74 / 20 %.
+
+Results are bit-identical to the code before (scratch driver on the bench data, memcmp of G, 4.2e7 doubles each:
+full and difference density at thresholds 1e-14, 1e-12, 1e-11, 1e-10, 1e-8; and 1, 3, 16 threads identical on two
+calls at 1e-11), so the
+screening error is unchanged: max |G - G(off)| / (nbf tau) <= 0.027 at every threshold above; the point sum
+sum_g X G changes by -5.6e-10 (full, E = 4.50) and 5.7e-9 (difference, E = 5.2e-4) at 1e-11.
+
+`ab.sh` (old = 5848d10, the issue #42 branch plus this bench case, worktree `w52-i47-base`; new = this change),
+`pointpot` cases of the scf suite, n = 12 paired rounds, exclusive AKL005 (Xeon Platinum 8160),
+`bench/20261223-215105-i47-block2`, new / old with 95 % interval:
+
+| case | new / old | old -> new (median of 12) |
+|---|---|---|
+| COSX K sucrose / def2-SVP, 97830 points, difference density 1e-5, 1e-11, 16 threads | 0.788 [0.761, 0.816] | 1.65 s -> 1.30 s |
+| same, full density | 0.864 [0.819, 0.912] | 3.15 s -> 2.70 s |
+| contract benzene / decane 4000 points, 1 and 8 threads (default 1e-14) | 0.913 to 0.957, faster | |
+| small-call and plan-budget contract benzene 512 points in 8 / 64 / 512 points | 0.934 to 0.991 faster, one 0.998 no difference | |
+| contract 512 points in 1-point calls (no block tests below 8 points) | 1.003 [0.998, 1.008] / [0.997, 1.009], no difference | |
+| dense benzene 100 points, 1 / 8 threads | 0.984 [0.966, 1.002] / 0.974 [0.963, 0.986] | |
+| gradient cases (code unchanged) | 0.968 to 1.008, all inside their intervals | |
+
+A first run with block tests also on 1-point calls measured those at 1.006 [1.000, 1.011] / [1.000, 1.012]
+(`bench/20261223-213548-i47-block`, otherwise the same picture: difference density 0.785 [0.760, 0.812], full 0.849
+[0.801, 0.899]); hence the 8-point minimum. In DUSK terms, if its grid and factors behave like the bench case, an
+incremental build at 4.1 s would take about 3.2 s and a full one at 7-8 s about 6-7 s (not measured on DUSK's data);
+the rest of the floor is integral work on pairs the rule keeps plus per-(pair, block) overhead (backlog row 33).
+
+## AKL005, 2026-12-24: `contract_point_potential` with several densities per call (issue #46, backlog row 36)
+
+Question (DUSK, issue #46): UHF (2 densities), `build_nonsymmetric` (2 factors per density) and batched response
+products call `contract_point_potential` once per density, so the pair integrals A of every kept (pair, point) are
+evaluated nd times. Change: `contract_point_potential(..., ndens, F, G, ...)` (and the plan overload, C
+`bite_contract_point_potential_multi` / `bite_point_potential_plan_contract_multi`) evaluates R and the gemm of a
+kept (pair, 128-point block) once and contracts with every density; screening with the factor maxima over the
+densities (a (pair, point) is skipped only if every density would skip it). `contract_point_potential_gradient`
+got the same form for ndens factor pairs. Bench cases (new, same grid, plan, 8192-point calls, 16 threads and
+threshold 1e-11 as the issue #47 cases): UHF (D_alpha, D_beta = D / 2 +- a spin-like pattern / 10; 2 densities)
+and a non-symmetric UHF build (D_s + N_s and its transpose per spin; 4 densities); old = one call per density
+(d2bc0a8, worktree `w52-i46-base`), new = one call per batch.
+
+`ab.sh` n = 12, exclusive AKL005, `bench/20261224-044919-i46-multi3`, new / old with 95 % interval:
+
+| case | new / old | old -> new (median of 12) |
+|---|---|---|
+| COSX K sucrose / def2-SVP, 97830 points, UHF (2 densities), 1e-11, 16 threads | 0.591 [0.562, 0.623] | 5.30 s -> 3.22 s |
+| same, non-symmetric UHF (4 densities) | 0.377 [0.361, 0.395] | 11.11 s -> 4.15 s |
+
+A multi call costs about 1.2 (2 densities) and 1.5 (4 densities) single-density calls; the rest per density is the
+contraction with F_s (about 15 % of a single call in the issue #47 profile) and the transposes of F and G. Rough
+timings in the scratch driver (shared AKL005, best of 3, 8 densities incl. D and dD): 2 / 4 / 8 densities 0.58 /
+0.39 / 0.32 of the separate calls. (pair, point)s computed at 1e-11: UHF 1.21e9 in one call against 1.20e9 for one
+spin alone (2.40e9 for both calls); four densities (D_alpha, D_beta, D_alpha + N and its
+transpose) 1.21e9 (4.80e9).
+
+Accuracy (scratch driver on the bench data, 8 densities: UHF, non-symmetric UHF, D, dD; thresholds 1e-14, 1e-11,
+1e-8; nd = 1, 2, 4, 8): nd = 1 is bit-identical (memcmp, 4.2e7 doubles) to the single call, and the single call is
+bit-identical to the tree before (9 G arrays: D, D_alpha, dD at the three thresholds). For nd > 1 each density's
+G differs from its separate call by the terms another density keeps: at most 0.013 / 0.014 / 0.022 nbf tau (nd 2 /
+4 / 8, threshold 1e-11; 1e-14 and 1e-8 alike); the error against `Screening::off()` stays within the single-call
+bound, max |G - G(off)| / (nbf tau) <= 0.0235 over all densities, nd and thresholds (single calls up to 0.027);
+the difference density in the 8-density call drops from 0.022 to 2e-6 (the full densities keep nearly every term).
+1, 3 and 16 threads give identical bits for nd 4 and 8.
+
+Single-density calls: the first version looped over the densities with a run-time count also for one density;
+`ab.sh` measured 1-point calls at 1.052 [1.043, 1.062] / 1.053 [1.042, 1.065] and 8-point calls at 1.03
+(`bench/20261224-042932-i46-small`). The single-density calls now use an instantiation with the count fixed at 1:
+all small-call cases no difference (`bench/20261224-044556-i46-small3`, AKL005, n = 12). All `pointpot` cases,
+n = 10, exclusive AKL002G (`bench/20261224-044927-i46-all2`): the two multi cases 0.605 [0.581, 0.630] / 0.390
+[0.376, 0.404], three gradient cases 0.984 faster, 17 value cases 1.010 to 1.052 slower (small and plan-budget calls
+of 8 and 64 points, 4000-point contract, dD 1.020); a rerun of every `contract` case of the scf suite on AKL005
+(n = 12, `bench/20261224-051516-i46-contract`) found 39 of 40 no difference, the one flagged an untouched StoredJK
+case (1.010 [1.000, 1.020]), so the AKL002G picture is not reproduced. Not measured on DUSK's own grids and
+factors.
+
+### Issue #52 follow-up i52b: run-time AVX2 + FMA dispatch in portable builds (2026-12-24)
+
+`BITE_AVX2_DISPATCH` (default `ON`, clang, x86-64, `BITE_ARCH=portable`): twelve kernel sources compiled a second time
+as AVX2 + FMA copies, chosen once per process by CPUID / XCR0 (`docs/implementation.md`, build section). Chosen by a
+gperftools profile of portable against x86-64-v3 (`bench/20261224-045947-prof-i52b-survey`, samples per compile unit:
+coulomb_4c, coulomb_3c_batch, boys_simd, hermite_scaled_batch, overlap_3c, deriv_fast_coulomb, coulomb_2c3c, boys,
+one_body_gh, hermite_box hold the gap; boys / hermite_box / coulomb_2c3c also fix the bits through their scalar FMA).
+
+One Slurm job, three builds of the same tree (dacd86b + this change; MKL + Intel OpenMP, clang 22.1.8, Release):
+`x86-64-v3` (v3), portable with `BITE_AVX2_DISPATCH=OFF` (pnd), portable with the dispatch (pd). Xeon Platinum 8160
+(AVX-512 node AKL005, shared, 16 cpus, pinned), n = 12 interleaved rounds (side order rotating), per round
+`--suite 3c,4c` (the issue #52 cases), `--suite scf --filter "build_jk nonsymmetric_k benzene/def2-SVP"` and
+`--suite deriv --filter benzene/def2-SVP` (`bench/20261224-052854-i52b-dispatch`, summaries in `v3-vs-pd/` and
+`pnd-vs-pd/`). Ratios pd / reference, geometric mean of the paired per-round ratios with 95 % interval:
+
+- pd / v3: all 30 cases 0.995 (13 faster, 5 slower, 12 no difference). Issue #52 cases 0.992 (0.985 [0.984, 0.987]
+  4c benzene to 0.998 [0.990, 1.006] 3c water); build_jk 0.988 [0.980, 0.997] / 0.989 [0.979, 0.999] at 1 / 8
+  threads; deriv suite 0.997 (0.973 [0.956, 0.991] nuclear @8t to 1.018 [0.973, 1.064] overlap_deriv @8t; slower
+  beyond the interval: coulomb_3c @8t and coulomb_3c_gradient @8t 1.010, int1e_ipkin 1.005, int3c2e_ip1 / ip2 1.004 /
+  1.003). So a portable build on an AVX2 CPU runs at x86-64-v3 speed (the dispatch costs a flag load and a tail jump
+  per kernel call).
+- pd / pnd: all 30 cases 0.755 (28 faster, 2 no difference). Issue #52 cases 0.670 (0.536 [0.536, 0.537] 4c water
+  cc-pVTZ to 0.839 [0.835, 0.844] 3c benzene `<abP>`), i.e. pnd / v3 about 1.49 as in the issue #52 entry; build_jk
+  0.669 [0.663, 0.675] / 0.674 [0.670, 0.677]; coulomb_4c_gradient 0.530 [0.527, 0.533] / 0.540 [0.538, 0.541];
+  deriv suite 0.795.
+- Bits (`scratch/w52-i52b/bits`, OpenMP off, 1 thread): 14 driver results (coulomb_4c water def2-SVP / cc-pVTZ / erfc,
+  coulomb_3c_packed benzene + jkfit with 1/r, erf, erfc, coulomb_2c, overlap_3c, overlap + kinetic, build_jk,
+  coulomb_4c_gradient, coulomb_3c_gradient, coulomb_2c_deriv, coulomb_3c_deriv_orb) memcmp-equal between the v3
+  build and the portable build with the dispatch on this CPU; the portable build with `BITE_ISA=baseline` differs in
+  8 % to 47 % of the values, at most 2.9e-16 of the largest element. On the review's wider set (R14, 53 results)
+  Hessians reach 4.6e-15 and the density-fitted results 3.4e-14 (`coulomb_matrix_ri`) and 1.7e-12
+  (`ri_jk_gradient`); a one-ulp change of the density moves those two by 2.4e-14 and 6.6e-12 in one build (metric
+  condition 2.2e9), so this is the conditioning of the fit (`docs/implementation.md`, "Error").
+- Code: `libbite.a` text 6.66 MB (pnd) -> 7.89 MB (pd), +1.22 MB (+18 %); v3 5.90 MB. The x86-64-v3 objects of the
+  twelve sources are instruction for instruction those of #52 (no dispatch code in AVX2 builds).
+
+### W52 Q2: AVX2 + FMA copies of ECP, point potentials, StoredJK and the no-BLAS linear algebra (2026-12-24)
+
+Profile first (`bench/20261224-155539-q2-prof1`, `-q2-prof1n`, n = 5, portable with the i52b copies (p0) / x86-64-v3):
+build_jk 1.003 / 1.009 (`jk_direct` not copied), `StoredJK` 1.07 to 1.14, point potentials 1.06 to 1.18, ECP 1.40 to
+1.70; without BLAS B tensor 2.1 to 2.3, inverse root 1.6 to 2.2. New copies: `integrals/ecp_kernel`, `md/hermite_point_batch`,
+`drivers/point_potential`, `drivers/stored_jk`, `drivers/linalg` (`BITE_BLAS=NONE` only; `docs/implementation.md`, build
+section). One Slurm job per BLAS setting, three builds each (clang 22.1.8, Release, Intel OpenMP): x86-64-v3 and p0 of
+b6ac0b3, portable with the new copies (pd). AKL005 (Xeon Platinum 8160, shared, 16 cpus, pinned), n = 12 interleaved rounds,
+geometric mean of the paired ratios with 95 % interval:
+
+- MKL (`bench/20261224-162654-q2-final`), pd / p0: `ecp` AuClPH3 0.682 [0.674, 0.689] / 0.680 [0.672, 0.688] at 1 / 8
+  threads, `ecp_gradient` 0.590 [0.585, 0.595] / 0.545 [0.531, 0.559]; point potentials contract benzene 4000 points 0.878
+  [0.860, 0.895] / 0.881 [0.820, 0.947], COSX K sucrose (97830 points, 16 threads) 0.837 [0.825, 0.849]; `StoredJK` J+K
+  P1_test 0.884 [0.873, 0.895] / 0.898 [0.883, 0.912], benzene 0.879 [0.874, 0.884] / 0.902 [0.894, 0.911]. pd / v3: 0.950
+  [0.937, 0.964] (`ecp_gradient` @8t) to 1.003 [0.964, 1.044]; 5 of 11 faster, 6 no difference. p0 / v3 was 1.10 to 1.74.
+- `BITE_BLAS=NONE` (`bench/20261224-163328-q2-finaln`), pd / p0: `b_tensor_packed` benzene + jkfit 0.460 [0.459, 0.461],
+  `fitter_setup inverse_root` sucrose 0.483 [0.450, 0.519] / 0.586 [0.554, 0.619] / 0.601 [0.554, 0.653] at 1 / 4 / 8
+  threads; pd / v3 0.938 [0.925, 0.952] (B tensor) and 0.97 to 1.02 (no difference); p0 / v3 was 1.64 to 2.15.
+- Bits (`scratch/w52-q2/bits`): 24 results (ECP CH3I / AuClPH3 with gradients and Hessian; dense, contracted, several
+  densities, with plan, gradient, Hessian and contracted Hessian of the point potentials; `StoredJK` J/K, two densities
+  non-symmetric; built-in gemm, trmm, tiled Cholesky, inverse transpose, eigh, fallback gemm; B tensor, inverse root,
+  `ri_jk_gradient`) memcmp-equal between x86-64-v3 and pd, with BLAS NONE / OpenMP off and with MKL / Intel OpenMP at 1 and
+  8 threads; the x86-64-v3 results are those of b6ac0b3 (24 of 24, both settings). pd with `BITE_ISA=baseline` differs by at
+  most 1e-15 of the largest element except behind the metric solve (B tensor 1.2e-10, inverse root 2.7e-8,
+  `ri_jk_gradient` 3.9e-12; conditioning, as in the i52b entry).
+- Code: `libbite.a` text 9.79 MB (p0) -> 11.65 MB (pd) with MKL, 9.81 -> 11.79 MB without BLAS (+1.9 / +2.0 MB, +19 / +20 %);
+  x86-64-v3 8.18 / 8.23 MB. `bite_bench` (static) 27.5 -> 29.3 MB.
+
+## AKL002 / AKL006, 2026-12-24: `coulomb_4c_hessian` with one fused, density-contracted kernel call per quartet (W52 Q13, backlog row 29 c)
+
+DUSK-like cases `scf/hess4c dusk coulomb_4c_hessian <system> <n>t` (`bench/scf_cases_hess4c.hpp`: one term, Da = Db =
+core-Hamiltonian density, cj = 1/2, ck = -0.05 as DUSK's RKS B3LYP exact-K Hessian, default options), `ab.sh
+w52-q13-4c-hess-base w52-q13-4c-hess scf --threads 16 --n 10 --quick`, exclusive nodes AKL002G (heptane) and AKL006 (decane), both Xeon Platinum 8160,
+`bench/20261224-193227-q13-heptane`, `bench/20261224-194809-q13-decane`. New / old, minimum time per round, geometric mean with
+95 % t-interval; old = b6ac0b3 plus the bench cases.
+
+| system | 1 thread | 16 threads | old time 1 / 16 threads |
+|---|---|---|---|
+| heptane def2-SVP (178 functions) | 0.920 [0.905, 0.935] | 0.894 [0.888, 0.900] | 46.8 s / 3.52 s |
+| decane def2-SVP (250 functions) | 0.900 [0.895, 0.905] | 0.887 [0.883, 0.892] | 130.5 s / 9.82 s |
+
+Profile before (gperftools, heptane, 1 thread, Slurm): the GEMM tiles of the three `coulomb_4c_core` calls per
+quartet (`fma_exact` / `set1` inlined there 28 %, `gemm1_tile` 13 % and more, `gemm_tile` 8.5 %), `reduce_deriv_block*`
+9.3 %, `coulomb_4c_core` itself 6.8 %; Boys / R about 2 %. 16 threads run 13.3 times faster than 1 (old code, times
+above), so the work distribution was left alone. The fused call has about a third of the
+flops (estimate over the propane quartets: 8.2 against 24.5 GFMA), but small classes are set-up bound, so the gain
+is 8-11 %. Output: largest deviation from the old code 5.6e-13 absolute (1.7e-14 of the largest element, heptane;
+decane 4.7e-13, 9.0e-15), identical for 1 and 16 threads (memcmp, one density per process). Screening unchanged.
+The 1.7e-14 is specific to these molecules. Review R25 (96 random 3-atom molecules, l <= 6, J / K / J+K, omega 0 and +-0.3,
+sph / cart) measured new against old up to 5e-13 of max|H| for well-conditioned cases (exponents 0.25..4) and up to 1.6e-11 for
+ill-conditioned ones (exponents 0.08..60); reversing the shell order in the same library changes H by 4e-12..2.8e-11, so the
+difference is shell-reordering noise, and the agreement with 5-point finite differences of coulomb_4c_gradient (screening off) is unchanged
+(max error / max|H| 5.909e-11 old, 5.908e-11 new).
+
+### W52 Q20: `StoredJK::contract` K block and value prefetch (2026-12-24)
+
+Bound first (`audit/w52/Q20_STOREDJK_CONTRACT.md`): J + K of the core density read the store at 4.3 GB/s (1 thread) and
+50-55 GB/s (16 threads) against 10.1 / 111 GB/s of a plain parallel read on the Xeon 8160; with the K arithmetic replaced
+by a plain sum of the values K only ran at the read rate, so the K block (D gathers, lane inserts / extracts) and the
+per-quartet overhead were the bound. Change: `k_block` (K in lanes over the last ket index with more than one function,
+contiguous loads and broadcasts only; row and per-run kernels share it), software prefetch 4 KiB ahead of every block,
+J lane updates without extracts (bit-identical). New bench cases: `StoredJK contract J+K Malbac-like/def2-SVP` (52 atoms,
+Pd of NoSpherA2's malbac.xyz replaced by Ni without f, 566 functions, 25.6 GB at 1e-12; filter must name `Malbac`) and
+P1_test J + K at 16 threads. `ab.sh w52-q20-base w52-q20-storedjk scf`, exclusive nodes (Xeon Platinum 8160), minimum per
+round, geometric mean new / old with 95 % t interval:
+
+| case | 1 thread | 8 threads | 16 threads |
+|---|---|---|---|
+| Malbac-like J + K (AKL006, n = 10, `bench/20261224-235248-q20-malbac-final`) | 0.867 [0.848, 0.886] (6.3 -> 5.4 s) | | 0.791 [0.776, 0.806] (0.49 -> 0.40 s) |
+| P1_test J + K (AKL002G, n = 12, `bench/20261224-235322-q20-p1-final`) | 0.804 [0.801, 0.807] (0.74 -> 0.59 s) | 0.832 [0.813, 0.850] | 0.787 [0.762, 0.814] (0.076 -> 0.061 s) |
+| P1_test dD 1e-6 / 1e-10 / 1e-16 | 0.842 / 0.861 / 0.990 [0.977, 1.003] | 0.877 / 0.944 / 0.988 [0.952, 1.025] | |
+| benzene def2-SVP J + K | 0.796 [0.786, 0.806] | 0.806 [0.798, 0.814] | |
+| water cc-pVTZ J + K | 0.954 [0.948, 0.961] | 0.973 [0.933, 1.015] (no difference) | |
+
+10 faster, 0 slower, 3 no difference (P1 run); 2 of 2 faster (Malbac run). Bits: J memcmp-equal to the base; K differs by
+8.0e-17 (P1_test) and 3.8e-16 (Malbac-like) of max |K| (largest relative difference over the elements above 1e-6 of the
+largest: 1.4e-12 / 1.2e-11), against 1.8e-15 / 2.7e-15 between the base and `build_jk`; identical at 1 and 16 threads.
+Memory: + 3 doubles per density array, chunk buffer and streaming window.
+
+## AKL002, 2026-12-24: `multipole_hessian` work distribution (BITE #43 follow-up, backlog row 38)
+
+`bench/scf_cases_mphess.hpp` (new), origin (0.3, -0.2, 0.1), `ab.sh w52-q5-base w52-q5-multipole-par scf --filter mphess
+--n 10 --threads 48`, exclusive node AKL002 (Xeon Platinum 8160), `bench/20261224-090143-q5-mphess2`. New / old, minimum
+time per round, geometric mean with 95 % t-interval. Orders 1 and 2 have 3 and 6 components.
+
+| system / basis | order | 16 threads | 48 threads |
+|---|---|---|---|
+| C33H68 (101 atoms) def2-SVP | 2 | 0.873 [0.852, 0.893] | 0.688 [0.675, 0.702] |
+| C33H68 | 1 | 0.931 [0.912, 0.949] | 0.849 [0.809, 0.892] |
+| C15H32 (47 atoms) def2-SVP | 2 | 0.853 [0.844, 0.862] | 0.757 [0.721, 0.794] |
+| C15H32 | 1 | 1.068 [1.043, 1.095] | 1.208 [1.108, 1.316] |
+| water def2-TZVP | 2 / 1 | 1.118 [0.912, 1.370] / 1.488 [1.348, 1.641] | 1.392 [1.242, 1.561] / 1.374 [1.305, 1.446] |
+
+Water takes 0.1 to 0.9 ms, so the slower ratios there are about 0.1 to 0.25 ms of planning and a second parallel region.
+`multipole_deriv_atoms` (unchanged code): all 12 cases inside the interval. Output: the sums are ordered differently,
+largest deviation from the old code 4.3e-7 absolute (1.4e-14 of the largest element, order 4, C33H68); identical across
+1/3/16/48 threads (memcmp).
+
+## AKL007, 2026-12-24: `ao_values` speed pass (W52 Q4)
+
+New bench cases `ao_q4 <sys> <sph|cart> d<n> @<N>t` (suite `scf`): `ao_values` on 128-point blocks with shell lists
+from `ao_shell_radii(1e-10, deriv)`, benzene def2-TZVP and def2-QZVPPD (g on C), spherical and cartesian, deriv 0 to
+4, 1 and 16 threads; each case prints a hash of its output bytes and a memcmp of 16 against 1 thread. Profile of the
+code before (gperftools, 1 thread, def2-QZVPPD spherical; shares of the case's samples): d0 exponentials 44 %, stores
+11 %, `Basis::shell` 5 %; d1 (def2-TZVP) exponentials 38 %, stores 20 %; d2 stores 36 %, exponentials 16 %,
+`shell_out` 20 %; d4 stores 31 %, the Leibniz terms of components 20..34 about 20 %, `d3_out` about 10 %, exponentials 4 %.
+
+Step 1, exact zeros: a primitive whose `a r^2` exceeds `kernel::kExpNegZero` = 746 in all four lanes has an
+exponential of exactly +0 and is skipped with its radial-sum updates (bit-identical, see `ao_grid.cpp`); the shell
+views are taken once per call. First look (`ab.sh`, n = 3, shared AKL002G, `bench/20261224-125919-q4-try1`): d0 0.905
+to 0.92, d1 0.94 to 0.96 where outside the interval, 12 faster / 0 slower / 28 no difference; every output hash equal
+to the base and 16 threads equal to 1 thread in all 40 cases.
+
+Step 2, deriv 4 separable form: shells of one primitive with 1 <= l <= 6 take components 20..34 from
+d^alpha (x^i y^j z^k e^(-a r^2)) = P_i^(ax)(x) P_j^(ay)(y) P_k^(az)(z) e^(-a r^2) (`shell_ang_d4sep`), so the Leibniz
+sum and the 35 radial derivatives per contraction drop out there. Deviation from the Leibniz form, relative to each
+component's maximum over the points: 4.7e-15 in `properties.test_ao_grid` in one run, which is not a bound (review R22 measured up to 9.1e-15 of the component maximum against the base; against a long double reference the new code deviates by 6.3e-15, the base by 9.6e-15; one-primitive shell against the
+same shell as two half primitives, l = 1..6, points down to 0.2 bohr from the centre; criterion 1e-14) and 3.8e-16 in
+a C API dump (benzene def2-TZVP / def2-QZVPPD / cc-pVQZ, water cc-pV6Z, random shells l <= 10, spherical and
+cartesian; 2.1e7 of 1.1e8 doubles differ); components 0..19 and orders 0 to 3 bit-identical. First look (n = 3, `bench/20261224-133027-q4-try2`, l >= 2 only): d4 at 1 thread 0.870 to 0.918; p
+shells added: a further 0.963 to 0.971 (`bench/20261224-q4-sepL1`, n = 6, d4 cases, 1 thread).
+
+Result, both steps against the base (fd1c7ff library with the same bench), exclusive AKL006 (Xeon Platinum 8160), the
+binaries of `ab.sh` (`bench/20261224-143219-q4-final`) run by its job script with OMP_PLACES=cores OMP_PROC_BIND=close
+and without `--pin` (the `ao_q4` cases run after the pin is released), n = 10, `ab.sh --summary`
+(`bench/20261224-q4-final-excl`): 33 faster / 0 slower / 7 no difference. Ratio new / base, 95 % interval in the full
+table:
+
+| case (benzene) | d0 1t | d0 16t | d1 1t | d1 16t | d2 1t | d2 16t | d3 1t | d3 16t | d4 1t | d4 16t |
+|---|---|---|---|---|---|---|---|---|---|---|
+| def2-TZVP sph | 0.890 | 0.909 | 0.920 | 0.926 | 0.975 | 0.975 | 0.988 = | 0.990 = | 0.867 | 0.948 |
+| def2-TZVP cart | 0.897 | 0.905 | 0.921 | 0.920 | 0.972 | 0.969 | 0.991 | 1.001 = | 0.847 | 0.951 |
+| def2-QZVPPD sph | 0.927 | 0.921 | 0.945 | 0.938 | 0.976 | 0.991 | 0.996 = | 1.002 = | 0.842 | 0.955 |
+| def2-QZVPPD cart | 0.911 | 0.906 | 0.942 | 0.939 | 0.978 | 0.991 | 0.999 = | 0.996 = | 0.828 | 0.948 |
+
+(= no difference.) Orders 0 to 3: output hashes equal to the base in every case and round; order 4 differs (step 2).
+16 threads give the bytes of 1 thread in all 40 cases (memcmp per block), and the C API dump at 16 threads equals the
+one at 1 thread at every order. The same binaries under plain `ab.sh` on a shared node (AKL003G, n = 12,
+`bench/20261224-143219-q4-final`) agree at 1 thread (d0 0.90 to 0.93, d1 0.94 to 0.97, d2 0.97 to 0.98, d4 0.86 to
+0.90); its 16-thread cases from d2 on were bimodal in both builds (d3, unchanged code: 42 or 110 ns per point and
+function from round to round), so most of them came out "no difference" with wide intervals, and one, def2-TZVP sph
+d4 @16t, "slower" at 1.235 [1.006, 1.515] (the exclusive run: 0.948 [0.943, 0.954]). The 16-thread gain is smaller from d2 on because the
+stores of the output (35 components at d4) then share the memory bandwidth.
+
+Profile after both steps (1 thread, def2-QZVPPD spherical): d1 exponentials 28 %, stores 29 %; d4 stores 36 %, the rest
+spread over the deriv-3 part, cart->sph and the separable products. Not done: non-temporal stores (they would save the
+read-for-ownership traffic of the output, but leave the block out of cache for the consumer that reads it next, and
+need 32-byte aligned rows, which the [comp][point][function] layout does not give); the separable form for contracted
+shells (one table set per primitive); anything that changes the bits of orders 0 to 3.
+
+
+## AKL005, 2026-12-24: `build_jk` with many densities: density-interleaved update, fold of written rows by slices (W52 Q12, backlog row 40)
+
+Question (W52 Q10 profile): DUSK's exact-K analytic Hessian (n-heptane B3LYP/def2-SVP, 16 threads) spends 74 of 89 s in
+the CPHF, mostly in `build_jk` for the response densities. How DUSK calls it (8ea8a18, `scf/response.cpp`
+`jk_all`, `hessian/analytic.cpp` `mo_response`): one `build_jk` call per CPHF iteration with every active right-hand
+side (batch `cphf_batch` = 827 at memory_mb 8000, so all 3 natom = 69 in one call; iterations 10-12 have 67 / 46 / 33),
+symmetric densities (`vo_trial`, `build`, not `build_nonsymmetric`), J and K, omega 0, threshold 1e-12,
+`buffer_bytes` = min(0.75 memory_mb, 4 threads buffers). `build_jk` already computed each quartet once for all
+densities (screening with the maxima over the densities); what grew with nd was the per-density update (planar, short
+compile-time ket loops per density) and the fold: one thread folded whole buffers of 2 nd nbf^2 doubles (35 MB for
+heptane, nd 69) up to 512 times per call. Before: nd 69 took 3.6 s at 16 threads and 3.5 s at 48 (34 s at 1 thread).
+Change: from 14 density planes on the densities and buffers are density-interleaved and `quartet_update_multi`
+applies each integral to all densities in one contiguous loop; `SlicedFold` zeroes and folds only the rows a chunk
+wrote, in up to 64 row slices folded by several threads at once; the window now counts buffers folded in every slice
+(implementation.md section 10, "Many densities"). Bench cases `build_jk multi|singles @<nt>t <heptane|decane>/def2-SVP
+nd=<k>` (bench/scf_cases_jkmulti.hpp: 69 vo trial densities of the converged RHF orbitals, scaled to max|X| = 1 as
+DUSK, DUSK's threshold and buffer_bytes).
+
+`ab.sh` n = 10, exclusive AKL005, 16 threads, old = 05ddb01 (`wt/w52-q12-base`, bench only), new / old with 95 %
+interval, `bench/20261224-143748-q12-multi16b`:
+
+| one call with nd densities | heptane (178 bf) new / old | old -> new (median) | decane (250 bf) new / old | old -> new (median) |
+|---|---|---|---|---|
+| nd 1 | 0.995 [0.945, 1.048] | 0.236 -> 0.243 s | 1.004 [0.957, 1.054] | 0.582 -> 0.594 s |
+| nd 2 | 0.991 [0.940, 1.045] | 0.265 -> 0.271 s | 0.996 [0.950, 1.044] | 0.663 -> 0.668 s |
+| nd 3 | 0.989 [0.937, 1.044] | 0.295 -> 0.299 s | 0.987 [0.945, 1.030] | 0.745 -> 0.736 s |
+| nd 9 | 0.950 [0.913, 0.989] | 0.502 -> 0.484 s | 0.956 [0.922, 0.991] | 1.240 -> 1.192 s |
+| nd 24 | 0.527 [0.512, 0.542] | 1.128 -> 0.592 s | 0.538 [0.526, 0.550] | 2.694 -> 1.471 s |
+| nd 69 | 0.330 [0.325, 0.335] | 3.645 -> 1.199 s | 0.353 [0.347, 0.358] | 8.355 -> 2.952 s |
+
+48 threads (`ab.sh` n = 10, exclusive AKL005, `bench/20261224-151758-q12-multi48`): new / old nd 69 0.204 [0.198, 0.209] heptane
+(3.39 -> 0.69 s) and 0.202 [0.197, 0.207] decane (8.84 -> 1.78 s); nd 24 0.347 [0.335, 0.360] / 0.319 [0.311, 0.326];
+nd 9 0.607 [0.574, 0.642] / 0.697 [0.653, 0.744]; nd 3 heptane 0.917 [0.864, 0.973], decane no difference; nd 1 and 2
+no difference (heptane nd 1 0.999 [0.941, 1.059], decane 1.020 [0.965, 1.077]).
+
+One call against nd single calls of the same densities (new tree; `ab.sh` new vs new, every process one paired
+sample: heptane n = 20, exclusive AKL005, `bench/20261224-143921-q12-ms-heptane-b`; decane n = 12, shared AKL node
+with 32 cpus, `bench/20261224-143947-q12-ms-decane-b`; ratio multi / singles with 95 % interval; summary script
+`audit/w52/q12_ms_summary.py`):
+
+| nd | heptane multi / singles | medians | decane multi / singles | medians |
+|---|---|---|---|---|
+| 1 | 0.996 [0.992, 1.001] | 0.249 / 0.249 s | 1.000 [0.994, 1.007] | 0.603 / 0.603 s |
+| 2 | 0.558 [0.555, 0.562] | 0.278 / 0.497 s | 0.560 [0.557, 0.563] | 0.675 / 1.205 s |
+| 3 | 0.412 [0.409, 0.415] | 0.308 / 0.741 s | 0.414 [0.411, 0.418] | 0.749 / 1.805 s |
+| 9 | 0.220 [0.218, 0.222] | 0.493 / 2.222 s | 0.221 [0.218, 0.225] | 1.201 / 5.390 s |
+| 24 | 0.101 [0.100, 0.102] | 0.609 / 5.973 s | 0.102 [0.101, 0.104] | 1.480 / 14.39 s |
+| 69 | 0.071 [0.070, 0.072] | 1.219 / 17.20 s | 0.072 [0.071, 0.074] | 3.005 / 41.32 s |
+
+(Before the change nd 69 was 3.6 / 17.2 s = 0.21 of the single calls for heptane.)
+
+DUSK end to end (8ea8a18 unmodified, built Release in `scratch/w52-q12/dusk-{old,new}` against the two trees;
+`dusk_cli xyz=bench/geom/alkane_c7.xyz basis=def2-svp method=b3lyp grid=3 jk=direct task=freq freq_method=analytic`,
+16 threads, 4 runs each alternating, shared AKL node with 32 cpus): coupled-perturbed equations 70.0 / 70.5 / 70.1 /
+71.9 s old, 45.1 / 45.2 / 45.6 / 47.0 s new (median 70.3 -> 45.4 s, 0.65); `hessian_analytic` total 83.0 / 83.4 / 82.9 /
+84.9 s -> 57.9 / 58.1 / 58.4 / 59.7 s (median 83.2 -> 58.3 s, 0.70); peak RSS 3.34-3.38 GB -> 2.90-3.23 GB. The printed
+results (energies, Hessian, frequencies, thermochemistry; the output JSON without its timing field) are identical.
+The remaining 45 s of the CPHF are mostly the XC response (DUSK, `ao_values`) and BLAS (Q10 profile); `build_jk` is
+now about 13 calls x 1.2 s.
+
+Memory (process peak RSS, 48 threads, DUSK's buffer_bytes = min(6000 MB, 4 x 48 buffers), one process per case,
+exclusive AKL005, `bench/q12-mem48b`): heptane nd 1 / 9 / 24 / 69: 202 / 1111 / 2384 / 6126 MiB old, 203 / 925 /
+2452 / 5782 MiB new; decane nd 1 / 9 / 24 / 69: 295 / 1984 / 4720 / 6272 MiB old, 278 / 1686 / 4799 / 6301 MiB new.
+The chunk buffers (2 nd nbf^2 doubles each: 35 MB for heptane, 69 MB for decane at nd 69) times their number dominate:
+the number is bounded by buffer_bytes (here 6000 MB; default 4 GiB) and with a buffer per thread or more it grows
+linearly with nd until that cap. A first version of the sliced fold counted finished, not folded, chunks in the window
+and reached 7.9 GB for decane nd 69 (buffers waiting for their last slice); the window now counts buffers folded in
+every slice. No density batching inside `build_jk`: a batch split depending on the cap or the thread count would make
+the bits depend on them; with a cap below one buffer per thread some threads wait (as before), and the caller's batch
+(DUSK `cphf_batch`) is the place to trade memory for integral recomputation.
+
+Bits: J and K of every timed case are identical old vs new (FNV-1a hashes of all nd matrices, all 12 cases at 16 and
+at 48 threads, and the 10 memory cases), hence also for nd 1; 1, 7, 16 and 48 threads give identical bits for nd 69 (heptane,
+decane). The interleaved update is bit-identical per density to the planar one (unit test: 16 copies of a density =
+its single call at tau 1e-14 / 1e-10, J+K / J / K, symmetric and non-symmetric; 15 different densities with
+screening off = their single calls, omega 0 and -0.3; capped buffers with 16 densities = uncapped at 1, 5, 16 threads).
+For nd > 1 each density's J, K differ from its single call through the quartets another density keeps and the chunk
+cuts (both already so before this change): nd 69, tau 1e-12: max |multi - single| 2.2e-11 (J) / 1.9e-11 (K) heptane,
+2.6e-11 / 2.2e-11 decane; error against `Screening::off()` max |X - X_off| / tau: multi 11.8 (J) / 6.7 (K) heptane,
+11.6 / 8.3 decane, single calls 25.7 / 18.9 and 24.3 / 22.0 (the multi call keeps more quartets); tau 1e-10: multi
+11.9 / 9.7 and 13.1 / 11.7, singles 26.2 / 19.3 and 25.7 / 23.4 (max |J| 0.26 / 0.25, max |K| 0.24 / 0.16).
+
+Interleave threshold (exploratory, one process per point, AKL005 exclusive, planar / interleaved forced by a
+temporary switch): interleaved slower for 2-12 planes (heptane 16 threads: 2 planes 1.56x, 9 planes 1.15x, 12 planes
+1.10x the planar time), faster from 16 (heptane 0.80, decane 0.93) and at 24 (0.63 / 0.66) and 69 (0.50); hence
+`kInterleaveMin` = 14. The sliced fold alone (planar update) took nd 69 from 3.71 to 2.41 s at 16 threads and from 3.55
+to 1.27 s at 48; the interleaved update then to 1.21 / 0.71 s.
+
+## AKL002G / AKL005, 2026-12-24: built-in eigen-decomposition without BLAS (W52 q15, backlog F9)
+
+Open point of the i41b audit (R11): without BLAS `la::eigh` was `fallback::eigh` (EISPACK tred2 + tql2, unblocked, one
+thread). Where it runs: the `DensityFitter` eigen path (`Solver::Eigen`, or Auto when the Cholesky factorisation fails
+or the condition estimate exceeds `max_condition`; n = naux, `metric_threads`) and the K part of `ri_jk_gradient` (one
+call per density, n = nbf, one thread). The Auto path of a well-conditioned metric never calls it (sucrose def2-SVP +
+def2-universal-jkfit: condition 9.8e9 < 1e12, share 0 %). On the eigen path it was nearly everything: sucrose, naux
+2143, 16 threads, set-up + three-index integrals + transformation 39.9 s, of it 38.4 s eigen-decomposition (96 %; own
+harness `scratch-w52-q15/eh.cpp`, AKL002G exclusive). Against MKL `dsyevd` (config A, same node, 1 thread): n = 500 /
+1000 / 1500 / 3000 took 0.273 / 2.41 / 8.15 / 94.0 s against 0.021 / 0.142 / 0.447 / 3.89 s (13 / 17 / 18 / 24 times).
+
+Now (n > 64) the scheme of `dsyevd` with BITE's own kernels: blocked Householder reduction (32-column panels as
+`dlatrd`, one OpenMP team per panel, the symmetric product in fixed 64-row blocks, the rank-2k update through the packed
+tile product), Cuppen divide and conquer with `dlaed2` deflation, `dlaed4`-style secular roots and Gu-Eisenstat
+eigenvectors, compact-WY back-transformation in blocks of 128 reflectors (`docs/implementation.md`, BLAS/LAPACK use).
+Every partition depends on n alone: eigenvalues and eigenvectors are bit-identical for every thread count (memcmp at
+1 / 2 / 3 / 16 threads on all matrices below, unit test at 1 / 2 / 3 / 8). `fallback::eigh` (n <= 64 and the tests)
+keeps its bits (hash of V and w at n = 50 / 200 equal before and after its QL loop moved into `tridiagonal_ql`).
+
+`ab.sh` (no-BLAS bench build, `AB_BLAS=NONE`; old = base b0da984 = ea00e8d + the bench cases, new = this change), scf
+cases `eigh n=...` (random symmetric, `la::eigh`) and `eigen fit` (`Solver::Eigen` set-up + `b_tensor_packed`),
+n = 10 rounds, AKL002G exclusive; median times of the rounds, ratio new / old with 95 % interval
+(`bench/20261224-202242-q15-eigh-noblas`):
+
+| Case | Threads | old | new | new / old |
+|---|---|---|---|---|
+| random n = 500 | 1 | 0.251 s | 0.0355 s | 0.138 [0.134, 0.142] |
+| random n = 500 | 16 | 0.251 s | 0.0244 s | 0.0956 [0.0932, 0.098] |
+| random n = 1500 | 1 | 8.4 s | 0.668 s | 0.0777 [0.0752, 0.0803] |
+| random n = 1500 | 16 | 8.4 s | 0.201 s | 0.0234 [0.0226, 0.0243] |
+| random n = 3000 | 1 | 94.5 s | 5.4 s | 0.0569 [0.0567, 0.0571] |
+| random n = 3000 | 16 | 94.6 s | 0.784 s | 0.00828 [0.00824, 0.00833] |
+| eigen-path fit, sucrose (naux 2143) | 1 | 55.7 s | 18.7 s | 0.334 [0.33, 0.338] |
+| eigen-path fit, sucrose (naux 2143) | 16 | 40.6 s | 2.0 s | 0.0487 [0.0482, 0.0493] |
+
+The old eigen-decomposition ran on one thread whatever the thread count. Against MKL `dsyevd` (own harness, AKL005
+exclusive, best of 3; MKL / new): 1 thread n = 500 0.023 / 0.039 s (1.73), 1000 0.139 / 0.222 s (1.60), 1500 0.436 /
+0.676 s (1.55), 3000 3.45 / 4.86 s (1.41); 16 threads 0.017 / 0.026 s (1.58), 0.047 / 0.087 s (1.88), 0.114 / 0.195 s
+(1.70), 0.543 / 0.725 s (1.33). Eigen-path fit on sucrose (set-up / total of set-up, integrals and transformation):
+16 threads MKL 0.261 / 1.23 s, new 0.425 / 2.00 s; 1 thread MKL 1.30 / 13.5 s, new 1.82 / 18.8 s (the rest of the gap
+is the no-BLAS general product of the eigen-path transformation). Parts at n = 3000 (AKL005): reduction 2.64 s,
+divide and conquer 0.98 s, back-transformation 1.41 s at 1 thread; 0.31 / 0.15 / 0.13 s at 16 threads. The reduction
+is bound by the symmetric products (one pass over the trailing lower triangle per column, as in `dsytrd`). Tried and
+not kept: panels of 48 / 64 columns and 128-row product blocks (within 5 % of 32 / 64 at 1 and 16 threads).
+
+Accuracy against MKL `dsyevd` (own harness `scratch-w52-q15/acc.cpp`; residual max\|AV - V diag(w)\| / max\|w\|,
+orthogonality max\|V^T V - I\|, eigenvalues max\|w - w_MKL\| / max\|w\|; projectors: sqrt(2) \|V_c - U_c U_c^T V_c\|_F per
+cluster of eigenvalues closer than 1e-6 max\|w\|, largest over the clusters, with the cluster's relative gap to the
+rest). Matrices: random symmetric; Q diag(w) Q^T with a geometric spectrum 1 .. 1e-12 (condition 1e12), clusters of 10
+within 1e-13, three values of multiplicity n/3, half the spectrum at 1 + i 1e-14; the sucrose def2-universal-jkfit
+Coulomb metric (condition 1.6e9) and overlap metric (1.8e7):
+
+| Matrix | n | residual new / MKL | orthogonality new / MKL | eigenvalues | projectors (cluster, gap) |
+|---|---|---|---|---|---|
+| random | 500 / 1500 / 3000 | 8.3e-16 / 3.2e-16, 6.2e-16 / 2.7e-16, 7.7e-16 / 3.2e-16 | 4.0e-15 / 2.4e-15, 9.8e-15 / 3.9e-15, 2.2e-14 / 6.2e-15 | 7.0e-16, 6.4e-16, 7.9e-16 | 4.0e-13, 3.3e-12, 8.0e-12 (single, 1.7e-5) |
+| condition 1e12 | 500 / 1500 / 3000 | 4.1e-16 / 6.5e-16, 3.6e-16 / 4.2e-16, 4.1e-16 / 5.6e-16 | 4.8e-15 / 2.7e-15, 5.3e-15 / 4.0e-15, 6.9e-15 / 4.5e-15 | 6.7e-16, 6.7e-16, 3.3e-16 | 1.5e-11, 1.2e-11, 1.0e-11 (2009, 1e-6) |
+| clusters 1e-13 | 500 / 1500 / 3000 | 3.7e-16 / 6.0e-16, 4.2e-16 / 3.6e-16, 9.9e-16 / 6.1e-16 | 4.7e-15 / 2.0e-15, 3.8e-15 / 3.9e-15, 8.2e-15 / 4.5e-15 | 1.9e-15, 2.1e-15, 1.1e-14 | 3.8e-13, 8.6e-13, 1.0e-12 (10, 2.5e-3) |
+| multiplicity n/3 | 500 / 1500 / 3000 | 9.8e-16 / 1.2e-15, 1.0e-15 / 1.2e-15, 1.2e-15 / 1.7e-15 | 5.3e-15 / 3.3e-15, 4.0e-15 / 3.1e-15, 6.2e-15 / 3.3e-15 | 5.9e-16, 8.9e-16, 1.0e-15 | 7.6e-14, 1.3e-13, 2.0e-13 (1000, 0.33) |
+| 1 + i 1e-14 | 500 / 1500 / 3000 | 4.1e-16 / 6.2e-16, 3.3e-16 / 2.7e-16, 3.5e-16 / 2.6e-16 | 3.8e-15 / 2.2e-15, 7.6e-15 / 6.3e-15, 1.5e-14 / 1.2e-14 | 1.4e-15, 1.0e-15, 8.0e-16 | 1.3e-12, 1.5e-12, 2.3e-12 (1500, 4e-4) |
+| Coulomb metric | 2143 | 3.4e-16 / 2.2e-16 | 7.8e-15 / 6.6e-15 | 1.8e-16 | 2.0e-12 (1023, 1.1e-6) |
+| overlap metric | 2143 | 7.5e-16 / 3.8e-16 | 1.2e-14 / 5.4e-15 | 5.4e-16 | 3.1e-11 (10, 1e-6) |
+
+Residual and orthogonality stay within a factor of about 3.5 of MKL's (n eps = 6.7e-13 at n = 3000); the projectors
+differ by about eps max\|w\| / gap, as expected for eigenvectors that are determined only to that level.
+
+Review R26 correction: the projector bound is <= 3.1e-11 typical, up to ~6e-10 for tightly clustered spectra (random, clustered and overlap-metric matrices;
+all others measured <= 3.3e-11) and up to about 6e-10 for tightly clustered spectra: glued Wilkinson matrices (W21 blocks,
+n = 252, eigenvalue pairs split by 1e-14 relative) gave 5.7e-10, which exceeds the 3.1e-11 stated above (rotated Wilkinson
+<= 9e-11). Near-degenerate pairs determine the eigenvectors only to that level, MKL is not better defined there.
+Workspace: the peak RSS at n = 3000 (input matrix 72 MB) is 253 MB (1 thread; 316 MB with 16 threads) against 141 MB for the
+old code (tred2 / tql2), about 1.8 times.
+
+## AKL007, 2026-12-24: serial fill of vector results; make_buffer (Q21, backlog Done row Q21)
+
+`ab.sh` scf --filter vecfill (`bench/scf_cases_vecfill.hpp`), n = 10, 16 threads, ratio new/old of the minimum time, 95 % interval,
+base ea00e8d. The old tree bench file uses a shim `make_buffer` that zeroes serially (what a caller without the helper does).
+Pointer overload on `make_buffer` memory, dense `coulomb_4c` alanine / def2-TZVP 16 t: 5.75 s -> 1.54 s, 0.268 [0.266, 0.270];
+def2-SVP 16 t 0.297 [0.293, 0.300] (1 t: 1.001, no change); `coulomb_3c` SVP 16 t 0.382 [0.371, 0.393]. The vector overloads are
+unchanged (library code identical): `coulomb_4c` TZVP 0.999 [0.990, 1.007], SVP 0.998 [0.996, 1.001], `coulomb_3c` 1.000 [0.977, 1.022].
+Vector overloads equal pointer overloads (also on `make_buffer` memory) by memcmp at 1 and 16 threads (tests/ref/test_drivers.cpp).
+
+### Workspace cap for the per-atom derivative drivers, general Hessians and multipole_hessian (W52 Q22)
+Uncapped, with `workspace_bytes_max` = 0 the drivers do the same work: `ab.sh` against ea00e8d (exclusive node, n = 10,
+Xeon 8160): `scf` suite `derivjk` (`coulomb_4c_deriv_jk`) 4 cases, 0.986 [0.958, 1.015] to 1.000, all inside the
+interval; `mphess` (`multipole_hessian`, `multipole_deriv_atoms`) 24 cases, geometric mean 0.962, all inside the interval.
+Uncapped results of 13 drivers (decane-sized hexane, def2-SVP, 4 threads) are memcmp-identical to ea00e8d. Capped, decane
+def2-SVP + jkfit at 16 threads (peak RSS of the call, outputs included): `coulomb_4c_deriv_jk` 8 atoms 835 -> 207 MB at the
+estimate (4.2 -> 30.6 s, results identical), `coulomb_3c_deriv_atoms_mo` 8 atoms x 20 x 20 MOs 1917 -> 103 MB at the
+estimate (0.70 -> 11.4 s, rounding-level deviation), `_half` 2824 -> 1073 MB, `coulomb_3c_deriv_atoms_density` retained
+scratch 90 -> 16 MB; the others are dominated by their output.
+## Head node, 2026-12-25: #51 kernels dispatched in portable builds (W52 q29, XREV_W8 F2)
+
+`coulomb_3c_deriv_atoms_coefficients` (two coefficient vectors, C6H5F def2-SVP / def2-universal-jkfit, 1 thread), harness
+`scratch-w52-q29/h/xr.cpp` (case `d3cA_coef`), static IOMP + MKL builds, minimum of 7 interleaved runs on the loaded head
+node (indicative only; `ab.sh` builds x86-64-v3 and cannot compare portable builds): portable at beb16c7 0.240 s, portable
+with this fix 0.195 s, x86-64-v3 0.183 s. The portable result is now memcmp-equal to x86-64-v3 (before: 102484 of 272322
+elements differed, by up to 4.4e-16).
+## AKL007, 2026-12-25: COSX point potentials: load balance, FMA-chain product, Boys far shortcut (W52 Q24, backlog row 41)
+
+Question: DUSK's COSX (decane / def2-SVP B3LYP, `cosx_grid=2`, 16 threads) spends half of its samples in the point
+potentials, and the calls waited on few, unequal tasks (busy / (16 x call time): 8192-point energy calls 0.90,
+3072-point potential 0.75, 3072-point gradient 0.70). Change (`src/drivers/point_potential.cpp`,
+`src/math/boys_simd.cpp`): (block, pair segment) tasks in an estimated-cost order (values below 48 blocks: 2
+segments; gradient: ceil(96 / blocks), at most 4, segment-major order); `tgemm` (one FMA chain per element)
+replaces MKL dgemm for the contracted Hermite-to-AO product; `exp_neg_far` drops the e^-T polynomial for T > 100
+without changing a bit. Old = 181f2ec (`claude/w52-integration-w8`), new = `claude/w52-q24-cosx`.
+
+`ab.sh` n = 10, exclusive AKL002G, `bench/20261225-044759-q24-pp-final2`, new / old (geometric mean of the
+paired min-time ratios, 95 % t interval), suite scf, filter `pointpot` (each case at its own thread count):
+
+| case | new / old | old -> new |
+|---|---|---|
+| COSX K sucrose / def2-SVP, 97830 points, D, 1e-11, 16 threads | 0.811 [0.763, 0.862] | 2.85 -> 2.24 s |
+| same, dD 1e-5 | 0.826 [0.792, 0.863] | 1.31 -> 1.06 s |
+| same, UHF nd 2 | 0.816 [0.762, 0.875] | 3.31 -> 2.61 s |
+| same, non-symmetric UHF nd 4 | 0.814 [0.765, 0.867] | 4.26 -> 3.41 s |
+| COSX gradient eicosane / def2-SVP, 24000 points, 1e-12, 16 threads | 0.976 [0.953, 0.999] | 1.445 -> 1.409 s |
+| same, 4000 points unscreened | 0.988 [0.943, 1.035] | 0.808 -> 0.796 s |
+| contract decane 4000 points, 1 / 8 threads | 0.957 [0.943, 0.971] / 0.889 [0.871, 0.907] | |
+| contract benzene 4000 points, 1 / 8 threads | 0.998 [0.979, 1.017] / 0.936 [0.913, 0.960] | |
+| small calls contract benzene, 512 points in 1 / 8 / 64 / 512, 1 thread | 0.762 / 0.730 / 0.941 / 0.983 | |
+| same, 8 threads | 0.761 / 0.729 / 0.935 / 0.541 | |
+| small calls gradient benzene, 512 points in 8 / 64, 1 thread | 1.010 [1.000, 1.020] / 0.991 [0.982, 1.000] | |
+| same, 8 threads | 0.298 [0.292, 0.305] / 0.278 [0.275, 0.281] | 0.126 -> 0.038 s / 0.076 -> 0.021 s |
+| plan budget contract, 8 / 64 points, unlimited and half budget, 1 and 8 threads | 0.726 .. 0.991 | |
+| dense benzene 100 points, 1 / 8 threads | 0.990 / 0.993 | |
+
+RESULT: 26 faster, 1 slower (small gradient calls of 8 points at 1 thread, +1.0 %: one block in 4 segments),
+5 no difference. An earlier order of the gradient tasks by estimated cost was 1.100 [1.081, 1.119] on the eicosane
+case (16 equal blocks of scattered points on 16 threads: the per-segment estimates miss by about 20 %); the
+segment-major order fixed it (`bench/20261225-031933-q24-pp16`).
+
+DUSK end to end (unmodified DUSK built against each tree, decane / def2-SVP B3LYP COSX, 16 threads, n = 10 rounds,
+interleaved, order alternating per round; geometric mean of the paired ratios, 95 % t interval):
+
+| workload | old (median) | new (median) | new / old |
+|---|---|---|---|
+| energy (`gradient=0`) | 15.47 s | 12.55 s | 0.810 [0.807, 0.813] |
+| energy + gradient (`gradient=1`) | 25.21 s | 20.38 s | 0.807 [0.801, 0.813] |
+
+Peak RSS 3361 / 3557 MB (old) and 3359 / 3558 MB (new). Where it comes from (instrumented copy, one run each):
+energy calls 10.9 -> 7.6 s, 3072-point potentials 2.6 -> 1.7 s, gradient calls 4.5 -> 3.4 s (sum of call times);
+the MKL nrows = 1 products alone were worth 22.9 -> 20.4 s of the whole run.
+
+Accuracy: scratch checker (decane / def2-SVP, 700 points per atom, 47 output records: potentials 1 to 8192 points
+screened and unscreened, nd = 2, gradients 100 to 8192 points, no plan, a NaN factor, dense) memcmp-identical at 1,
+4 and 16 threads; against old: dense identical, potentials 2.0e-16 .. 1.0e-15 of max |G|, gradients up to 1.0e-14
+of the largest element (basis gradient: atom sums that cancel). DUSK: SCF energy differs by 3.5e-12 Eh (SCF
+convergence 4e-11), gradient by 4.1e-14 (max 2.6e-2); every run of one build gives the same bits. Boys:
+`boys_batch_simd_range` / `_exact`, 131072 arguments (T 40 .. 2200, all-large and mixed vectors), mmax 0 .. 15:
+3.6e7 values memcmp-equal to old.
+
+Follow-up (review R29 D1, same day): one FMA chain per element is less accurate than MKL beyond K = nprim nherm =
+256, and the unpacked AVX2 kernel is slow for large products. `$B/scratch/w52-q24/r29d1` (R29's reproducer
+`r29.cpp`, mode k: two shells of one l, 640 points, unscreened, G against a long-double contraction of the dense A;
+mode t added: the same shells, 2560 points, `contract_point_potential` at 1 thread, best of 7; portable builds,
+shared nodes with 2 cpus). Columns: old = w8 (MKL for every shape), Q24 = 251def4 (`tgemm` for every shape), now =
+`tgemm` for K <= 256 and nrows K <= 1024 only (every def2-SVP pair of H to Ne), MKL otherwise:
+
+| l, nprim (K) | max err / max: old / Q24 / now | time Q24 / old (one job) | time now / old (one job, min of 2 rounds) |
+|---|---|---|---|
+| 2, 1 (35) | 3.1e-16 / 3.1e-16 / 3.1e-16 | 1.78 | 1.37 (0.53 -> 0.72 ms; tgemm, 25 x 35) |
+| 2, 5 (875) | 2.6e-16 / 5.1e-16 / 2.6e-16 | 3.12 | 0.99 |
+| 4, 1 (165) | 4.0e-16 / 4.0e-16 / 4.0e-16 | 2.54 | 1.05 |
+| 4, 5 (4125) | 2.5e-16 / 7.8e-16 / 2.5e-16 | 4.79 | 0.95 |
+| 6, 3 (4095) | 8.2e-16 / 2.2e-15 / 8.3e-16 | 4.90 | 0.98 |
+| 6, 5 (11375) | 3.5e-16 / 3.2e-15 / 3.5e-16 | 4.03 | 1.00 |
+| 8, 5 (24225) | 2.0e-15 / 3.1e-15 / 2.0e-15 | 5.17 (3.9 -> 20.3 s) | 0.99 |
+
+Every K: the error is w8's (16 shapes, within 4 %). Variants tried on the way: K blocks of 256 with the partials
+added in block order (error halved but up to 2x MKL at K = 4125 .. 11375; time as Q24); MKL above K = 256 only
+(error = w8; 1.4-1.7x for K <= 256 with 25 or 81 rows); `tgemm` for s-s pairs only (commit 7c11a49: error = w8,
+time 1.00-1.04x except 1.15x at K = 35, but DUSK lost most of the gain, below). The 25 x 35 case stays 1.37x at 1
+thread: MKL's AVX-512 kernel beats the AVX2 tile there, while with 16 threads `tgemm` wins (DUSK, sucrose).
+
+Speed after the fixes (D1 rule above, seg_buf bound of D2), old = 181f2ec, new = 3edf997 + the small-product rule:
+`ab.sh` n = 10, exclusive AKL002G, `bench/20261225-085457-q24-r29sm`: 27 faster / 2 slower / 3 no difference; COSX K
+sucrose 0.812 .. 0.830 (251def4: 0.811 .. 0.826), contract decane 4000 points 1 / 8 threads 0.945 [0.941, 0.949] /
+0.921 [0.911, 0.932], eicosane gradient 24000 points 0.990 [0.977, 1.003]; slower: small gradient calls of 8 and 64
+points at 1 thread, 1.013 / 1.023 (gradient path unchanged since 251def4, which measured 1.010 / 0.991 there). DUSK
+decane / def2-SVP B3LYP COSX, 16 threads, n = 10 interleaved against 181f2ec (one job each, AKL005 / AKL006):
+
+| new build | energy | energy + gradient |
+|---|---|---|
+| `tgemm` for s-s pairs only (7c11a49) | 0.913 [0.911, 0.916] (16.91 -> 15.43 s) | 0.881 [0.878, 0.884] (27.43 -> 24.12 s) |
+| small-product rule (final) | 0.794 [0.791, 0.798] (15.63 -> 12.41 s) | 0.791 [0.787, 0.795] (25.23 -> 19.95 s) |
+
+Peak RSS unchanged (3354 / 3545 MB). Checker: 47 records memcmp-identical at 1 / 4 / 16 threads and memcmp-equal to
+251def4 (every product of these H / C / N / O systems takes the same path), so the DUSK energies and gradients are 251def4's.
+## AKL005 / AKL003G, 2026-12-25: four-centre kernel, fused small-class steps (W52 Q31, backlog row 42)
+
+Profile before (gperftools, `build_jk conv @1t gly15/def2-SVP K`, 99.9 s per call, base beb16c7 + bench commits):
+kernel overhead (batching, call set-up, copies) 21.8 %, inner contraction (`gemm1`, W = R E_Y) 18.4 %, Boys
+13.4 %, outer contraction (`gemm_seg`, C += E_X^T W) 12.1 %, R recursion 10.5 %, `jk_direct` driver 10.2 %,
+digestion (J/K scatter) 8.6 %, primitive-quartet data 2.0 %, screening 1.6 %, (ss|ss) 1.4 %. There is no separate
+HRR or cart -> sph stage: the pair E matrices carry contraction and the spherical transform. Per-class micro bench
+(`bite_bench --suite eri4c`, new; `eri4c classes <sys>`: 300000 Schwarz-surviving quartets sampled, up to 3000 per
+class; `eri4c highl`: random quartets of every class up to l = 5 plus l = 6 classes; `BITE_BENCH_ERI4C_DUMP` writes
+the blocks, `bench/eri4c_compare.py` compares two dumps): (ss|ss) 230 ns, (sp|ss) 495 ns, (pp|pp) 1540 ns per quartet
+(gly15 def2-SVP, 1 thread); 70 % of the time is in classes with both pair L <= 2, 90 % with L <= 3.
+
+Change: for quartets whose pairs both have L <= 3 one fused step per outer primitive with compile-time Hermite
+counts (W = R E_Y, C += E_X^T W directly in the output layout) and a lean driver when all outer primitives fit one
+batch (the same lanes, R and sums as the generic loop). Every element gets the same FMA sequence as before:
+bit-identical (memcmp of all blocks: `eri4c highl` 1416 / 1416, `eri4c classes gly15/def2-SVP` 141208 / 141208,
+`decane/def2-TZVP` 164871 / 164871; `build_jk` K hashes unchanged).
+
+Same-job old / new (1 thread, pinned, not `ab.sh`): `build_jk conv` K gly15 def2-SVP 127.8 -> 111.3 s (0.87),
+decane def2-SVP 9.52 -> 8.46 s (0.89, mean of 2); eri4c classes mean ns per quartet gly15 def2-SVP 0.90, s / p
+classes 0.83-0.86 (`bench/q31-t1`, `bench/q31-t2`).
+
+`ab.sh` n = 10, old = 6b6526c (`wt/w52-q31-base`, bench commits only), new = 95bff9e, new / old median with 95 % interval
+(shared AKL005 / AKL002G nodes, Xeon Platinum 8160; `bench/20261225-*-q31ab-*`):
+
+| case | new / old |
+|---|---|
+| build_jk conv @1t gly15/def2-SVP K | 0.900 [0.888, 0.913] (n = 16: two 8-round jobs pooled) |
+| build_jk conv @16t gly15/def2-SVP K / J+K / J / dJ+dK | 0.931 [0.881, 0.985] / 0.919 [0.874, 0.965] / 0.912 [0.870, 0.955] / 0.936 [0.884, 0.991] |
+| build_jk conv @1t decane/def2-SVP K / J+K / J / dJ+dK | 0.899 [0.886, 0.912] / 0.890 [0.870, 0.910] / 0.888 [0.873, 0.903] / 0.908 [0.893, 0.924] |
+| mt (ab\|cd) benzene/def2-SVP dense @1t | 0.930 [0.905, 0.956] |
+| mt (ab\|cd) benzene/def2-SVP dense @8t / @32t (32-cpu job) | no difference (0.918 [0.783, 1.076] / 1.041 [0.922, 1.176]) |
+| deriv benzene/def2-SVP coulomb_4c_gradient J+K @1t | 0.944 [0.911, 0.979] |
+| deriv benzene/def2-SVP coulomb_4c_gradient J+K @8t (32-cpu job) | no difference (0.991 [0.896, 1.097]) |
+
+All `build_jk` J / K hashes are identical old vs new and 1 vs 16 threads. At 16 threads the gain is smaller because
+`jk_direct` (driver, digestion) is a larger share (25 %). High-l classes (pair L >= 4, not on the new path;
+`eri4c highl`, best of 3, `bench/q31-t4`): geometric mean 1.014 over 215 classes, per-class scatter 0.89-1.39 with
+single quartets of up to 50 ms; no `ab.sh` evidence either way.
+
+
+## AKL005, 2026-12-25: `coulomb_4c_hessian` rigid-shift view for quartets with both pairs on one atom (W52 Q36, accuracy fix)
+Accuracy fix (G2: (aa|bb) quartets lost up to eps x the largest exponent, see `implementation.md` part 2, section 5.6); a
+pair on one atom now builds only its plain data and the 6-component view r2, and such quartets contract 6 instead of
+21 components. `ab.sh w52-int-w9 w52-q36-hess4c-acc scf --filter "hess4c dusk" --threads 16 --n 10 --quick` against
+5bcdf1e (shared node AKL005, Xeon Platinum 8160, `bench/20261225-202514-q36-hess4c`), new / old with 95 % interval:
+heptane def2-SVP 1 t 0.993 [0.935, 1.055], 16 t 0.996 [0.935, 1.061]; decane def2-SVP 1 t 0.996 [0.942, 1.053], 16 t
+0.987 [0.940, 1.036]; propane 1 t 0.986 [0.933, 1.043]: no difference. Result hashes identical over the 10 rounds and for
+1 and 16 threads; they differ from the old code by the removed rounding only (largest deviation on synthetic molecules
+with exponents up to 2e5: 6.1e-13 of max|H|; with the (aa|bb) quartets left out both codes are memcmp-identical).
+## AKL002G / AKL005 / AKL006, 2026-12-25: `build_jk` J-engine for J-only quartets (W52 Q27, backlog row 41)
+
+Question (W52 Q25): in gly15's J + K build 38 % of the thread time went to quartets that only `J` needs (K bound below
+the threshold), formed as full AO blocks; a J-only build does that for every quartet. Change: such quartets take the
+J-engine path (implementation.md section 10, "J-engine"): Hermite densities of every kept pair built once per call,
+`kernel::coulomb_4c_jengine` contracts the R tables of one bra pair with the Hermite densities of its kets (per bra row
+and ket L, blocks of 256 ket pairs, lanes of all kets in one R batch), `hermite_apply` gives the J rows. Quartets that
+`K` needs keep the full path. Bench cases `build_jk conv @<nt>t <system> <mode>` (bench/scf_cases_buildjk.hpp, modes
+J, J+K, dJ+dK and the new K; converged RHF densities, threshold 1e-12, DUSK's buffers).
+
+`ab.sh` n = 10, new / old with 95 % interval, old = 68be10f (`wt/w52-q27-base`: the w8 head beb16c7 plus the bench
+commits), medians of the minimum time old -> new:
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15 def2-SVP (1089 bf), 16 t, exclusive AKL005 | 0.593 [0.566, 0.620], 10.84 -> 6.61 s | 0.845 [0.812, 0.881], 12.40 -> 10.48 s | 0.761 [0.734, 0.790] | 0.952 [0.916, 0.989] |
+| C33H68 def2-SVP (802 bf), 16 t, shared AKL002G | 0.615 [0.604, 0.627], 7.12 -> 4.32 s | 0.928 [0.905, 0.950], 8.07 -> 7.39 s | 0.858 [0.834, 0.883] | 0.934 [0.903, 0.966] |
+| sucrose def2-SVP, 16 t, exclusive AKL006 | 0.616 [0.602, 0.632], 3.33 -> 2.08 s | 0.994 [0.964, 1.025] | 1.011 [0.981, 1.043] | 0.968 [0.941, 0.997] |
+| decane def2-SVP (250 bf), 1 t, shared AKL002G | 0.707 [0.690, 0.725], 7.57 -> 5.32 s | 1.031 [1.006, 1.057] | 1.034 [1.025, 1.042] | 0.996 [0.980, 1.011] |
+
+Directories `bench/20261225-062419-q27b-gly15-16t`, `-062427-q27b-c33-16t`, `-062427-q27b-sucrose-16t`,
+`-062428-q27b-decane-1t`. K alone runs the unchanged full path (the faster ratios are the cheaper split test; inside
+noise on shared nodes). The small 1-thread J + K regression (decane +3 %) is the J-engine's overhead where few quartets
+are J-only: there the J-only quartets are cheap on the full path (profile with the J-engine switched off for J + K,
+`scratch/w52-q27/p6`: the J-engine took 1.9 % / 4.3 % of the samples of J + K / dJ + dK, the full-path samples fell by
+0 / 4 %), and the per-call Hermite densities and the second split test add about 1 %. Larger systems gain because the
+share of J-only quartets grows with size (gly15 J + K -15 %).
+
+Accuracy: J against the old build (`BITE_BENCH_DUMP`, every case above): max |J_new - J_old| <= 2.6e-13 (gly15),
+relative to max |J| <= 5.7e-15; K alone bit-identical; K of J + K differs by <= 7.7e-12 (quartets whose K bound is below
+the threshold are no longer added to K; inside the per-quartet bound). Error against `Screening::off()` (bench
+`build_jk conv accuracy`): the J errors of the new build equal the old ones in every printed digit (decane / sucrose, tau 1e-10 and 1e-12, J
+alone, J + K and dJ + dK: 23-115 tau, `scratch/w52-q27/acc2`); K of J + K 8.3 -> 10.1 tau (decane, 1e-12), 26.0 -> 23.8 tau
+(sucrose, 1e-10), all far inside nfunc^2 tau. Peak RSS (gly15, 16 t): J 857 against 875 MiB, J + K 1171 / 1165 MiB,
+dJ + dK 1296 / 1234 MiB (+5 %); the Hermite densities are at most 8 nd sum_pairs nprim nherm bytes (gly15: <= 16 MiB per
+density).
+
+Follow-up runs on bda0408 (same old tree): many densities (`build_jk multi @16t decane/def2-SVP nd=<k>`, J + K, `ab.sh`
+n = 10, exclusive AKL005, `bench/20261225-072209-q27b-multi-16t`): nd 1, 2, 3, 9, 24 no difference (0.989-1.014),
+nd 69 1.024 [1.016, 1.031] (2.945 -> 3.017 s), the small-system J + K overhead above. Sucrose J + K at 1 thread (`ab.sh` n = 10,
+shared AKL006, `bench/20261225-074303-q27c-sucrose-1t`): 0.994 [0.921, 1.072], no difference (medians 54.5 -> 56.0 s; two
+rounds under node load widen the interval).
+DUSK end to end (`scripts/e2e_run.py` workload D6, sucrose B3LYP/def2-SVP exact-K SCF + gradient, 16 threads, shared
+AKL006, 2 rounds alternating, DUSK 8ea8a18 against beb16c7 and bda0408, `scratch/w52-q27/e2e`): 60.3 -> 61.1 s (no gain,
+as the sucrose J + K bench case); energy deviation 2.1e-11 Eh, gradient 2.6e-11 relative to its largest element.
+
+### Follow-up (W52 Q27 review): J-engine in J + K only above a work share of 0.3
+
+The J + K slowdowns above (decane 1 t +3 %, sucrose 1 t +2.6 %, nd 69 +2.4 %, DUSK sucrose +1.3 %, no gain for
+sucrose at 16 t) came from calls with few J-only quartets. J + K now measures the share of the work (sum of
+pcost_p pcost_q over the quartets with (p + q) % 32 == 0 from 1024 kept pairs on, per row in q order, rows in row
+order) that falls on J-only quartets, and uses the J-engine only if it is at least `kJengMinShare` = 0.3; otherwise
+the single screening test of before Q27 decides and every quartet takes the full path (the decision depends on basis,
+densities and threshold only, never on the thread count). J alone always uses the J-engine. Shares (def2-SVP,
+converged densities, threshold 1e-12; J + K / dJ + dK; full sum, the lattice agrees to 0.001): decane 0.023 / 0.062,
+sucrose 0.036 / 0.099, C33H68 0.193 / 0.428, gly15 0.407 / 0.640, nd 69 decane 0.005. The sampled pass takes 7-8 ms
+for decane at 1 t (the full cost-model pass 43-64 ms; a full share pass added about 0.4 %, `ab.sh` decane dJ + dK 1 t
+1.003 [1.000, 1.006] with identical hashes). With the J-engine the cases at 0.1 and below were 1-3 % slower;
+C33H68 J + K (0.193) gained nothing at 16 t (bc25d4e, 0.998 [0.992, 1.003] on AKL005) and was not reliably faster at
+1 t (`bench/20261225-092316-q27d-c33-1t-jk`, 8 rounds on a loaded node: 1.042 [0.956, 1.136]; quiet rounds 105.6 vs
+105.9 s); gly15 (0.407) and C33H68 dJ + dK (0.428) were faster. Hence 0.3. Below it J and K are bit-identical to the
+old build (same hashes).
+
+`ab.sh` n = 10 on bc25d4e (threshold 0.11, full share pass), new / old (old = 68be10f as above), 16 threads; 0.3
+decides alike except C33H68 J + K (now the old path):
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15, AKL006 (`bench/20261225-101821-q27f-gly15-16t`) | 0.605 [0.584, 0.627] | 0.865 [0.832, 0.899], 12.15 -> 10.54 s | 0.779 [0.750, 0.808] | 0.954 [0.911, 0.999] |
+| C33H68, AKL005 (`-101834-q27f-c33-16t`) | 0.651 [0.648, 0.654] | 0.998 [0.992, 1.003] | 0.924 [0.919, 0.929] | 0.995 [0.990, 1.001] |
+| sucrose, AKL005 (`-101835-q27f-sucrose-16t`) | 0.596 [0.593, 0.600] | 0.993 [0.984, 1.002] | 0.996 [0.986, 1.006] | 0.990 [0.980, 1.000] |
+
+Also on bc25d4e: decane nd 69 16 t 0.975 [0.966, 0.983] (`-110105-q27f-multi-16t`); sucrose 1 t J 0.630 [0.628, 0.632],
+J + K 1.000 [0.997, 1.002] (`-110912-q27f-sucrose-1t-j`), K 0.995 [0.952, 1.039] (`-111114-q27f-sucrose-1t-k`).
+
+`ab.sh` n = 10 on the final rule (032791c: 0.3, sampled pass), new / old (68be10f):
+
+| case | J | J+K | dJ+dK | K |
+|---|---|---|---|---|
+| gly15 16 t, AKL006 (`bench/20261225-121414-q27h-gly15-16t`) | 0.598 [0.585, 0.611] | 0.844 [0.824, 0.864], 12.33 -> 10.40 s | 0.756 [0.738, 0.775] | 0.948 [0.925, 0.970] |
+| decane 16 t, AKL005 (`-135850-q27h-decane-16t`) | 0.676 [0.665, 0.688] | 0.980 [0.957, 1.004] | 0.987 [0.966, 1.007] | 0.976 [0.957, 0.995] |
+| decane 1 t, AKL005 (`-132309-q27h-decane-1t`) | 0.709 [0.698, 0.720] | 0.994 [0.983, 1.006] | 0.992 [0.976, 1.008] | 1.000 [0.989, 1.011] |
+| sucrose 1 t, AKL005 (`-143914-q27h-sucrose-1t-djdk`) | | | 1.000 [0.993, 1.007] (31.49 -> 31.53 s) | |
+
+No case is slower. C33H68 and sucrose at 16 t, nd 69 and sucrose 1 t J / J + K / K were measured on bc25d4e only: the
+final rule takes the same path for them (C33H68 J + K now the old one) with a cheaper share pass. Not measured at
+1 t: gly15 and C33H68 (1 t calls of 2 min). DUSK D6 sucrose exact-K SCF + gradient (16 t, 5 interleaved rounds,
+`scratch/w52-q27/e2e3`): beb16c7 59.2 s, 032791c 59.4 s (medians; paired ratios 0.982-1.008, median 1.002, i.e.
+no difference; bda0408 was 60.3 -> 61.1 s), energy 6.9e-11 Eh and gradient 2.9e-12 from the base.
+
+### Follow-up (W52 Q27, review R30): the J-engine only for a single density
+
+R30 found the J-engine slower than the AO path from two densities on (reviewer harness `scratch/w52-r30/r30.cpp`,
+random def2-SVP-like 30-atom chain, 285 functions, tau 1e-9, 12 threads, new / old): J alone nd 1 0.78, nd 4 1.68,
+nd 12 3.1, nd 69 9.7; J + K with the J-engine chosen 0.92, 1.09, 1.32, 2.4; peak RSS J + K nd 12 471 -> 826 MiB.
+The R tables were already built once per batch for all densities; what grows is the Hermite contraction,
+2 nd nherm_ab nherm_cd per primitive quartet, against one AO block per contracted quartet that the AO path digests
+per density. A contraction over the densities as a small GEMM would at best halve that part, while nd 4 needs 2.3
+times and nd 69 11 times less to break even, so the rule now takes nd: the J-engine only for ndens = 1
+(`kJEngineMaxDensities`, `src/drivers/jk_rule.hpp`). At nd 2 the head node (8 threads, best of 3, new / old) gave
+0.91 for the chain (J), 1.00 (J + K), 1.2 for a compact 14-atom molecule (J, 0.5 -> 0.6 s) and above 1.33 for a
+heavily contracted basis (J, 75 s -> over 100 s), against 0.81, 0.97, 0.6 and 0.67 at nd 1. The Hermite densities
+(8 sum nprim nherm bytes) are bounded by 512 MiB (`kJEngineMaxHermite`, else no J-engine) and counted once in
+workspace_bytes(BuildJK) (ThreadNeed::shared, the field of Q22; on this branch the budget does not yet take it off
+the cap, Q22 does); with ndens > 1 the estimate no longer probes the J-engine path, as in w8.
+
+Reviewer harness again (head node, 8 threads, best of 3, w8 / 62977a3): J nd 1 1.158 -> 0.953 s; nd 4 1.350 / 1.309,
+nd 12 1.974 / 1.932, nd 69 3.758 / 3.403 s; J + K nd 1 2.544 / 2.426, nd 4 3.397 / 3.262, nd 12 5.868 / 5.613, nd 69
+11.90 / 12.41 s; for nd > 1 the J hashes equal w8's (the AO path), RSS J + K nd 12 336 / 335 MiB, nd 69 2547 / 2548
+MiB (was 826 and 4577 MiB with the J-engine).
+
+`ab.sh` (8cfd444 / 68be10f + the same bench commit, decane def2-SVP, the first k of the 69 trial densities of the
+`build_jk multi` cases, threshold 1e-12; new / old [95 %]; last column the process peak RSS after the case, old ->
+new MiB):
+
+| case | nd 1 | nd 4 | nd 12 | nd 69 | RSS nd 12 / nd 69 |
+|---|---|---|---|---|---|
+| J 16 t (`bench/20261225-201432-r30-dec-j-16t`, n 10) | 0.645 [0.623, 0.667] | 0.958 [0.906, 1.013] | 0.966 [0.907, 1.029] | 1.000 [0.953, 1.050] | 453 -> 456 / 2294 -> 2199 |
+| J + K 16 t (`-213738-r30-dec-jk-16t`, n 10) | 0.943 [0.904, 0.984] | 0.933 [0.893, 0.974] | 0.945 [0.916, 0.975] | 0.981 [0.961, 1.001] | 635 -> 598 / 3405 -> 2996 |
+| J 1 t (`-214141-r30-dec-j-1t`, n 10) | 0.712 [0.704, 0.720] | 0.990 [0.958, 1.022] | 0.987 [0.960, 1.015] | 0.986 [0.956, 1.018] | 193 -> 193 / 287 -> 289 |
+| J + K 1 t (`-214946-r30-dec-jk-1t`, n 9, 2 h limit) | 0.981 [0.953, 1.009] | 0.983 [0.946, 1.023] | 0.999 [0.970, 1.028] | 0.978 [0.954, 1.002] | 193 -> 196 / 405 -> 407 |
+
+No case is slower. J + K of decane takes the old path at every nd (share below 0.3), and its J and K hashes equal
+the old build's, so the 16 t J + K "faster" verdicts (0.93-0.95) come from the shared node, not the code. Nodes AKL005
+/ 006, loads 16-70. gly15 was not rerun with the nd scan: its single-density J + K (0.844) is above.
+

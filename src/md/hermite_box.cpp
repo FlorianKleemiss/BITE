@@ -4,6 +4,7 @@
 #include <cmath>
 #include <utility>
 
+#include "core/isa.hpp"
 #include "math/boys.hpp"
 #include "math/boys_erfc.hpp"
 
@@ -14,7 +15,7 @@ static_assert(box_max_L <= math::boys_max_m);
 static_assert(box_off(1, 0, 1) == 2 && box_off(1, 1, 0) == 3 && box_off(2, 1, 0) == 6 && box_off(2, 2, 0) == 9);
 
 inline double fmadd(double a, double b, double c) noexcept {
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__aarch64__) || defined(_M_ARM64)
+#if BITE_ISA_HW_FMA
   return std::fma(a, b, c);
 #else
   return a * b + c;
@@ -94,7 +95,18 @@ constexpr auto kFixed = make_fixed_table(std::make_integer_sequence<int, kFixedM
 
 }  // namespace
 
+#if BITE_ISA_DISPATCH
+namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
+void hermite_r_box(int L, const double* seeds, const double* PC, double* R, double* scratch) noexcept;
+void hermite_e_1d_from(int la, int lb, double oo2p, double XPA, double XPB, double e00, double* E) noexcept;
+void hermite_seeds_scaled(int L, double alpha, double R2, double omega, double scale, double* g) noexcept;
+void hermite_seeds_scaled_erfc_batch(int L, std::size_t n, const double* alpha, const double* R2, double omega,
+                                     const double* scale, double* g, std::size_t ldg) noexcept;
+}  // namespace avx2
+#endif
+BITE_ISA_BEGIN
 void hermite_r_box(int L, const double* seeds, const double* PC, double* R, double* scratch) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_r_box(L, seeds, PC, R, scratch));
   if (L <= kFixedMax) {
     kFixed.f[L](seeds, PC, R, scratch);
     return;
@@ -108,6 +120,7 @@ void hermite_r_box(int L, const double* seeds, const double* PC, double* R, doub
 }
 
 void hermite_e_1d_from(int la, int lb, double oo2p, double XPA, double XPB, double e00, double* E) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_e_1d_from(la, lb, oo2p, XPA, XPB, e00, E));
   const int L = la + lb;
   const int ld = L + 1;
   auto at = [&](int i, int j) noexcept { return E + (i * (lb + 1) + j) * ld; };
@@ -146,6 +159,7 @@ void hermite_e_1d_from(int la, int lb, double oo2p, double XPA, double XPB, doub
 }
 
 void hermite_seeds_scaled(int L, double alpha, double R2, double omega, double scale, double* g) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_seeds_scaled(L, alpha, R2, omega, scale, g));
   double F[math::boys_max_m + 1];
   if (omega == 0.0) {
     math::boys(L, alpha * R2, F);
@@ -182,6 +196,7 @@ void hermite_seeds_scaled(int L, double alpha, double R2, double omega, double s
 
 void hermite_seeds_scaled_erfc_batch(int L, std::size_t n, const double* alpha, const double* R2, double omega,
                                      const double* scale, double* g, std::size_t ldg) noexcept {
+  BITE_ISA_TRY_AVX2(hermite_seeds_scaled_erfc_batch(L, n, alpha, R2, omega, scale, g, ldg));
   constexpr std::size_t kChunk = 64;
   double T[kChunk], U[kChunk], Wc[kChunk];
   double G[(math::boys_max_m + 1) * kChunk];
@@ -207,4 +222,5 @@ void hermite_seeds_scaled_erfc_batch(int L, std::size_t n, const double* alpha, 
   }
 }
 
+BITE_ISA_END
 }  // namespace bite::md

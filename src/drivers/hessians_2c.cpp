@@ -1,4 +1,6 @@
-// coulomb_2c_hessian (bite/hessians.hpp): sum_PQ c_P c2_Q d^2 (P|Q) / dR_A dR_B.
+// coulomb_2c_hessian (bite/hessians.hpp): sum_PQ c_P c2_Q d^2 (P|Q) / dR_A dR_B, and coulomb_2c_hessian_general:
+// sum_PQ G_PQ d^2 (P|Q) / dR_A dR_B (one body, the pair weight w_PQ a template argument: c_P c2_Q + c_Q c2_P or
+// G_PQ + G_QP; with G = c c2^T both are the same doubles, hence the same result bit for bit).
 //
 // Work: shell pairs (i, j < i) on two different atoms (pairs on one atom, the diagonal pairs included, have zero
 // total second derivative: d/dB = -d/dA); accumulator items are the rows i, cut into fixed chunks of about equal
@@ -25,15 +27,13 @@ namespace bite {
 
 using std::size_t;
 
-void coulomb_2c_hessian(const Basis& aux, const double* c, const double* c2, int natom, double* out,
-                        const ExecOptions& opt) {
-  const char* what = "coulomb_2c_hessian";
-  drv::check_omega(opt.omega, "bite::coulomb_2c_hessian");
-  drv::check_hessian_shells(aux, natom, what);
-  const size_t m = aux.nbf(), ns = aux.nshell(), n3 = 3 * static_cast<size_t>(natom);
-  drv::require_hessian_ptr(c, m, what, "c");
-  drv::require_hessian_ptr(c2, m, what, "c2");
-  drv::require_hessian_ptr(out, n3 * n3, what, "out");
+namespace {
+
+// Body of both drivers (arguments checked by the caller). weight(P, Q): symmetrised weight of the function pair
+// (P in shell i, Q in shell j < i).
+template <class Weight>
+void coulomb_2c_hessian_body(const Basis& aux, const Weight& weight, int natom, double* out, const ExecOptions& opt) {
+  const size_t ns = aux.nshell();
   const Angular ang = aux.angular();
   std::vector<ShellView> v(ns);
   std::vector<size_t> dim(ns);
@@ -66,16 +66,16 @@ void coulomb_2c_hessian(const Basis& aux, const double* c, const double* c2, int
           if (v[i].atom == v[j].atom) continue;
           const size_t di = dim[i], dj = dim[j], blk = di * dj, oi = v[i].offset, oj = v[j].offset;
           // symmetrised weights of the block; an all-zero block contributes nothing
-          st.w.resize(blk);
+          st.fit(st.w, blk);
           bool any = false;
           for (size_t p = 0; p < di; ++p)
             for (size_t q = 0; q < dj; ++q) {
-              const double w = c[oi + p] * c2[oj + q] + c[oj + q] * c2[oi + p];
+              const double w = weight(oi + p, oj + q);
               st.w[p * dj + q] = w;
               any = any || w != 0.0;
             }
           if (!any) continue;
-          st.blk.resize(6 * blk);
+          st.fit(st.blk, 6 * blk);
           kernel::coulomb_2c_hess(one[i], one[j], opt.omega, st.ws, st.blk.data());
           double h[6];
           for (size_t e = 0; e < 6; ++e) {
@@ -93,6 +93,47 @@ void coulomb_2c_hessian(const Basis& aux, const double* c, const double* c2, int
     });
   }
   acc.finish(out, opt.nthreads);
+}
+
+}  // namespace
+
+void coulomb_2c_hessian(const Basis& aux, const double* c, const double* c2, int natom, double* out,
+                        const ExecOptions& opt) {
+  const char* what = "coulomb_2c_hessian";
+  drv::check_omega(opt.omega, "bite::coulomb_2c_hessian");
+  drv::check_hessian_shells(aux, natom, what);
+  const size_t m = aux.nbf(), n3 = 3 * static_cast<size_t>(natom);
+  drv::require_hessian_ptr(c, m, what, "c");
+  drv::require_hessian_ptr(c2, m, what, "c2");
+  drv::require_hessian_ptr(out, n3 * n3, what, "out");
+  coulomb_2c_hessian_body(
+      aux, [c, c2](size_t P, size_t Q) { return c[P] * c2[Q] + c[Q] * c2[P]; }, natom, out, opt);
+}
+
+void coulomb_2c_hessian_general(const Basis& aux, const double* G, int natom, double* out, const ExecOptions& opt) {
+  const char* what = "coulomb_2c_hessian_general";
+  drv::check_omega(opt.omega, "bite::coulomb_2c_hessian_general");
+  drv::check_hessian_shells(aux, natom, what);
+  const size_t m = aux.nbf(), n3 = 3 * static_cast<size_t>(natom);
+  drv::require_hessian_ptr(G, m * m, what, "G");
+  drv::require_hessian_ptr(out, n3 * n3, what, "out");
+  const drv::WorkspaceBudget budget(opt, "bite::coulomb_2c_hessian_general", [&] {
+    WorkspaceArgs wa;  // no auxiliary basis: aux itself is the basis of the estimate
+    wa.natoms = static_cast<size_t>(natom);
+    return drv::thread_need(Workload::HessianGeneral, aux, opt, wa);
+  });
+  coulomb_2c_hessian_body(
+      aux, [G, m](size_t P, size_t Q) { return G[P * m + Q] + G[Q * m + P]; }, natom, out, opt);
+}
+
+std::vector<double> coulomb_2c_hessian_general(const Basis& aux, std::span<const double> G, const ExecOptions& opt) {
+  drv::check_omega(opt.omega, "bite::coulomb_2c_hessian_general");
+  if (G.size() != aux.nbf() * aux.nbf()) drv::hessian_arg_error("coulomb_2c_hessian_general", "G has the wrong size");
+  const int na = drv::hessian_natom({&aux}, "coulomb_2c_hessian_general");
+  const size_t n3 = 3 * static_cast<size_t>(na);
+  auto r = detail::result_buffer({n3, n3});
+  coulomb_2c_hessian_general(aux, G.data(), na, r.data(), opt);
+  return r;
 }
 
 std::vector<double> coulomb_2c_hessian(const Basis& aux, std::span<const double> c, std::span<const double> c2,

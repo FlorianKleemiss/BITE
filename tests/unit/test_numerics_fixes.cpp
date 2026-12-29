@@ -1,7 +1,8 @@
 // Regression tests of the numerics round after the stress tool (docs/verification.md):
 //   * direct erfc: exponentially small short-range integrals are accurate relative to THEMSELVES (closed form
 //     with std::erfc), and erfc blocks obey their own Schwarz bound at large |omega| (1/r - erf did not);
-//   * build_jk buffer cap (ExecOptions::buffer_bytes): capped runs are bit-identical to uncapped ones;
+//   * build_jk buffer cap (ExecOptions::buffer_bytes): capped runs are bit-identical to uncapped ones (also with 16
+//     densities: interleaved update and sliced fold);
 //   * coulomb_3c_deriv with an l = 10 auxiliary shell that is not differentiated.
 #include <doctest.h>
 
@@ -106,6 +107,34 @@ TEST_CASE("build_jk: capped chunk-buffer memory gives bit-identical J and K") {
   for (std::size_t cap : {std::size_t{1}, one, 2 * one + 7, 3 * one}) {
     for (int nt : {1, 4, 13}) {
       ExecOptions o;
+      o.nthreads = nt;
+      o.buffer_bytes = cap;
+      const JKResult r = build_jk(orb, D, true, true, o);
+      INFO("cap " << cap << " threads " << nt);
+      CHECK(testing::bit_equal(r.J, ref.J));
+      CHECK(testing::bit_equal(r.K, ref.K));
+    }
+  }
+}
+
+TEST_CASE("build_jk: capped buffers with many densities (interleaved update, sliced fold) give bit-identical J and K") {
+  // 16 densities of benzene def2-SVP: buffers of 2 x 16 x 114^2 doubles, folded in 13 row slices
+  const auto at = testing::benzene();
+  const Basis orb = testing::load_basis(at, "def2-svp");
+  const std::size_t n2 = orb.nbf() * orb.nbf();
+  testing::Vec D;
+  for (int s = 0; s < 16; ++s) {
+    const testing::Vec d = testing::random_density(orb, 40 + static_cast<std::uint64_t>(s), s != 3);
+    D.insert(D.end(), d.begin(), d.end());
+  }
+  ExecOptions ref_opt;
+  ref_opt.nthreads = 1;
+  ref_opt.nonsymmetric_k = true;
+  const JKResult ref = build_jk(orb, D, true, true, ref_opt);
+  const std::size_t one = (16 + 17) * n2 * sizeof(double);  // one chunk buffer: J of 16, K of 16 + 1 antisymmetric
+  for (std::size_t cap : {std::size_t{1}, one, 3 * one + 5}) {
+    for (int nt : {1, 5, 16}) {
+      ExecOptions o = ref_opt;
       o.nthreads = nt;
       o.buffer_bytes = cap;
       const JKResult r = build_jk(orb, D, true, true, o);

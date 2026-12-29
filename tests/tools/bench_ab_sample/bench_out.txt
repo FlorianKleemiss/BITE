@@ -1,0 +1,13 @@
+bite_bench: clang 22.1.8 | Intel(R) Xeon(R) Platinum 8160 CPU @ 2.10GHz | pin=0 (ok) | full
+[scf  ] part 1: ao_values, single thread (pinned if --pin), new vs scalar reference in this binary
+[scf  ] vecfill coulomb_4c vector alanine/def2-SVP      1 thr     1.6859 s [med    1.6945] 1685913101.30 ns/call  N=3
+[scf  ] vecfill coulomb_4c vector alanine/def2-SVP     16 thr     0.4404 s [med    0.4405] 440361979.88 ns/call  N=3
+[micro] (pp|d) K=1                                   gt     0.0004 ms  lc     0.0006 ms  ratio    0.63  (0.6 s)
+[4c   ] water/def2-SVP (ab|cd)                       gt    1.8660 ms  lc     3.9314 ms  ratio    0.47  (0.6 s)
+[mt   ] eri_3c_tensor                                  8 thr  gt    0.1250 s  lc    0.2500 s  ratio  0.50
+[ctr  ] decane/def2-SVP+jkfit B tensor                16 thr  bite    2.5000 s
+[ctr  ] contracted suite: thread pinning released
+[mt   ] case                                    thr     bite s  libcint s   ratio   eff gt   eff lc
+CHECKSUM MISMATCH in case 4c/broken: bite sum=1 -> case aborted
+total 1.0 s, 6 cases, 1 failed
+FAILED: 4c/broken

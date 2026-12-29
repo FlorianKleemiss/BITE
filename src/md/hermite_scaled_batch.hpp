@@ -17,6 +17,7 @@
 
 #include <cstddef>
 
+#include "core/isa.hpp"
 #include "md/hermite.hpp"
 
 namespace bite::md {
@@ -30,9 +31,11 @@ constexpr std::size_t hermite_r_batch_scaled_scratch(int L, std::size_t n) noexc
 }
 
 /// See header. 0 <= L <= 40.
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void hermite_r_batch_scaled(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
                             const double* PCz, const double* scale, double* R, std::size_t ldr,
                             double* scratch) noexcept;
+BITE_ISA_END
 
 /// Scratch doubles for hermite_r_batch_scaled_sorted(L, n, ...).
 constexpr std::size_t hermite_r_batch_scaled_sorted_scratch(int L, std::size_t n) noexcept {
@@ -44,6 +47,7 @@ constexpr std::size_t hermite_r_batch_scaled_sorted_scratch(int L, std::size_t n
 /// grid-branch lanes come first: boys_batch_simd evaluates both branches for every group that mixes them, which
 /// for lanes of one bra pair against many auxiliary centres (J-engine) is nearly every group. Every lane's Boys value
 /// is the same in any order (lane-wise arithmetic); the recursion reads them through the inverse permutation.
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void hermite_r_batch_scaled_sorted(int L, std::size_t n, const double* alpha, const double* PCx, const double* PCy,
                                    const double* PCz, const double* scale, double* R, std::size_t ldr,
                                    double* scratch) noexcept;
@@ -55,5 +59,6 @@ void hermite_r_batch_scaled_sorted(int L, std::size_t n, const double* alpha, co
 void hermite_r_batch_scaled_sorted_m0(int L, int m0, std::size_t n, const double* alpha, const double* PCx,
                                       const double* PCy, const double* PCz, const double* scale, double* R,
                                       std::size_t ldr, double* scratch) noexcept;
+BITE_ISA_END
 
 }  // namespace bite::md

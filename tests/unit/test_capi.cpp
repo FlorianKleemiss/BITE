@@ -106,7 +106,7 @@ TEST_CASE("capi: AO grid, point potentials and pnucp match C++ bit for bit") {
   REQUIRE(bite_ao_values(cb.h, npts, xyz.data(), 2, actual.data(), len(actual), nullptr) == BITE_OK);
   CHECK(same(expected, actual));
   CHECK(bite_ao_values(cb.h, 0, nullptr, 0, nullptr, 0, nullptr) == BITE_OK);
-  CHECK(bite_ao_values(cb.h, npts, xyz.data(), 4, actual.data(), len(actual), nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_ao_values(cb.h, npts, xyz.data(), 5, actual.data(), len(actual), nullptr) == BITE_ERR_INVALID_ARGUMENT);
   CHECK(bite_ao_values(cb.h, npts, xyz.data(), -1, actual.data(), len(actual), nullptr) == BITE_ERR_INVALID_ARGUMENT);
   // deriv 3: 20 components
   CHECK(bite_ao_values(cb.h, npts, xyz.data(), 3, actual.data(), len(actual), nullptr) == BITE_ERR_BUFFER_TOO_SMALL);
@@ -114,6 +114,13 @@ TEST_CASE("capi: AO grid, point potentials and pnucp match C++ bit for bit") {
   actual.resize(expected.size());
   ao_values(basis, npts, xyz.data(), 3, expected.data());
   REQUIRE(bite_ao_values(cb.h, npts, xyz.data(), 3, actual.data(), len(actual), nullptr) == BITE_OK);
+  CHECK(same(expected, actual));
+  // deriv 4: 35 components
+  CHECK(bite_ao_values(cb.h, npts, xyz.data(), 4, actual.data(), len(actual), nullptr) == BITE_ERR_BUFFER_TOO_SMALL);
+  expected.resize(35 * npts * basis.nbf());
+  actual.resize(expected.size());
+  ao_values(basis, npts, xyz.data(), 4, expected.data());
+  REQUIRE(bite_ao_values(cb.h, npts, xyz.data(), 4, actual.data(), len(actual), nullptr) == BITE_OK);
   CHECK(same(expected, actual));
 
   const std::size_t shell_list[] = {1, 0, 1};
@@ -134,7 +141,10 @@ TEST_CASE("capi: AO grid, point potentials and pnucp match C++ bit for bit") {
   expected = ao_shell_radii(basis, 1e-10, 3);
   REQUIRE(bite_ao_shell_radii(cb.h, 1e-10, 3, actual.data(), len(actual), nullptr) == BITE_OK);
   CHECK(same(expected, actual));
-  CHECK(bite_ao_shell_radii(cb.h, 1e-10, 4, actual.data(), len(actual), nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  expected = ao_shell_radii(basis, 1e-10, 4);
+  REQUIRE(bite_ao_shell_radii(cb.h, 1e-10, 4, actual.data(), len(actual), nullptr) == BITE_OK);
+  CHECK(same(expected, actual));
+  CHECK(bite_ao_shell_radii(cb.h, 1e-10, 5, actual.data(), len(actual), nullptr) == BITE_ERR_INVALID_ARGUMENT);
 
   ExecOptions opt;
   opt.omega = -0.5;
@@ -228,6 +238,35 @@ TEST_CASE("capi: ECP loading, ECP integrals and contracted gradients match C++ b
   CHECK(same(expected, actual));
   CHECK(bite_coulomb_4c_gradient(cb.h, shell_atom, 2, 1, D.data(), len(D), D.data(), len(D),
                                 cj, 1, nullptr, 1, actual.data(), len(actual), nullptr) == BITE_ERR_INVALID_ARGUMENT);
+
+  // per-atom derivative J / K: atoms {1, 0, 1}, J and K, K only, error paths
+  {
+    const std::vector<int> at = {1, 0, 1};
+    const int64_t at64[] = {1, 0, 1};
+    const JKResult jk = coulomb_4c_deriv_jk(basis, D, at);
+    Vec J(jk.J.size()), K(jk.K.size());
+    REQUIRE(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, 3, J.data(), len(J), K.data(),
+                                     len(K), nullptr) == BITE_OK);
+    CHECK(same(jk.J, J));
+    CHECK(same(jk.K, K));
+    const JKResult konly = coulomb_4c_deriv_jk(basis, D, at, false, true);
+    std::fill(K.begin(), K.end(), 0.0);
+    REQUIRE(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, 3, nullptr, 0, K.data(), len(K),
+                                     nullptr) == BITE_OK);
+    CHECK(same(konly.K, K));
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, 3, J.data(), len(J) - 1, nullptr,
+                                   0, nullptr) == BITE_ERR_BUFFER_TOO_SMALL);
+    const int64_t bad[] = {2};
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), bad, 1, J.data(), len(J), nullptr, 0,
+                                   nullptr) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D) - 1, at64, 3, J.data(), len(J), nullptr,
+                                   0, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+    // a huge natoms_list is rejected by the capacity check before anything of that size is allocated
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, int64_t{1} << 40, J.data(), len(J),
+                                   nullptr, 0, nullptr) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_coulomb_4c_deriv_jk(cb.h, shell_atom, 2, 1, D.data(), len(D), at64, int64_t{1} << 62, J.data(), len(J),
+                                   nullptr, 0, nullptr) == BITE_ERR_INVALID_ARGUMENT);  // size overflow
+  }
 }
 
 TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit") {
@@ -996,6 +1035,34 @@ TEST_CASE("capi: point-potential plan equals the C++ plan and the basis calls bi
     REQUIRE(bite_contract_point_potential(cb.h, npts, xyz.data(), F.data(), len(F), Gbasis.data(), len(Gbasis),
                                           &co) == BITE_OK);
     CHECK(same(Gbasis, G));
+
+    // several densities (issue #46): [s][point][mu]; ndens = 1 gives the single call's bits
+    Vec F3(3 * F.size());
+    for (std::size_t k = 0; k < F.size(); ++k) {
+      F3[k] = F[k];
+      F3[F.size() + k] = 0.37 * F[(k * 7) % F.size()];
+      F3[2 * F.size() + k] = -F[k];
+    }
+    Vec want3(F3.size()), G3(F3.size(), 1.0), G3basis(F3.size(), 2.0), G1(F.size(), 3.0);
+    contract_point_potential(plan, static_cast<std::size_t>(npts), xyz.data(), 3, F3.data(), want3.data(), opt);
+    REQUIRE(bite_point_potential_plan_contract_multi(cp.get(), npts, xyz.data(), 3, F3.data(), len(F3), G3.data(),
+                                                     len(G3), &co) == BITE_OK);
+    CHECK(same(want3, G3));
+    REQUIRE(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 3, F3.data(), len(F3), G3basis.data(),
+                                                len(G3basis), &co) == BITE_OK);
+    CHECK(same(want3, G3basis));
+    REQUIRE(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 1, F.data(), len(F), G1.data(), len(G1), &co) ==
+            BITE_OK);
+    CHECK(same(G, G1));
+    CHECK(bite_point_potential_plan_contract_multi(cp.get(), npts, xyz.data(), 3, F3.data(), len(F3) - 1, G3.data(),
+                                                   len(G3), &co) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 3, F3.data(), len(F3), G3.data(), len(G3) - 1,
+                                              &co) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), -1, F3.data(), len(F3), G3.data(), len(G3),
+                                              &co) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_point_potential_plan_contract_multi(nullptr, npts, xyz.data(), 3, F3.data(), len(F3), G3.data(),
+                                                   len(G3), &co) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_contract_point_potential_multi(cb.h, npts, xyz.data(), 0, nullptr, 0, nullptr, 0, &co) == BITE_OK);
   }
   // NULL options = defaults; zero points is fine with NULL arrays
   {

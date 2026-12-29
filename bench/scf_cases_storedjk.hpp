@@ -1,11 +1,62 @@
 // StoredJK::contract; J only, K only, J+K (no second side), a symmetric density with nonsymmetric_k on against
 // off, and two non-symmetric densities with nonsymmetric_k (J+K) against off; water cc-pVTZ and benzene def2-SVP,
-// 1 and 8 threads. J+K on the 23-atom molecule of NoSpherA2's P1_test (def2-SVP), 1 and 8 threads, with the
-// core density and with difference-like densities of 1e-6, 1e-10 and 1e-16 relative size (the last: every quartet
-// screened, the fixed cost of a call); StoredJK::create on the same molecule.
+// 1 and 8 threads. J+K on the 23-atom molecule of NoSpherA2's P1_test (def2-SVP), 1, 8 and 16 threads, with the
+// core density and with difference-like densities of 1e-6, 1e-10 and 1e-16 relative size (1 and 8 threads; the
+// last: every quartet screened, the fixed cost of a call); StoredJK::create on the same molecule. J+K on a 52-atom
+// Malbac-like molecule (566 functions, 25.6 GB stored) at 1 and 16 threads, only when the filter names "Malbac".
 // Included by suite_scf.hpp (inside bench/main.cpp's anonymous namespace).
 
 void scf_cases_storedjk(Ctx& c) {
+  // Malbac-like (Q20; runs only when the filter names "Malbac"): the 52-atom Pd complex of NoSpherA2's ECP test
+  // (malbac.xyz; B3LYP/def2-SVP with exact J/K spends 48 % of that run in StoredJK::contract, audit/w52/
+  // Q18_NOSPHERA2_PROFILE.md) with Pd replaced by Ni without its f shell ([5s3p2d] as Pd def2-SVP; data/basis has
+  // no Pd): 566 functions, threshold 1e-12 at storage and contraction as in DUSK, J + K of the core density at 1
+  // and 16 threads. Needs about 28 GB of memory (25.6 GB stored).
+  if (c.opt.filter.find("Malbac") != std::string::npos) {
+    using testing::detail::atom_ang;
+    const std::vector<Atom> mb = {
+        atom_ang(28, 2.308590, 2.342713, 0.000392), atom_ang(15, 0.713156, 3.269286, 1.215266), atom_ang(17, 3.885897, 3.410832, 1.252730),
+        atom_ang(8, 3.709826, 1.466421, -1.240125), atom_ang(7, 1.089574, 1.381846, -1.258192), atom_ang(6, 0.880802, 2.993710, 3.000985),
+        atom_ang(6, -0.927324, 2.607043, 0.788651), atom_ang(6, 0.604935, 5.070886, 0.952269), atom_ang(6, -2.002477, 2.956456, 1.605283),
+        atom_ang(1, -1.826265, 3.560758, 2.554058), atom_ang(6, -3.550916, 1.822189, 0.150425), atom_ang(1, -4.516214, 1.483284, -0.202989),
+        atom_ang(6, -2.482510, 1.432270, -0.637896), atom_ang(1, -2.589948, 0.778438, -1.557573), atom_ang(6, 0.312209, 1.862079, 3.590464),
+        atom_ang(1, -0.322600, 1.237578, 2.912961), atom_ang(6, -1.159504, 1.807744, -0.344147), atom_ang(6, -3.302930, 2.578251, 1.282512),
+        atom_ang(1, -4.145909, 2.760167, 1.906673), atom_ang(6, 1.685022, 3.839615, 3.770321), atom_ang(1, 2.193730, 4.647165, 3.206125),
+        atom_ang(6, 1.507677, 5.695536, 0.114959), atom_ang(1, 2.198436, 4.988878, -0.403365), atom_ang(6, 1.920921, 3.545036, 5.111477),
+        atom_ang(1, 2.551213, 4.161198, 5.721529), atom_ang(6, 3.347433, -0.330102, -4.387081), atom_ang(1, 2.287262, -0.282240, -4.626928),
+        atom_ang(6, 0.546143, 1.586043, 4.934861), atom_ang(1, 0.059969, 0.780137, 5.524865), atom_ang(6, -0.347740, 5.842315, 1.567643),
+        atom_ang(1, -1.049662, 5.448076, 2.195034), atom_ang(6, 5.267825, 0.031407, -3.012179), atom_ang(1, 5.626998, 0.741813, -2.261854),
+        atom_ang(6, 1.363211, 2.426784, 5.700266), atom_ang(1, 1.648426, 2.203149, 6.779681), atom_ang(6, -0.414263, 7.206248, 1.313128),
+        atom_ang(1, -1.177363, 8.004307, 1.761138), atom_ang(6, 0.459215, 7.825356, 0.492066), atom_ang(1, 0.354156, 8.916825, 0.374417),
+        atom_ang(6, 6.062855, -0.605769, -3.962224), atom_ang(1, 7.125969, -0.600084, -3.930510), atom_ang(6, 4.153714, -0.952229, -5.340015),
+        atom_ang(1, 3.647261, -1.482067, -6.287534), atom_ang(6, 1.444627, 7.069674, -0.090178), atom_ang(1, 1.872633, 7.573887, -1.015844),
+        atom_ang(7, 1.773623, 0.742227, -2.301818), atom_ang(6, 3.076594, 0.842073, -2.178521), atom_ang(6, -0.174097, 1.278194, -1.289448),
+        atom_ang(1, -0.559780, 0.695407, -2.076807), atom_ang(6, 3.904163, 0.176866, -3.223202), atom_ang(6, 5.522462, -1.066094, -5.133517),
+        atom_ang(1, 6.103718, -1.577347, -5.930354)
+    };
+    BasisSet set = load_gaussian94(fs::path(BITE_SOURCE_DIR) / "data" / "basis" / "def2-svp.gbs");
+    std::vector<ElementShell> ni;
+    for (const ElementShell& s : set.shells(28))
+      if (s.l != 3) ni.push_back(s);
+    set.set_element(28, std::move(ni));
+    const Basis ob = make_basis(mb, set, kSph);
+    const std::size_t mb2 = ob.nbf() * ob.nbf();
+    const std::vector<double> Dm = testing::core_density(ob, mb);
+    ExecOptions mo;
+    mo.nthreads = 16;
+    mo.screening.threshold = 1e-12;
+    const auto sm = StoredJK::create(ob, mo, std::size_t{1} << 37);
+    if (sm) {
+      std::printf("[scf  ] Malbac-like/def2-SVP: %zu functions, %zu stored bytes\n", ob.nbf(), sm->bytes());
+      scf_case(c, "StoredJK contract J+K Malbac-like/def2-SVP", 2 * mb2, 1.0, "call", {1, 16},
+               [&](int nt, double* out) {
+                 ExecOptions e = mo;
+                 e.nthreads = nt;
+                 sm->contract(1, Dm.data(), out, out + mb2, e);
+               },
+               {});
+    }
+  }
   for (const auto& [label, atoms, orb] : {std::tuple{"water/cc-pVTZ", testing::water(), "cc-pvtz"},
                                           std::tuple{"benzene/def2-SVP", testing::benzene(), "def2-svp"}}) {
     if (!c.opt.filter.empty() && std::string("scf/StoredJK").find(c.opt.filter) == std::string::npos &&
@@ -92,7 +143,7 @@ void scf_cases_storedjk(Ctx& c) {
            {});
   auto st = StoredJK::create(o, bo, std::size_t{1} << 34);
   if (!st) return;
-  scf_case(c, "StoredJK contract J+K P1_test/def2-SVP", 2 * nb2, 1.0, "call", {1, 8},
+  scf_case(c, "StoredJK contract J+K P1_test/def2-SVP", 2 * nb2, 1.0, "call", {1, 8, 16},
            [&](int nt, double* out) {
              ExecOptions e = bo;
              e.nthreads = nt;

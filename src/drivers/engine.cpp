@@ -1,5 +1,6 @@
 #include "bite/engine.hpp"
 
+#include <algorithm>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -11,6 +12,9 @@
 #include "drivers/shell_check.hpp"
 #include "drivers/shell_pair_key.hpp"
 #include "integrals/kernels.hpp"
+
+#include "core/cpu_features.h"
+BITE_CPU_GUARD_ANCHOR  // pulls cpu_guard.cpp (load-time CPU check) into every static link of this file
 
 namespace bite {
 
@@ -82,9 +86,11 @@ struct Engine::Impl {
   /// cached shells (pair / one-centre data), never per call: the other shells are not checked.
   static void values(const ShellView& s, const char* name) { drv::check_shell_values(s, "bite::Engine", name); }
   std::size_t d(const ShellView& s) const { return static_cast<std::size_t>(kernel::block_dim(s, ang)); }
+  std::size_t buf_peak = 0;  // largest block requested (buf's capacity may be up to twice it after a resize)
   std::span<double> prepare(std::size_t n) {
     if (n > buf.size()) detail::guard_double_allocation(n);
     buf.resize(n);
+    buf_peak = std::max(buf_peak, n);
     return {buf.data(), n};
   }
 };
@@ -95,6 +101,19 @@ Engine::Engine(Engine&&) noexcept = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
 
 Angular Engine::angular() const noexcept { return impl_->ang; }
+
+std::size_t Engine::workspace_bytes() const noexcept {
+  if (!impl_) return 0;
+  const Impl& m = *impl_;
+  return sizeof(double) *
+         (m.ws.capacity() + m.buf.capacity() + m.pair_ws.capacity() + m.ov_ws.capacity() + m.oc_ws.capacity());
+}
+
+std::size_t Engine::workspace_peak_bytes() const noexcept {
+  if (!impl_) return 0;
+  const Impl& m = *impl_;
+  return sizeof(double) * (m.ws.peak() + m.buf_peak + m.pair_ws.peak() + m.ov_ws.peak() + m.oc_ws.peak());
+}
 
 int Engine::dim(const ShellView& s) const noexcept { return kernel::block_dim(s, impl_->ang); }
 

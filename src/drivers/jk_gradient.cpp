@@ -92,7 +92,7 @@ void gradient_impl(const Basis& orb, std::size_t nterm, const double* Da, const 
   require_ptr(Da, nterm * n2, "Da");
   require_ptr(Db, nterm * n2, "Db");
   const int nt = opt.nthreads;
-  const double tau = screen_threshold(opt);
+  const double tau = screen_threshold_finite(opt, Da, nterm * n2) > 0.0 ? screen_threshold_finite(opt, Db, nterm * n2) : 0.0;
   const bool scr = tau > 0.0;
 
   // symmetrised densities (the K part of a non-symmetric density is that of its symmetric part), the
