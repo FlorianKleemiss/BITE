@@ -622,6 +622,7 @@ void suite_scf_jk_scaling(Ctx& c) {
 #include "scf_cases_mphess.hpp"
 #include "scf_cases_buildjk.hpp"
 #include "scf_cases_jkmulti.hpp"
+#include "scf_cases_jkgrad.hpp"
 
 #include "scf_cases_vecfill.hpp"
 
@@ -652,4 +653,6 @@ void suite_scf(Ctx& c) {
   scf_cases_buildjk_conv(c);
   scf_cases_buildjk_multi(c);
   scf_cases_buildjk_ndscan(c);
+  scf_cases_jkgrad_conv(c);
+  scf_cases_storedjk_create(c);
 }

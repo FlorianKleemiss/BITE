@@ -1,5 +1,5 @@
 // kernel::coulomb_4c_tile (one bra pair against a list of ket pairs, build_jk's ket batches) against kernel::coulomb_4c.
-// Random spherical segmented shells with l <= 2 and 1-6 primitives, every class with both pair L <= 2, omega = 0 / erf /
+// Random spherical segmented shells with l <= 3 and 1-6 primitives, every class with both pair L <= 3, omega = 0 / erf /
 // erfc: agreement to 1e-13 of the block's Schwarz scale; a block has the same bits whatever other kets are in the list, in
 // any order and with lists longer than one lane block; nothing is written beyond the block and its slack; NaN input
 // gives NaN; pairs the kernel does not take are refused.
@@ -43,7 +43,7 @@ void fill(PairSet& P, const Basis& b, Angular ang) {
     }
 }
 
-constexpr std::size_t kBlk = 96;  // 81 + slack, with a guard behind it
+constexpr std::size_t kBlk = 240;  // 225 + slack, with a guard behind it
 constexpr double kGuard = -7.25e77;
 
 }  // namespace
@@ -51,13 +51,13 @@ constexpr double kGuard = -7.25e77;
 TEST_CASE("coulomb_4c_tile: equal to coulomb_4c, independent of the ket list") {
   std::mt19937_64 rng(531);
   std::vector<ShellSpec> specs;
-  for (int l : {0, 1, 2})
+  for (int l : {0, 1, 2, 3})
     for (int np : {1, 3, l == 0 ? 6 : 2}) specs.push_back({l, np, 1});
   const Basis b = random_basis(rng, specs, Angular::Spherical, 1.5);
   PairSet P;
   fill(P, b, Angular::Spherical);
   kernel::Workspace ws;
-  std::vector<double> ref(81), one(kBlk);
+  std::vector<double> ref(225), one(kBlk);
   for (double omega : {0.0, 0.4, -0.4})
     for (int L = 0; L <= kernel::kTileMaxL; ++L) {
       std::vector<std::size_t> ks;
@@ -97,7 +97,7 @@ TEST_CASE("coulomb_4c_tile: equal to coulomb_4c, independent of the ket list") {
 
 TEST_CASE("coulomb_4c_tile: NaN, refused pairs, empty list") {
   std::mt19937_64 rng(532);
-  const Basis b = random_basis(rng, {{0, 3, 1}, {1, 2, 1}, {2, 1, 1}, {1, 2, 2}}, Angular::Spherical, 1.0);
+  const Basis b = random_basis(rng, {{0, 3, 1}, {1, 2, 1}, {2, 1, 1}, {1, 2, 2}, {3, 1, 1}}, Angular::Spherical, 1.0);
   kernel::Workspace ps, ws;
   const auto pr = [&](std::size_t i, std::size_t j, Angular a) { return kernel::make_shell_pair_data(b.shell(i), b.shell(j), a, ps); };
   const kernel::ShellPairData sp = pr(0, 1, Angular::Spherical), ss = pr(0, 0, Angular::Spherical);
@@ -112,10 +112,11 @@ TEST_CASE("coulomb_4c_tile: NaN, refused pairs, empty list") {
     kernel::coulomb_4c_tile(side ? sp : bad, std::span<const kernel::TileKet>(&k, 1), 0.0, ws);
     for (int e = 0; e < 9; ++e) CHECK(std::isnan(out[static_cast<std::size_t>(e)]));
   }
-  CHECK_FALSE(kernel::coulomb_4c_tile_takes(pr(1, 2, Angular::Spherical)));  // L = 3
+  CHECK(kernel::coulomb_4c_tile_takes(pr(1, 2, Angular::Spherical)));        // L = 3
+  CHECK_FALSE(kernel::coulomb_4c_tile_takes(pr(1, 4, Angular::Spherical)));  // L = 4
   CHECK_FALSE(kernel::coulomb_4c_tile_takes(pr(0, 3, Angular::Spherical)));  // general contraction
   CHECK_FALSE(kernel::coulomb_4c_tile_takes(pr(0, 1, Angular::Cartesian)));
-  const kernel::ShellPairData pd = pr(1, 2, Angular::Spherical);
+  const kernel::ShellPairData pd = pr(2, 2, Angular::Spherical);
   const kernel::TileKet kp{&pd, out.data(), 1.0}, mix[2] = {{&sp, out.data(), 1.0}, {&ss, out.data(), 1.0}};
   CHECK_THROWS_AS(kernel::coulomb_4c_tile(sp, std::span<const kernel::TileKet>(&kp, 1), 0.0, ws), std::invalid_argument);
   CHECK_THROWS_AS(kernel::coulomb_4c_tile(sp, mix, 0.0, ws), std::invalid_argument);

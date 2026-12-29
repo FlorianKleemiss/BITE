@@ -3826,3 +3826,42 @@ Error (23 atoms, core density, 1e-12): Mixed - Full J 3.1e-11, K 2.0e-11 (6.5e-3
 bound); against a store at 1e-15 J 1.3e-10 for both, K 2.3e-11 (Full) and 2.7e-11 (Mixed); 1/2 tr(D J) + 1/4 tr(D K)
 moves by 2.1e-10 Eh, against 0.9e-10 Eh that the threshold itself costs. 52 atoms (573 functions) against a store at 1e-15: J 5.7e-10 for both,
 K 2.26e-10 (Full) and 2.28e-10 (Mixed).
+
+## AKL006 / AKL017 / AKL002G / AKL003G, 2026-12-29: ket batches for the 4c gradient, L = 3 and `StoredJK::create` (W53 M1b, backlog rows 47, 49, 50)
+
+Change: `coulomb_4c_gradient` sends its quartets with both pairs L <= 2 through `coulomb_4c_tile_grad` (one call per bra row, 32-ket
+tile and ket L); `coulomb_4c_tile` also takes pairs with L = 3; `StoredJK::create` / `create_streaming` use the same calls.
+Gradient kernel alone (`eri4c gradtiles`, one thread, one run), ns per quartet: gly15 def2-SVP 1556 -> 598 (0.384), sucrose def2-SVP
+1548 -> 567 (0.366), decane def2-TZVP 1183 -> 460 (0.389).
+
+Interleaved rounds on shared nodes (Xeon 8160), new / old with 95 % interval, n = 10 (first entry n = 20):
+
+| `build_jk conv`, L = 3 batches against L <= 2 | 1 thread | 16 threads |
+|---|---|---|
+| decane def2-TZVP K | 0.916 [0.915, 0.918] | 0.913 [0.897, 0.930] |
+| decane def2-TZVP J + K | - | 0.920 [0.918, 0.923] |
+| sucrose def2-SVP K | 0.909 [0.908, 0.911] | 0.911 [0.910, 0.912] |
+
+| `jkgrad conv`, batches against one by one | 1 thread | 16 threads |
+|---|---|---|
+| sucrose def2-SVP K | 0.634 [0.631, 0.637] | 0.599 [0.555, 0.647] |
+| sucrose def2-SVP J + K | - | 0.619 [0.617, 0.622] |
+| gly15 def2-SVP K | - | 0.655 [0.644, 0.666] |
+| decane def2-TZVP K | 0.820 [0.813, 0.826] | 0.802 [0.792, 0.812] |
+
+| `storedjk create`, 1e-12, all values double | 1 thread | 16 threads |
+|---|---|---|
+| sucrose def2-SVP (15.2 GB) | 0.606 [0.600, 0.612] | 0.646 [0.625, 0.668] |
+| decane def2-TZVP (17.8 GB) | 0.707 [0.685, 0.729] | 0.716 [0.697, 0.737] |
+
+J-only quartets with an L = 3 pair stay in the J-engine (`kJOnlyTileMaxL` = 2): as batches J alone at 16 threads was slower, alanine
+def2-TZVP 1.087 [1.080, 1.093], sucrose def2-SVP 1.091 [1.083, 1.099] (decane def2-TZVP and gly15: no difference, wide intervals).
+Against the tree with the L <= 2 batches and the same J rule (cdd7b16), 16 threads: J decane def2-TZVP 0.993 [0.988, 0.998], gly15 0.995
+[0.987, 1.003]; J + K decane def2-TZVP 0.911 [0.903, 0.920], gly15 0.944 [0.938, 0.950], C33H68 def2-SVP 0.921 [0.910, 0.932].
+
+Values at 16 threads against 5130ed7 (max |d| / max |x|, five systems): J and K at most 4.7e-15, gradient at most 5.0e-15; not bit-identical.
+Hashes equal at 1 / 3 / 16 / 48 threads: gradient (10 cases), `build_jk` (28), `StoredJK::create` (4). Mixed against Full with the batched
+build (alanine def2-SVP / def2-TZVP, decane def2-SVP; 1e-12, 1e-10, 1e-8): at most 2.5e-3 of tau sum|D|; Mixed against a store at tau / 1000
+at most 4.7e-4 of the documented bound.
+Compile time, clang, best of 3: `coulomb_4c_tile` 5.1 s, `coulomb_4c_tile_grad` 3.9 s, `coulomb_4c_tile_l3` 2.6 s, `jk_gradient` 4.1 -> 4.6 s,
+`stored_jk` 46.8 -> 46.1 s (before the float blocks of M5).

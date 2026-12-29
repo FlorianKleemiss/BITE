@@ -67,6 +67,7 @@
 #include "drivers/hessians_4c_detail.hpp"
 #include "drivers/options_check.hpp"
 #include "drivers/parallel.hpp"
+#include "drivers/quartet_common.hpp"
 #include "drivers/screening.hpp"
 #include "integrals/hess_3c.hpp"
 #include "integrals/hess_4c.hpp"
@@ -79,20 +80,10 @@ namespace {
 using drv::ctr::PairIJ;
 using drv::ctr::Shells;
 using kernel::Workspace;
+using drv::view_schwarz;
 using std::size_t;
 
 constexpr size_t kTile = 32;  // ket pairs per cache tile inside a chunk
-
-/// sqrt(max diagonal of (v|v)) of a pair-data view: exact Schwarz factor (also of a derivative view)
-double view_schwarz(const kernel::ShellPairData& v, double omega, Workspace& ws) {
-  if (v.nprim == 0 || v.E == nullptr) return 0.0;
-  Workspace::Scope sc(ws);
-  double* dg = ws.alloc(static_cast<size_t>(v.nrows));
-  kernel::coulomb_4c_diag(v, omega, ws, dg);
-  double m = 0.0;
-  for (int r = 0; r < v.nrows; ++r) m = std::max(m, std::fabs(dg[r]));
-  return std::sqrt(m);
-}
 
 size_t view_doubles(const kernel::ShellPairData& v) {
   return v.E ? static_cast<size_t>(v.nprim) * static_cast<size_t>(v.nherm) * static_cast<size_t>(v.nrows_pad) : 0;

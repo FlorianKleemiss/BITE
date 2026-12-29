@@ -264,6 +264,31 @@ DerivOverlapPair make_deriv_overlap_pair(const ShellView& a, const ShellView& b,
 /// d int a b c for a prebuilt overlap pair; mask over (A, B, C).
 void overlap_3c_deriv(const DerivOverlapPair& ab, const ShellView& c, unsigned mask, Workspace& ws, double* out);
 
+// ---- ket-batched gradient of small spherical quartets (integrals/coulomb_4c_tile_grad.cpp) --------------------------------
+/// Pair data of coulomb_4c_tile_grad: the structurally non-zero elements of the Hermite expansion E and of its
+/// derivative with respect to A - B at fixed P, and the exponent share a / p of the first shell.
+inline constexpr int kTileGradMaxL = 2;
+struct TileGradPair {
+  const ShellPairData* base = nullptr;  ///< null: the class is not supported (coulomb_4c_tile_takes(base) false or L > kTileGradMaxL)
+  const double* share = nullptr;        ///< [nprim]
+  const double* E = nullptr;            ///< [nprim][4][ne]: E, dE_x, dE_y, dE_z
+  int ne = 0;
+};
+/// From a pair with base and da (kPairNeedA). Arrays live in ws; `base` points into d, which must stay where it is.
+TileGradPair make_tile_grad_pair(const DerivPair& d, Workspace& ws);
+struct TileGradKet {
+  const TileGradPair* cd;
+  const double* w;  ///< weights [cd][ab], rows padded with zeros to a multiple of 4 (note the order: ket index first)
+  double* out;      ///< 12 doubles, overwritten: scale * sum_{ab,cd} w d(ab|cd)/dX for X = A, B, C, D
+  double scale;
+  bool ket_force;   ///< false: C and D are not separated: C holds dC + dD = -(dA + dB), D is 0
+};
+/// Weighted gradient of the quartets (ab|cd_j) of one bra pair and a list of ket pairs of the same L; both pairs L <=
+/// kTileGradMaxL, spherical, segmented. The result of a ket does not depend on the other kets. No primitive screening.
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
+void coulomb_4c_tile_grad(const TileGradPair& ab, std::span<const TileGradKet> kets, double omega, Workspace& ws);
+BITE_ISA_END
+
 // ---- test-only reference (auxiliary-shell method: the original implementation of the Coulomb derivatives,
 //      validated against libcint and finite differences) ---------------------------------------------------
 namespace deriv_ref {

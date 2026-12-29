@@ -89,7 +89,8 @@ set(BITE_AVX2_DISPATCH_SOURCES
   md/hermite_batch.cpp md/hermite_box.cpp md/hermite_scaled_batch.cpp
   integrals/coulomb_2c3c.cpp integrals/coulomb_3c_batch.cpp integrals/coulomb_4c.cpp integrals/overlap_3c.cpp
   integrals/coulomb_4c_small_x0.cpp integrals/coulomb_4c_small_x1.cpp integrals/coulomb_4c_small_x2.cpp
-  integrals/coulomb_4c_small_x3.cpp integrals/coulomb_4c_tile.cpp
+  integrals/coulomb_4c_small_x3.cpp integrals/coulomb_4c_tile.cpp integrals/coulomb_4c_tile_grad.cpp
+  integrals/coulomb_4c_tile_l3.cpp
   integrals/deriv_fast_coulomb.cpp integrals/one_body_gh.cpp integrals/hess_4c_contract.cpp
   integrals/ecp_kernel.cpp md/hermite_point_batch.cpp drivers/point_potential.cpp drivers/stored_jk.cpp)
 # without a BLAS the built-in dense linear algebra (drivers/linalg.cpp) as well (with one, the BLAS dispatches itself)

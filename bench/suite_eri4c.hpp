@@ -276,7 +276,7 @@ inline void highl_case(Ctx& c) {
 // screening test, the pair order and the 32-pair ket tiles of jk_direct.cpp; chunk cuts ignored). Blocks of 8
 // consecutive bra rows on one tile are drawn uniformly over the (row block, tile) pairs; printed are the distribution
 // of the queue length (kets of one L per bra row and tile) and, for the quartets coulomb_4c_tile takes (both pairs
-// L <= 2), the time per quartet of coulomb_4c (one call per quartet, scaled by the degeneracy as build_jk does) and
+// L <= 3), the time per quartet of coulomb_4c (one call per quartet, scaled by the degeneracy as build_jk does) and
 // of coulomb_4c_tile (one call per queue), warm: every block runs 4 times in a row, min of 3 passes. The quartets are
 // drawn as they occur, so the means are weighted by the class counts of the system.
 inline void tiles_case(Ctx& c, const std::string& name, const std::vector<Atom>& atoms, const char* basis,
@@ -332,7 +332,7 @@ inline void tiles_case(Ctx& c, const std::string& name, const std::vector<Atom>&
     Block b;
     for (std::size_t p0 = pb; p0 < std::min(K, pb + kR); ++p0) {
       const std::size_t p = kept[p0], I = static_cast<std::size_t>(si[p]), J = static_cast<std::size_t>(sj[p]);
-      std::array<Queue, 3> qs;
+      std::array<Queue, kernel::kTileMaxL + 1> qs;
       for (std::size_t q0 = tb; q0 < std::min({K, tb + kT, p0 + 1}); ++q0) {
         const std::size_t q = kept[q0], k = static_cast<std::size_t>(si[q]), l = static_cast<std::size_t>(sj[q]);
         const double wk = std::max(std::max(Dmax[I * ns + k], Dmax[I * ns + l]), std::max(Dmax[J * ns + k], Dmax[J * ns + l]));
@@ -363,7 +363,7 @@ inline void tiles_case(Ctx& c, const std::string& name, const std::vector<Atom>&
     }
     if (!b.queues.empty()) blocks.push_back(std::move(b));
   }
-  std::printf("[eri4c] %s: %zu kept pairs, %zu blocks drawn, %zu full-path quartets, %.1f %% with both L <= 2; mean queue %.2f kets, "
+  std::printf("[eri4c] %s: %zu kept pairs, %zu blocks drawn, %zu full-path quartets, %.1f %% for the tile kernel; mean queue %.2f kets, "
               "%.1f primitive quartets per quartet (%.1f after the kernel's screening)\n",
               name.c_str(), K, drawn, nq_all, 100.0 * static_cast<double>(nq_tile) / static_cast<double>(nq_all),
               static_cast<double>(nq_tile) / static_cast<double>(nqueue),
@@ -452,9 +452,9 @@ inline void tiles_case(Ctx& c, const std::string& name, const std::vector<Atom>&
   std::printf("[eri4c] %s: coulomb_4c %.1f ns, coulomb_4c_tile %.1f ns per quartet, ratio %.3f\n", name.c_str(),
               to / static_cast<double>(nq_tile), tn / static_cast<double>(nq_tile), tn / to);
   std::printf("[eri4c]   bra  ket L  quartets%%  kets/queue  old ns   new ns  ratio\n");
-  for (int la = 0; la <= 2; ++la)
-    for (int lb = 0; la + lb <= 2; ++lb)
-      for (int L = 0; L <= 2; ++L) {
+  for (int la = 0; la <= 3; ++la)
+    for (int lb = 0; la + lb <= 3; ++lb)
+      for (int L = 0; L <= 3; ++L) {
         std::size_t cnt = 0, nqq = 0;
         auto take = [&](const Queue& qq) { return P.la[qq.p] == la && P.lb[qq.p] == lb && P.d[qq.q[0]].L == L; };
         for (const Block& b : blocks)
@@ -462,11 +462,13 @@ inline void tiles_case(Ctx& c, const std::string& name, const std::vector<Atom>&
             if (take(qq)) cnt += qq.q.size(), ++nqq;
         if (cnt == 0) continue;
         const double a = time_sel(run_old, take) / static_cast<double>(cnt), b = time_sel(run_new, take) / static_cast<double>(cnt);
-        std::printf("[eri4c]   (%c%c|   %d   %8.2f %10.2f %9.1f %8.1f  %.3f\n", "spd"[la], "spd"[lb], L,
+        std::printf("[eri4c]   (%c%c|   %d   %8.2f %10.2f %9.1f %8.1f  %.3f\n", "spdf"[la], "spdf"[lb], L,
                     100.0 * static_cast<double>(cnt) / static_cast<double>(nq_tile), static_cast<double>(cnt) / static_cast<double>(nqq), a, b, b / a);
       }
   std::fflush(stdout);
 }
+
+#include "eri4c_gradtiles.hpp"
 
 }  // namespace eri4c_prof
 
@@ -488,6 +490,8 @@ void suite_eri4c(Ctx& c) {
     if (sel(n)) eri4c_prof::classes_case(c, n, s.atoms, s.basis);
     const std::string nt = std::string("eri4c tiles ") + s.label;
     if (sel(nt)) eri4c_prof::tiles_case(c, nt, s.atoms, s.basis, s.label);
+    const std::string ng = std::string("eri4c gradtiles ") + s.label;
+    if (sel(ng)) eri4c_prof::gradtiles_case(ng, s.atoms, s.basis, s.label);
   }
   if (sel("eri4c highl")) eri4c_prof::highl_case(c);
 }

@@ -91,7 +91,8 @@ class StoredJK {
 
   /// Computes and stores the integrals. Returns std::nullopt WITHOUT allocating the storage (and without
   /// computing any quartet) if bytes_needed(orb, opt) > budget_bytes; *reason (if given) says why.
-  /// Other failures throw (std::bad_alloc if the system cannot provide memory within the budget).
+  /// Other failures throw (std::bad_alloc if the system cannot provide memory within the budget). The budget covers the
+  /// object only, not the per-thread scratch of the build; ExecOptions::workspace_bytes_max is ignored.
   static std::optional<StoredJK> create(const Basis& orb, const ExecOptions& opt, std::size_t budget_bytes,
                                         std::string* reason = nullptr);
 

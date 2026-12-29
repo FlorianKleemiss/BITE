@@ -19,6 +19,7 @@
 #include "drivers/deriv_detail.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
+#include "drivers/quartet_common.hpp"
 #include "drivers/screening.hpp"
 #include "bite/config.hpp"
 #include "integrals/deriv_kernels.hpp"
@@ -29,6 +30,7 @@ namespace bite {
 namespace {
 
 using kernel::Workspace;
+using drv::view_schwarz;
 using std::size_t;
 
 constexpr unsigned kAB = kernel::kDerivA | kernel::kDerivB;
@@ -203,16 +205,6 @@ double overlap3_deriv_bound_c(const drv::PairEnvelope& ab, const DerivEnv& dc) {
   double q = drv::overlap3_bound(ab, dc.plus);
   if (dc.lm > 0.0) q += dc.lm * drv::overlap3_bound(ab, dc.minus);
   return dc.rs * q;
-}
-/// sqrt(max diagonal of (v|v)) of a pair-data view (plain pair or derivative view [x][row]): exact Schwarz factor
-double view_schwarz(const kernel::ShellPairData& v, double omega, Workspace& ws) {
-  if (v.nprim == 0 || v.E == nullptr) return 0.0;
-  Workspace::Scope sc(ws);
-  double* dg = ws.alloc(static_cast<size_t>(v.nrows));
-  kernel::coulomb_4c_diag(v, omega, ws, dg);
-  double m = 0.0;
-  for (int r = 0; r < v.nrows; ++r) m = std::max(m, std::fabs(dg[r]));
-  return std::sqrt(m);
 }
 
 // kind 0: Coulomb, 1: three-centre overlap. which 0: d/d centre of mu (orbital), 1: d/d centre of P.

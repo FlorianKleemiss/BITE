@@ -3,7 +3,8 @@
 // Build: Schwarz factors of all shell pairs (PairTable), kept pairs sorted by decreasing Q, bra row p
 // stores the ket prefix 0 .. nq[p]-1 (Q_p Q_q >= tau_b); block (p, q) lives at rowoff[p] + f_p cum[q]
 // (layout of coulomb_4c's packed buffer) and holds deg * (ab|cd), deg the orbit size factor of build_jk (the
-// kernel's output scale: a power of two, so exactly the product). With StoredPrecision::Mixed the kets of a row from
+// kernel's output scale: a power of two, so exactly the product). Same kernels as build_jk: coulomb_4c_tile for the
+// pairs it takes, coulomb_4c for the others. With StoredPrecision::Mixed the kets of a row from
 // nd[p] on (Q_p Q_q <= 2^24 tau_b; a tail of the row, since the kets are sorted) are floats behind the row's doubles
 // (Impl::byte_off, W53 M5): row_one runs once per part with the value type as a template parameter (whole-vector
 // float -> double loads, otherwise the same source), the per-run kernels widen a float block into a buffer.
@@ -44,6 +45,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -321,27 +323,60 @@ uint64_t write_file(const std::filesystem::path& path, const StoredJK::Impl& m, 
 
 }  // namespace
 
-/// Block (p, q) = deg * (ab|cd) into dst, 8-byte aligned at the word that holds its first value (deg, a power of two, is
-/// the kernel's output scale: exact, also for the rounding to float). `base`: the address of word 0 of the values.
-static void compute_block(const StoredJK::Impl& c, const PairTable& tab, const std::vector<std::uint32_t>& orig,
-                          size_t p, size_t q, ThreadState& st, std::byte* base, uint64_t word0) {
-  std::byte* const at = base + (c.byte_off(p, q) - 8 * word0);
-  const PairIJ bra = c.pairs[p], ket = c.pairs[q];
-  const double deg = (bra.i != bra.j ? 2.0 : 1.0) * (ket.i != ket.j ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
-  if (q < c.ndouble(p)) {
-    kernel::coulomb_4c(tab.d[orig[p]], tab.d[orig[q]], c.omega, st.ws, reinterpret_cast<double*>(at),
-                       kernel::kQuartetThreshold, deg);
-    return;
-  }
-  const size_t n = c.block(p, q);
-  st.fit(st.blk, n);
-  kernel::coulomb_4c(tab.d[orig[p]], tab.d[orig[q]], c.omega, st.ws, st.blk.data(), kernel::kQuartetThreshold, deg);
-  float* const dst = reinterpret_cast<float*>(at);
-  const double* const src = st.blk.data();
-  for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(src[i]);
-  if (q + 1 == c.nq[p]) {  // the zeros behind the row
-    const uint64_t end = 8 * c.rowoff[p + 1] - c.byte_off(p, q + 1);
-    for (size_t i = 0; i < static_cast<size_t>(end / 4); ++i) dst[n + i] = 0.0f;
+constexpr size_t kTile = 32;        // kets per call of the batched kernel, as in build_jk
+constexpr size_t kTileBlock = 232;  // doubles per ket: 15 x 15 plus the kernel's slack of 3, rounded up to a cache line
+static_assert(kernel::kTileMaxL == 3);
+
+/// Blocks (p, q) = deg * (ab|cd), q in [qb, qe), at their places in the values (deg, a power of two, is the kernels'
+/// output scale: exact, also for the rounding to float). `base`: the address of word word0 of the values. Kets the batched
+/// kernel takes go to it by L, at most kTile together, through a buffer (its slack must not touch a neighbour's block,
+/// and float blocks are rounded from it); a block has the same bits whatever kets share the call.
+static void compute_row(const StoredJK::Impl& c, const PairTable& tab, const std::vector<std::uint32_t>& orig, size_t p,
+                        size_t qb, size_t qe, ThreadState& st, std::byte* base, uint64_t word0) {
+  const PairIJ bra = c.pairs[p];
+  const kernel::ShellPairData& ab = tab.d[orig[p]];
+  const auto deg = [&](size_t q) {
+    return (bra.i != bra.j ? 2.0 : 1.0) * (c.pairs[q].i != c.pairs[q].j ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
+  };
+  const auto at = [&](size_t q) { return base + (c.byte_off(p, q) - 8 * word0); };
+  const auto store = [&](size_t q, const double* src) {
+    const size_t n = c.block(p, q);
+    if (q < c.ndouble(p)) {
+      std::copy_n(src, n, reinterpret_cast<double*>(at(q)));
+      return;
+    }
+    float* const dst = reinterpret_cast<float*>(at(q));
+    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(src[i]);
+    if (q + 1 == c.nq[p]) {  // the zeros behind the row
+      const uint64_t end = 8 * c.rowoff[p + 1] - c.byte_off(p, q + 1);
+      for (size_t i = 0; i < static_cast<size_t>(end / 4); ++i) dst[n + i] = 0.0f;
+    }
+  };
+  const bool batch = kernel::coulomb_4c_tile_takes(ab);
+  kernel::Workspace::Scope scope(st.ws);
+  double* const buf = batch ? st.ws.alloc(kTile * kTileBlock) : nullptr;
+  std::array<std::array<kernel::TileKet, kTile>, kernel::kTileMaxL + 1> tq;
+  std::array<std::uint32_t, kTile> done;
+  for (size_t q0 = qb; q0 < qe; q0 += kTile) {
+    std::array<size_t, kernel::kTileMaxL + 1> n{};
+    size_t nd = 0;
+    for (size_t q = q0; q < std::min(q0 + kTile, qe); ++q) {
+      const kernel::ShellPairData& cd = tab.d[orig[q]];
+      if (batch && kernel::coulomb_4c_tile_takes(cd)) {
+        const auto l = static_cast<size_t>(cd.L);
+        tq[l][n[l]++] = kernel::TileKet{&cd, buf + nd * kTileBlock, deg(q)};
+        done[nd++] = static_cast<std::uint32_t>(q);
+      } else if (q < c.ndouble(p)) {
+        kernel::coulomb_4c(ab, cd, c.omega, st.ws, reinterpret_cast<double*>(at(q)), kernel::kQuartetThreshold, deg(q));
+      } else {
+        st.fit(st.blk, c.block(p, q));
+        kernel::coulomb_4c(ab, cd, c.omega, st.ws, st.blk.data(), kernel::kQuartetThreshold, deg(q));
+        store(q, st.blk.data());
+      }
+    }
+    for (size_t l = 0; l < tq.size(); ++l)
+      if (n[l] != 0) kernel::coulomb_4c_tile(ab, std::span<const kernel::TileKet>(tq[l].data(), n[l]), c.omega, st.ws);
+    for (size_t i = 0; i < nd; ++i) store(done[i], buf + i * kTileBlock);
   }
 }
 
@@ -401,8 +436,7 @@ std::optional<StoredJK> StoredJK::create(const Basis& orb, const ExecOptions& op
   std::byte* const val = m->val.get();
   parallel_tasks(tasks.size(), opt.nthreads, [&](size_t t, ThreadState& st) {
     const drv::Task tk = tasks[t];
-    for (size_t q = tk.begin; q < tk.end; ++q)
-      compute_block(c, *tab, orig, tk.row, q, st, val, 0);
+    compute_row(c, *tab, orig, tk.row, tk.begin, tk.end, st, val, 0);
   });
   return StoredJK(std::move(m));
 }
@@ -421,6 +455,7 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
   const uint64_t cap = std::min<uint64_t>(buffer_bytes / 8, c.nword);
   const auto buf = alloc_values(cap);
   std::vector<std::pair<size_t, size_t>> blocks;
+  std::vector<size_t> runs;
   m->val_off = write_file(path, c, [&](const auto& w) {
     size_t p = 0, q = 0;
     while (p < c.pairs.size()) {
@@ -428,8 +463,13 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
       const Impl::Words s = c.take_blocks(p, q, c.pairs.size(), cap, &blocks);
       if (blocks.empty()) break;  // only rows without kets were left
       // shortcut: one parallel loop per window (threads idle at its end); fine unless the buffer is tiny
-      parallel_tasks(blocks.size(), opt.nthreads, [&](size_t t, ThreadState& st) {
-        compute_block(c, *tab, orig, blocks[t].first, blocks[t].second, st, buf.get(), s.lo);
+      runs.clear();  // first block of every task: at most kTile kets of one bra row
+      for (size_t i = 0; i < blocks.size(); ++i)
+        if (runs.empty() || blocks[i].first != blocks[runs.back()].first || i - runs.back() == kTile) runs.push_back(i);
+      runs.push_back(blocks.size());
+      parallel_tasks(runs.size() - 1, opt.nthreads, [&](size_t t, ThreadState& st) {
+        const auto [bp, bq] = blocks[runs[t]];
+        compute_row(c, *tab, orig, bp, bq, bq + (runs[t + 1] - runs[t]), st, buf.get(), s.lo);
       });
       // a last word that the next float block of the row shares goes out with the next window
       const auto [lp, lq] = blocks.back();

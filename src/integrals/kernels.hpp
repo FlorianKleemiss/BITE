@@ -247,7 +247,7 @@ struct TileKet {
   double* out;              ///< [nrows_ab][nrows_cd]; needs 3 doubles of slack behind the block (overwritten)
   double scale;             ///< factor of the block (exact for powers of two)
 };
-inline constexpr int kTileMaxL = 2;
+inline constexpr int kTileMaxL = 3;
 inline constexpr int kTileLanes = 128;
 inline bool coulomb_4c_tile_takes(const ShellPairData& d) noexcept {
   return d.L <= kTileMaxL && !d.one_centre && d.ncontr_a == 1 && d.ncontr_b == 1 && d.ang == Angular::Spherical &&

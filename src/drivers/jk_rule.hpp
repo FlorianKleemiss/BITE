@@ -23,10 +23,14 @@ inline constexpr std::size_t kJEngineMaxDensities = 1;
 inline constexpr std::size_t kJEngineMaxHermite = std::size_t{1} << 26;
 
 /// Ket pairs per cache tile inside a chunk of build_jk, and the doubles per ket in the block buffer of its ket batches:
-/// the largest block kernel::coulomb_4c_tile writes (9 x 9, plus its slack of 3) rounded up to a cache line. A thread
+/// the largest block kernel::coulomb_4c_tile writes (15 x 15, plus its slack of 3) rounded up to a cache line. A thread
 /// holds kJKTile * kJKTileBlock doubles of its arena for a whole chunk if the basis has a pair the kernel takes.
 inline constexpr std::size_t kJKTile = 32;
-inline constexpr std::size_t kJKTileBlock = 88;
+inline constexpr std::size_t kJKTileBlock = 232;
+
+/// J-only quartets (no K update) go to the ket batches if both pairs have L <= kJOnlyTileMaxL and the kernel takes them,
+/// else to the J-engine.
+inline constexpr int kJOnlyTileMaxL = 2;
 
 /// Number of Hermite functions of total angular momentum L: (L + 1)(L + 2)(L + 3) / 6.
 constexpr std::size_t jengine_nherm(int L) noexcept {

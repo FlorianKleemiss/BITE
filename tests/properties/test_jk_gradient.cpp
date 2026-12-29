@@ -189,6 +189,39 @@ TEST_CASE("coulomb_4c_gradient vs finite differences of build_jk energies (densi
   CHECK(worst <= 1e-8 * max_abs(g));
 }
 
+// all shells segmented and most pairs with L <= 2: the ket batches (coulomb_4c_tile_grad) carry most of the gradient
+TEST_CASE("coulomb_4c_gradient vs finite differences of build_jk energies (ammonia def2-SVP, segmented)") {
+  const auto atoms = ammonia();
+  const Basis b0 = load_basis(atoms, "def2-svp");
+  const std::size_t n2 = b0.nbf() * b0.nbf();
+  const Vec Da = core_density(b0, atoms), Db = random_density(b0, 7);
+  for (const double omega : {0.0, 0.4, -0.4}) {
+    ExecOptions o;
+    o.omega = omega;
+    o.screening = Screening::off();
+    const Vec g = coulomb_4c_gradient(b0, Da, Db, Vec{0.5}, Vec{-0.25}, o);
+    const auto energy = [&](const std::vector<Atom>& at) {
+      const JKResult jk = build_jk(load_basis(at, "def2-svp"), std::span<const double>(Db.data(), n2), true, true, o);
+      return 0.5 * trace_product(Da.data(), jk.J.data(), n2) - 0.25 * trace_product(Da.data(), jk.K.data(), n2);
+    };
+    const double h = 1e-3;
+    double worst = 0.0;
+    for (std::size_t a = 0; a < atoms.size(); ++a)
+      for (std::size_t x = 0; x < 3; ++x) {
+        double f[4];
+        const double st[4] = {-2 * h, -h, h, 2 * h};
+        for (int s = 0; s < 4; ++s) {
+          auto at = atoms;
+          at[a].position[x] += st[s];
+          f[s] = energy(at);
+        }
+        worst = std::max(worst, std::fabs((f[0] - 8 * f[1] + 8 * f[2] - f[3]) / (12 * h) - g[3 * a + x]));
+      }
+    INFO("omega " << omega << ", FD: max|d| = " << worst << ", scale " << max_abs(g));
+    CHECK(worst <= 1e-8 * max_abs(g));
+  }
+}
+
 TEST_CASE("coulomb_4c_gradient: screening, thread counts, argument checks (water dimer def2-SVP)") {
   const auto atoms = water_dimer_far();
   for (const Angular ang : {Angular::Spherical, Angular::Cartesian}) {

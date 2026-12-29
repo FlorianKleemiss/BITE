@@ -22,6 +22,7 @@
 
 #include "core/isa.hpp"
 #include "integrals/coulomb_4c_small.hpp"  // the 4-wide register tiles
+#include "integrals/coulomb_4c_tile_plan.hpp"
 #include "integrals/kernels.hpp"
 #include "integrals/pair_data.hpp"
 #include "math/simd.hpp"
@@ -41,24 +42,7 @@ constexpr int W = simd::width;
 
 inline std::size_t r8(std::size_t n) noexcept { return (n + 7) & ~std::size_t{7}; }
 
-// ---- structural non-zeros of E: spherical function pairs (fa, fb) of shells with l <= 2 ----------------------------
-// monomials (x, y, z powers) of the real solid harmonics in the library's order (math/cart2sph.hpp)
-struct Mono {
-  int n;
-  int e[3][3];
-};
-constexpr Mono sph_mono(int l, int f) noexcept {
-  if (l == 0) return {1, {{0, 0, 0}, {}, {}}};
-  if (l == 1) return f == 0 ? Mono{1, {{0, 1, 0}, {}, {}}} : f == 1 ? Mono{1, {{0, 0, 1}, {}, {}}} : Mono{1, {{1, 0, 0}, {}, {}}};
-  switch (f) {
-    case 0: return {1, {{1, 1, 0}, {}, {}}};
-    case 1: return {1, {{0, 1, 1}, {}, {}}};
-    case 2: return {3, {{2, 0, 0}, {0, 2, 0}, {0, 0, 2}}};
-    case 3: return {1, {{1, 0, 1}, {}, {}}};
-    default: return {2, {{2, 0, 0}, {0, 2, 0}, {}}};
-  }
-}
-
+// ---- structural non-zeros of E (coulomb_4c_tile_plan.hpp) ----------------------------------------------------------
 constexpr int kMaxNZ = 20;
 template <int LA, int LB, int LK>
 struct TilePlan {
@@ -70,16 +54,11 @@ struct TilePlan {
     for (int fa = 0; fa <= 2 * LA; ++fa)
       for (int fb = 0; fb <= 2 * LB; ++fb) {
         const int r = fa * (2 * LB + 1) + fb;
-        const Mono a = sph_mono(LA, fa), b = sph_mono(LB, fb);
         int n = 0, h = 0;
         for (int t = 0; t <= LA + LB; ++t)
           for (int u = 0; u <= LA + LB - t; ++u)
             for (int v = 0; v <= LA + LB - t - u; ++v, ++h) {
-              bool on = false;
-              for (int i = 0; i < a.n; ++i)
-                for (int j = 0; j < b.n; ++j)
-                  on = on || (t <= a.e[i][0] + b.e[j][0] && u <= a.e[i][1] + b.e[j][1] && v <= a.e[i][2] + b.e[j][2]);
-              if (!on) continue;
+              if (!pair_support(LA, fa, LB, fb, t, u, v)) continue;
               hb[r][n] = h;
               int h2 = 0;
               for (int t2 = 0; t2 <= LK; ++t2)
@@ -211,9 +190,10 @@ void tile_core(const ShellPairData& ab, std::span<const TileKet> kets, double om
       throw std::invalid_argument("bite::kernel::coulomb_4c_tile: ket class not supported");
   const int nR = md::nherm(L), nhk = md::nherm(LK);
   constexpr std::size_t kLanes = kTileLanes;
-  constexpr std::size_t ldw = kLanes + 8, ldr = kLanes + 8;  // not a power of two: rows off one L1 set
+  constexpr std::size_t ldr = kTileLdr;
   const std::size_t n_scr = r8(std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, kLanes)));
   Workspace::Scope scope(ws);
+  const bool big = ab.L > 2 || LK > 2;  // the run-time forms of steps 2 and 3
   double* base = ws.alloc(coulomb_4c_tile_workspace(ab.la, ab.lb, LK));
   double* q = base;  // per ket primitive: exponent, 1/(2q), centre, scale of the ket
   double* i2q = q + kLanes;
@@ -228,8 +208,12 @@ void tile_core(const ShellPairData& ab, std::span<const TileKet> kets, double om
   double* Rb = sc + kLanes;
   double* scratch = Rb + sz(nR) * ldr;
   double* Wb = scratch + n_scr;
-  const BraFn fb = bra_fn(ab.la, ab.lb, LK);
-  const KetFn fk = ket_fn(nr, LK);
+  const BraFn fb = big ? nullptr : bra_fn(ab.la, ab.lb, LK);
+  const KetFn fk = big ? nullptr : ket_fn(nr, LK);
+  double sg[md::nherm(kTileMaxL)] = {};  // (-1)^{|h'|}
+  for (int h = 0, t = 0; t <= LK; ++t)
+    for (int u = 0; u <= LK - t; ++u)
+      for (int v = 0; v <= LK - t - u; ++v) sg[h++] = ((t + u + v) & 1) ? -1.0 : 1.0;
   const std::size_t xstride = sz(ab.nherm) * sz(ab.nrows_pad);
 
   std::size_t j0 = 0;
@@ -254,7 +238,9 @@ void tile_core(const ShellPairData& ab, std::span<const TileKet> kets, double om
       q[s] = 1.0;
       i2q[s] = Qx[s] = Qy[s] = Qz[s] = 0.0;
     }
-    for (int r = 0; r < nr * nhk; ++r) std::fill_n(Wb + sz(r) * ldw, nw, 0.0);
+    // rows of W as close as the lanes allow (an odd number of cache lines apart, which spreads them over all L1 sets)
+    const std::size_t ldw = ((nw + 7) / 8 | 1) * 8;
+    std::fill_n(Wb, sz(nr) * sz(nhk) * ldw, 0.0);
     // ---- bra primitives, as many per R batch as fit ----
     const int kb = nw == 0 ? nP : static_cast<int>(std::max<std::size_t>(1, kLanes / nw));
     for (int k0 = 0; k0 < nP && nw > 0; k0 += kb) {
@@ -286,13 +272,23 @@ void tile_core(const ShellPairData& ab, std::span<const TileKet> kets, double om
           for (std::size_t s = 0; s < n; ++s) r[s] *= sc[s];
         }
       }
-      for (int k = k0; k < k1; ++k) fb(nw, Rb + sz(k - k0) * nw, ldr, ab.E + sz(k) * xstride, sz(ab.nrows_pad), Wb, ldw);
+      for (int k = k0; k < k1; ++k) {
+        const double *Rk = Rb + sz(k - k0) * nw, *Ek = ab.E + sz(k) * xstride;
+        if (big)
+          tile_bra_l3(ab.la, ab.lb, LK, nw, Rk, Ek, sz(ab.nrows_pad), Wb, ldw);
+        else
+          fb(nw, Rk, ldr, Ek, sz(ab.nrows_pad), Wb, ldw);
+      }
     }
     // ---- kets ----
     std::size_t s0 = 0;
     for (std::size_t j = j0; j < j1; ++j) {
       const ShellPairData& Y = *kets[j].cd;
-      fk(Y.nprim, Wb + s0, ldw, Y.E, Y.nrows_pad, sz(Y.nrows), kets[j].out);
+      if (!big) {
+        fk(Y.nprim, Wb + s0, ldw, Y.E, Y.nrows_pad, sz(Y.nrows), kets[j].out);
+      } else {
+        tile_ket_l3(nr, Y.nprim, nhk, sg, Wb + s0, ldw, Y.E, Y.nrows_pad, sz(Y.nrows), kets[j].out);
+      }
       s0 += sz(Y.nprim);
     }
     j0 = j1;

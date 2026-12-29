@@ -317,14 +317,15 @@ void scf_cases_buildjk_conv(Ctx& c) {
                                  {"decane/def2-TZVP", testing::decane(), "def2-tzvp"},
                                  {"C33H68/def2-SVP", testing::alkane(33), "def2-svp"},
                                  {"sucrose/def2-SVP", bench_sucrose(), "def2-svp"},
-                                 {"gly15/def2-SVP", bench_gly15(), "def2-svp"}};
+                                 {"gly15/def2-SVP", bench_gly15(), "def2-svp"},
+                                 {"sucrose/def2-TZVP", bench_sucrose(), "def2-tzvp"}};
   struct Mode {
     const char* name;
     bool j, k, diff;
   };
   const Mode modes[] = {
       {"J", true, false, false}, {"J+K", true, true, false}, {"dJ+dK", true, true, true}, {"K", false, true, false}};
-  const int nts[] = {1, 4, 8, 16, 32, 48};
+  const int nts[] = {1, 3, 4, 8, 16, 32, 48};
   auto selected = [&](const std::string& name) { return ("scf/" + name).find(c.opt.filter) != std::string::npos; };
   auto case_name = [](int nt, const Sys& s, const Mode& m) {
     return "build_jk conv @" + std::to_string(nt) + "t " + s.label + " " + m.name;
