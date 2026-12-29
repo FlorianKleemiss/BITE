@@ -449,6 +449,9 @@ Basis envelope_basis(const Basis& b, int ncentre);
 
 /// Points per task of the point-potential drivers (src/drivers/point_potential.cpp; used by the estimate).
 inline constexpr std::size_t kPointPotentialBlock = 128;
+/// Doubles grid_fill holds beyond a call of the same block: its Hermite rows are one cache line longer (8 doubles
+/// times at most 256 rows, the small-product limit of src/drivers/point_potential.cpp).
+inline constexpr std::size_t kPointPotentialGridPad = 8 * 256;
 
 /// ExecOptions::workspace_bytes_max for one driver call (RAII, on the calling thread; nests). With a limit, need()
 /// (-> ThreadNeed, the estimate of bite::workspace_bytes for one thread) is evaluated and the team is cut to

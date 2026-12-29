@@ -578,6 +578,13 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     tensor). Equal to the dense general call to <= 1e-13 relative (screening off), bit-identical for every thread
     count; never slower than the better of the dense general call and the `rank` factorised calls (measured, below
     in `docs/benchmarks.md`). C: `bite_coulomb_3c_hessian_lowrank(..., a, na, b, nb, c, nc, rank, ...)`.
+  * General against per-pair route with screening on: the RI-K three-index term from one general call and from the sum
+    of the `nocc (nocc + 1) / 2` factorised calls differ by more than rounding, because each factorised call drops
+    triples against its own weights. Heptane def2-SVP / def2-universal-jkfit, largest absolute difference in
+    Eh/bohr^2: 2.6e-9, 2.1e-11, 2.0e-13 and 4.0e-15 at thresholds 1e-10, 1e-12, 1e-14 and 1e-16 (4.0e-15 with
+    screening off). The error is mostly in the per-pair sum: at 1e-12 it is 2.1e-11 from its own unscreened result,
+    the general call 1.5e-12. So do not expect the two to agree to 1e-12 at threshold 1e-12; compare them with a
+    tighter threshold. The two-index term differs by at most 1.8e-14 at every threshold.
   * `coulomb_4c_hessian(orb, nterm, Da, Db, cj, ck)` = the exact four-centre J/K term
     `sum_t sum_{mn kl} W^t_{mnkl} d^2(mn|kl)` with the densities, weights, symmetry and omega of
     `coulomb_4c_gradient` (J only: `ck = nullptr` or zeros; K only: `cj`; RHF: one term, `Da = Db = D`,
@@ -1096,8 +1103,9 @@ of the pair's centre derivatives there, from Gaussian envelopes of the shell val
 times `max(L_a R_b, L_b R_a)` is below the threshold. Here `L_s` and `R_s` are the largest `|left[g][mu]|` and
 `|right[g][mu]|` over the functions of shell `s` at that point. Every dropped term
 `left[g][mu] right[g][nu] d(mu nu|w_g)` is then below the threshold; the header gives the resulting bounds per
-gradient element. `Screening::off()` or threshold 0 evaluates every pair at every point and gives the bits of the
-unscreened code before issue #42. Results stay bit-identical with and without a plan and for every thread count.
+gradient element. `Screening::off()` or threshold 0 evaluates every pair at every point. The result equals that of the
+unscreened code before issue #42 to rounding, not bit for bit since W52 Q24 (at most 7.8e-15 relative, hexane /
+def2-SVP, 512 points). Results stay bit-identical with and without a plan and for every thread count.
 On a COSX gradient shaped like DUSK's (eicosane / def2-SVP, 16 threads, threshold 1e-12) the call takes
 0.29 of its unscreened time (4.8 s -> 1.39 s) (`docs/benchmarks.md`, issue #42).
 

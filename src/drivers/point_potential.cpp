@@ -119,6 +119,7 @@ constexpr int kTgemmVecs = kTgemmCols / simd::width;
 constexpr int kTgemmRows = simd::width >= 4 ? 6 : simd::width == 2 ? 3 : 1;  // 12 (24, 8) accumulators
 constexpr int kTgemmMaxK = 256;
 constexpr size_t kTgemmMaxWork = 1024;
+static_assert(drv::kPointPotentialGridPad >= 8 * size_t{kTgemmMaxK});  // the estimate covers grid_fill
 template <int RB>
 BITE_SIMD_INLINE void tgemm_tile(int K, const double* E, size_t lde, const double* V, size_t ldv, double* C,
                                  size_t ldc) noexcept {
@@ -1684,14 +1685,16 @@ void grid_fill(PointPotentialGrid::Impl& grid, const ExecOptions& opt) {
       const kernel::ShellPairData& d = *dp;
       const int nh = d.nherm, nk = d.nprim;
       const size_t ldh = sz(nk) * sz(nh);
-      double* Vt = ws.alloc(ldh * ldc);
+      // the Hermite rows are ldv apart as in run(): off one L1 set when ldc is a multiple of 32 (W52 Q44)
+      const size_t ldv = (ldc & 31) == 0 ? ldc + 8 : ldc;
+      double* Vt = ws.alloc(ldh * ldv);
       double* scr = ws.alloc(md::hermite_r_point_box_scratch(d.L, nb));
       for (int k = 0; k < nk; ++k) {
         const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
         md::hermite_r_point_box(d.L, nb, d.p[k], 2.0 * kPi / d.p[k], grid.omega, P, r3, r3 + ldc, r3 + 2 * ldc,
-                                Vt + sz(k) * sz(nh) * ldc, ldc, scr);
+                                Vt + sz(k) * sz(nh) * ldv, ldv, scr);
       }
-      tgemm(d.nrows, ldc, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldc, grid.data.get() + grid.eoff[e], ldc);
+      tgemm(d.nrows, ldc, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldv, grid.data.get() + grid.eoff[e], ldc);
     }
   });
 }

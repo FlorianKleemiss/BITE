@@ -245,6 +245,25 @@ TEST_CASE("PointPotentialGrid: workspace cap, moved-from grid, empty inputs") {
   CHECK_THROWS_AS(PointPotentialGrid(plan, 4, nullptr, kAll, nullptr, o), std::invalid_argument);
 }
 
+TEST_CASE("PointPotentialGrid: construction fits the estimate for one contracted s shell and a budgeted plan") {
+  for (int nprim = 10; nprim <= 16; ++nprim) {
+    Shell s;
+    s.l = 0;
+    for (int k = 0; k < nprim; ++k) {
+      s.exponents.push_back(0.1 * std::pow(1.9, k));
+      s.coefficients.push_back(0.5);
+    }
+    const Basis bs(std::vector<Shell>{s}, Angular::Spherical);
+    const std::size_t npt = 128;
+    const Vec pts = spiral(npt);
+    const PointPotentialPlan plan(bs, false, {}, 0);  // pair data built in the thread workspace
+    ExecOptions o = opts(1, 1e-14);  // Screening::off(): short by 1664 bytes at 16 primitives, also before W52 Q44
+    release_memory();
+    o.workspace_bytes_max = workspace_bytes(Workload::PointPotential, bs, o);
+    CHECK_NOTHROW(PointPotentialGrid(plan, npt, pts.data(), kAll, nullptr, o));
+  }
+}
+
 TEST_CASE("PointPotentialGrid: shares the plan's state (plan destroyed or moved first; ASan / release)") {
   const Basis bs = c6h5f();
   const std::size_t n = bs.nbf(), npt = 300;

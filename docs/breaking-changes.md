@@ -20,6 +20,33 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ---
 
+## W52 Q27, Q33 to Q36, Q42 (W52 integration w10 to W53 integration w13)
+
+- **`build_jk` with J and K of one density: K changes at screening level** (W52 Q27). When the J-engine is in use
+  (`bite/fock.hpp`: one density, the quartets only J needs carry at least 30 % of the estimated work, screening on), K
+  receives only the quartets whose K weight passes; before, it also received those kept only for J. The error against
+  the unscreened build stays the same size. H2 chain, 200 functions (def2-SVP), by screening threshold:
+
+  | threshold | change of K (relative) | K error against off, before / after (absolute) |
+  |---|---|---|
+  | 1e-12 | 2.3e-12 | 4.5e-12 / 5.6e-12 |
+  | 1e-10 | 3.8e-10 | 5.1e-10 / 5.9e-10 |
+  | 1e-8 | 2.2e-8 | 5.7e-8 / 5.7e-8 |
+  | 1e-6 | 2.5e-6 | 6.5e-6 / 6.3e-6 |
+
+  `StoredJK` still includes those quartets in K (`bite/stored_jk.hpp`).
+- **Accuracy fixes move results where the old ones had lost digits** (W52 Q33, Q35, Q36): overlap, kinetic, multipole
+  and three-centre overlap blocks of nearly coincident centres or tight / diffuse primitive pairs (old errors in the
+  audit sweeps up to 3.2e-6 of the block), their derivatives and Hessians (up to 3.0e-9 of the block), and the
+  (aa|bb) quartets of `coulomb_4c_hessian` with tight pairs (2.7e-10 of max|H|).
+- **C++ ABI: `PointPotentialPlan` grew** (W52 Q42): it holds a `shared_ptr` instead of a `unique_ptr`
+  (`sizeof` 8 -> 16 bytes). The C ABI is not affected.
+- **On your side:** recompile C++ code that uses `bite/point_potential.hpp`. Stored reference values of a J + K build
+  or of the integrals above can differ as listed.
+- Additions: `PointPotentialGrid` (`bite/point_potential.hpp`) and the six `bite_point_potential_grid_*` C functions.
+
+---
+
 ## W52 q29 (cross-review fixes, branch claude/w52-q29-xrevfix)
 
 Valid finite inputs give the same bits, except the portable clang build of the two per-atom 3c derivative drivers
@@ -63,7 +90,8 @@ Stricter validation only; valid inputs give the same bits.
   (every dropped term `left[g][mu] right[g][nu] d(mu nu|w_g)` below the threshold): benzene / def2-SVP, 18000
   points, by up to 3.3e-12 at 1e-14 and 1.1e-9 at 1e-12, against a largest gradient component of 24. What to change
   on your side: nothing, unless you need the old bits: pass `Screening::off()` or threshold 0, which give the
-  unscreened results bit for bit. DUSK (`src/cosx/cosx.cpp:477`) already passes its `integral_threshold` in these
+  unscreened results (bit for bit within one version; against the code before W52 Q24 equal to rounding, at most
+  7.8e-15 relative for hexane / def2-SVP, 512 points). DUSK (`src/cosx/cosx.cpp:477`) already passes its `integral_threshold` in these
   options, which is what issue #42 asked for.
 
 - New (BITE #45): `pnucp_deriv_atoms` and `pnucp_gradient` in `bite/relativistic.hpp` (C: `bite_pnucp_deriv_atoms`,

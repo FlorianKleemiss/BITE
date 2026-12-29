@@ -8,8 +8,10 @@
 // ndens densities per call (row-major nbf x nbf, one after another), J or K null = not computed, D
 // symmetrised to (D + D^T)/2 unless ExecOptions::nonsymmetric_k (K of D as passed, see fock.hpp). J and K
 // are exactly symmetric where build_jk's are; results are BIT-IDENTICAL for every thread count.
-// Agreement with build_jk for the same options: about 1e-15 relative (the same quartets enter, summed in a
-// different order).
+// Agreement with build_jk for the same options: J about 1e-15 relative (the same quartets enter, summed in a
+// different order). K likewise, except when build_jk computes J and K of one density with the J-engine (fock.hpp):
+// its K then omits the quartets that only J needs, so the two agree within the screening bound (measured 2.3e-12
+// relative at threshold 1e-12, 2.5e-6 at 1e-6; H2 chain, 200 functions).
 //
 // FIXED AT BUILD TIME: the basis, ExecOptions::omega and the storage threshold tau_b =
 // ExecOptions::screening.threshold (0 if screening is off). Per call: nthreads, nonsymmetric_k,

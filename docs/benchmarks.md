@@ -3483,7 +3483,7 @@ heptane def2-SVP 1 t 0.993 [0.935, 1.055], 16 t 0.996 [0.935, 1.061]; decane def
 0.987 [0.940, 1.036]; propane 1 t 0.986 [0.933, 1.043]: no difference. Result hashes identical over the 10 rounds and for
 1 and 16 threads; they differ from the old code by the removed rounding only (largest deviation on synthetic molecules
 with exponents up to 2e5: 6.1e-13 of max|H|; with the (aa|bb) quartets left out both codes are memcmp-identical).
-## AKL002G / AKL005 / AKL006, 2026-12-25: `build_jk` J-engine for J-only quartets (W52 Q27, backlog row 41)
+## AKL002G / AKL005 / AKL006, 2026-12-25: `build_jk` J-engine for J-only quartets (W52 Q27, backlog row 43)
 
 Question (W52 Q25): in gly15's J + K build 38 % of the thread time went to quartets that only `J` needs (K bound below
 the threshold), formed as full AO blocks; a J-only build does that for every quartet. Change: such quartets take the
@@ -3586,8 +3586,8 @@ times and nd 69 11 times less to break even, so the rule now takes nd: the J-eng
 0.91 for the chain (J), 1.00 (J + K), 1.2 for a compact 14-atom molecule (J, 0.5 -> 0.6 s) and above 1.33 for a
 heavily contracted basis (J, 75 s -> over 100 s), against 0.81, 0.97, 0.6 and 0.67 at nd 1. The Hermite densities
 (8 sum nprim nherm bytes) are bounded by 512 MiB (`kJEngineMaxHermite`, else no J-engine) and counted once in
-workspace_bytes(BuildJK) (ThreadNeed::shared, the field of Q22; on this branch the budget does not yet take it off
-the cap, Q22 does); with ndens > 1 the estimate no longer probes the J-engine path, as in w8.
+workspace_bytes(BuildJK) (ThreadNeed::shared, the field of Q22; since the merge with W52 Q22 the budget takes it off
+the cap); with ndens > 1 the estimate no longer probes the J-engine path, as in w8.
 
 Reviewer harness again (head node, 8 threads, best of 3, w8 / 62977a3): J nd 1 1.158 -> 0.953 s; nd 4 1.350 / 1.309,
 nd 12 1.974 / 1.932, nd 69 3.758 / 3.403 s; J + K nd 1 2.544 / 2.426, nd 4 3.397 / 3.262, nd 12 5.868 / 5.613, nd 69
@@ -3651,7 +3651,7 @@ Within a call nothing is recomputed: one R table and product per kept (pair, 128
 (#46) and, in the gradient, for all derivative components. The value and gradient calls of a gradient step cannot
 share R bit for bit (order L with the value E against order L+1 with the derivative E; the Boys values of another
 mmax round differently). Every K build of an SCF evaluates the same R tables and products again; only F changes.
-Change: `PointPotentialGrid(plan, npts, points, factor_hint, opt, budget_bytes)` keeps the products (At columns, all
+Change: `PointPotentialGrid(plan, npts, points, budget_bytes, factor_hint, opt)` keeps the products (At columns, all
 points of a block) of the (pair, block)s a call with the hint keeps; `contract_point_potential(grid, ...)` takes them
 instead of evaluating Boys, Hermite and tgemm. Memory decane / def2-SVP at 1e-12: 1.45 GB per 8192 points (93 % of
 the stored columns are kept by the hint itself); a budget keeps the entries with the most evaluation work per byte
@@ -3703,3 +3703,22 @@ bits identical to q38 (R29 `acc` dump, 909 MB, `cmp`). The case is `pointpot con
 
 Unmodified DUSK, RI-JK analytic Hessian of heptane (B3LYP/def2-SVP, 16 threads, 3 alternating rounds, AKL006): median
 74.4 -> 71.7 s, energy and Hessian identical.
+
+## AKL002G (shared), 2026-12-29: Q44 row stride in `grid_fill` (W52 Q42, review XREV3 F5, backlog row 45)
+
+`PointPotentialGrid` construction called the small-product tgemm with Hermite rows 1 KiB apart (full 128-point blocks),
+the L1 set conflict that Q44 removed in the call path; the stride is now one cache line longer when the block length is
+a multiple of 32. Old = a6e9c6a, x86-64-v3, one pinned core, 12 alternating rounds, best grid build of each round,
+screening off; grid contractions memcmp-equal to the plan call in every case. Ratio new / old [95 %]:
+
+| basis, points | old -> new median | new / old |
+|---|---|---|
+| two d shells, 1 primitive, 2560 | 0.500 -> 0.468 ms | 0.935 [0.933, 0.937] |
+| two d shells, 1 primitive, 96 | 0.0182 -> 0.0177 ms | 0.976 [0.974, 0.979] |
+| two p shells, 3 primitives, 2560 | 0.876 -> 0.834 ms | 0.951 [0.948, 0.954] |
+| decane / def2-SVP, 2560 | 567 -> 561 ms | 0.991 [0.987, 0.995] |
+
+Grid build against plan call at threads 1 / 3 / 16 and 1 / 2 / 12 densities (`scratch/w53-xrev3-fixes/q42.cpp`):
+bit-identical. The longer rows made construction exceed a cap equal to the `workspace_bytes` estimate (one s shell
+pair of 12 or more primitives, plan without stored pair data); the PointPotential estimate now includes 2048 more
+doubles per thread for them.
