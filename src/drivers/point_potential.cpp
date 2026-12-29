@@ -145,20 +145,26 @@ BITE_SIMD_INLINE void tgemm_tile(int K, const double* E, size_t lde, const doubl
 }
 void tgemm(int nrows, size_t ncol, int K, const double* E, size_t lde, const double* V, size_t ldv, double* C,
            size_t ldc) noexcept {
+  // Balanced row tiles: ceil(nrows / kTgemmRows) tiles of nrows / tiles or one more rows (25 rows: five of 5, not
+  // four of 6 and one of 1: a one-row tile has two accumulators, each a 4-cycle FMA chain, and costs 1/6 of a full
+  // tile for 1/25 of the work). Each element stays one chain k = 0, 1, ...: the tiling changes no bit.
+  const int ntile = (nrows + kTgemmRows - 1) / kTgemmRows, rbase = nrows / ntile, rextra = nrows % ntile;
   for (size_t j = 0; j < ncol; j += kTgemmCols) {
     int r = 0;
-    for (; r + kTgemmRows <= nrows; r += kTgemmRows)
-      tgemm_tile<kTgemmRows>(K, E + r, lde, V + j, ldv, C + sz(r) * ldc + j, ldc);
-    const double* e = E + r;
-    const double* v = V + j;
-    double* c = C + sz(r) * ldc + j;
-    switch (nrows - r) {  // the rows left over (fewer than kTgemmRows)
-      case 1: tgemm_tile<1>(K, e, lde, v, ldv, c, ldc); break;
-      case 2: tgemm_tile<2>(K, e, lde, v, ldv, c, ldc); break;
-      case 3: tgemm_tile<3>(K, e, lde, v, ldv, c, ldc); break;
-      case 4: tgemm_tile<4>(K, e, lde, v, ldv, c, ldc); break;
-      case 5: tgemm_tile<5>(K, e, lde, v, ldv, c, ldc); break;
-      default: break;
+    for (int t = 0; t < ntile; ++t) {
+      const int rows = rbase + (t < rextra ? 1 : 0);
+      const double* e = E + r;
+      const double* v = V + j;
+      double* c = C + sz(r) * ldc + j;
+      switch (rows) {
+        case 1: tgemm_tile<1>(K, e, lde, v, ldv, c, ldc); break;
+        case 2: tgemm_tile<2>(K, e, lde, v, ldv, c, ldc); break;
+        case 3: tgemm_tile<3>(K, e, lde, v, ldv, c, ldc); break;
+        case 4: tgemm_tile<4>(K, e, lde, v, ldv, c, ldc); break;
+        case 5: tgemm_tile<5>(K, e, lde, v, ldv, c, ldc); break;
+        default: tgemm_tile<kTgemmRows>(K, e, lde, v, ldv, c, ldc); break;
+      }
+      r += rows;
     }
   }
 }
@@ -702,10 +708,15 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           while (gcur < gend && grid->epair[gcur] < pk) ++gcur;
           if (gcur < gend && grid->epair[gcur] == pk) Ac = grid->data.get() + grid->eoff[gcur];
         }
+        // The Hermite rows (Vt, full) are ldv apart: ldr, but for a tgemm product one cache line more when ldr is a
+        // multiple of 32 (256 B), else the K rows it reads (1 KiB apart at 128 points) share 4 L1 sets and
+        // thrash at K > 32. Only the stride changes, never a result.
+        const bool use_tgemm = !dense && ldh <= sz(kTgemmMaxK) && sz(nrows) * ldh <= kTgemmMaxWork;
+        const size_t ldv = use_tgemm && (ldr & 31) == 0 ? ldr + 8 : ldr;
         double *Vt = nullptr, *full = nullptr;
         if (!Ac) {
-          Vt = contracted_hessian ? nullptr : ws.alloc(ldh * ldr);
-          full = hessian ? ws.alloc(sz(nk) * sz(nh_full) * ldr) : Vt;
+          Vt = contracted_hessian ? nullptr : ws.alloc(ldh * ldv);
+          full = hessian ? ws.alloc(sz(nk) * sz(nh_full) * ldv) : Vt;
           // Gather once for all primitives. Padding repeats the first point. Each primitive writes its
           // scaled Hermite rows straight into Vt in box order.
           // (a whole block of a multiple of 8 points with the per-point rule's coordinates by axis: those directly)
@@ -724,7 +735,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           for (int k = 0; k < nk; ++k) {
             const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
             md::hermite_r_point_box(order, m, d.p[k], 2.0 * kPi / d.p[k], omega, P, rx, ry, rz,
-                                    full + sz(k) * sz(nh_full) * ldr, ldr, scr);
+                                    full + sz(k) * sz(nh_full) * ldv, ldv, scr);
           }
         }
         if constexpr (contracted_hessian) {
@@ -732,7 +743,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
           const auto& weights = density_h[q - c0];
           for (int k = 0; k < nk; ++k) {
             size_t h = 0;
-            const double* R = full + sz(k) * sz(nh_full) * ldr;
+            const double* R = full + sz(k) * sz(nh_full) * ldv;
             for (int t = 0; t <= L; ++t)
               for (int u = 0; u <= L - t; ++u)
                 for (int v = 0; v <= L - t - u; ++v, ++h) {
@@ -741,7 +752,7 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
                     const auto& shift = kHessianShifts[component];
                     const auto hp = sz(md::box_index(order, t + shift[0], u + shift[1], v + shift[2]));
                     double* dst = G + component * ldr;
-                    const double* row = R + hp * ldr;
+                    const double* row = R + hp * ldv;
                     for (size_t j = 0; j < m; ++j) dst[j] += w * row[j];
                   }
                 }
@@ -769,11 +780,11 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
                   for (int v = 0; v <= L - t - u; ++v, ++h) {
                     const size_t hp = sz(md::box_index(order, t + shift[0], u + shift[1], v + shift[2]));
                     for (int k = 0; k < nk; ++k)
-                      std::copy_n(full + (sz(k) * sz(nh_full) + hp) * ldr, m,
-                                  Vt + (sz(k) * sz(nh) + h) * ldr);
+                      std::copy_n(full + (sz(k) * sz(nh_full) + hp) * ldv, m,
+                                  Vt + (sz(k) * sz(nh) + h) * ldv);
                   }
             }
-            la::gemm(true, false, static_cast<int>(m), nrows, static_cast<int>(ldh), 1.0, Vt, static_cast<int>(ldr), d.E,
+            la::gemm(true, false, static_cast<int>(m), nrows, static_cast<int>(ldh), 1.0, Vt, static_cast<int>(ldv), d.E,
                      d.nrows_pad, 0.0, A, nrows, 1);
             for (size_t j = 0; j < m; ++j) {
               const size_t g = g0 + idx[j];
@@ -830,11 +841,11 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
             }
           } else {
             double* Aw = ws.alloc(sz(nrows) * ldr);
-            if (ldh <= sz(kTgemmMaxK) && sz(nrows) * ldh <= kTgemmMaxWork)
-              tgemm(nrows, ldr, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldr, Aw, ldr);
+            if (use_tgemm)
+              tgemm(nrows, ldr, static_cast<int>(ldh), d.E, sz(d.nrows_pad), Vt, ldv, Aw, ldr);
             else  // the BLAS (single-threaded in the task: its result does not depend on the thread count)
               la::gemm(true, false, nrows, static_cast<int>(m), static_cast<int>(ldh), 1.0, d.E, d.nrows_pad, Vt,
-                       static_cast<int>(ldr), 0.0, Aw, static_cast<int>(ldr), 1);
+                       static_cast<int>(ldv), 0.0, Aw, static_cast<int>(ldr), 1);
             A = Aw;
           }
           if (!Ap) Ap = A;

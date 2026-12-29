@@ -3678,3 +3678,12 @@ per K build): 2.4 iterations at 16 threads (2.2 / (1.34 - 0.41)), 2.7 at 1 threa
 
 Accuracy: every grid call is bit-identical to the plan call (memcmp; unit tests over thresholds 1e-14 / 1e-10 / off,
 1 / 3 / 8 threads, ndens 1 / 3 / 12, budgets, omega, NaN in F, hint and coordinates; configurations A-E).
+
+## AKL005 / AKL006, 2026-12-26: small-product tgemm, stride and tile balance (W52 Q44, backlog row 41 (5))
+
+Change: the Hermite rows of a block are `ldv` apart (ldr, plus 8 doubles when ldr is a multiple of 32 and the product
+uses `tgemm`), and `tgemm` tiles the rows in ceil(nrows / 6) balanced tiles. Two single-primitive shells of one l, 2560
+points, `contract_point_potential` at 1 thread, screening off, best of 60, 10 interleaved rounds (Slurm, 4 cpus,
+`scratch/w52-q24/r29d1/q44/s44-*`): d (25 x 35): q38 1.132 x a442c42, now 1.018 [1.016, 1.020] x a442c42, 0.897 [0.894,
+0.900] x q38 (0.909 -> 0.817 ms against 0.803 ms for a442c42); p (9 x 10): 0.935 x a442c42, 0.996 [0.994, 0.999] x q38. Output
+bits identical to q38 (R29 `acc` dump, 909 MB, `cmp`). The case is `pointpot contract two d shells, 1 primitive` in the bench.
