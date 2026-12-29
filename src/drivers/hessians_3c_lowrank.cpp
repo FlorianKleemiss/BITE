@@ -177,7 +177,8 @@ void lowrank_fused(const Basis& orb, const Basis& aux, const double* A, const do
   }
   drv::HessianAccumulator acc(natom, cost);
   if (acc.nchunk() > 0 && nx > 0) {
-    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t ck, drv::ThreadState& st) {
+    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t t, drv::ThreadState& st) {
+      const size_t ck = acc.chunk(t);  // largest estimated chunk first (hessian_accum.hpp)
       double* slot = acc.slot(ck);
       std::vector<double> wsum, wt;
       std::vector<size_t> act;

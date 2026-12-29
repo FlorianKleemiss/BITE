@@ -1567,6 +1567,8 @@ The comment says the model was fitted to measured kernel times (one shell pair a
 
 `plan_tasks` (`parallel.hpp` lines 567–618) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
 
+The RI Hessian drivers (`coulomb_2c_hessian`, `coulomb_3c_hessian`, their `_general` forms and the fused `_lowrank` driver) cannot cut their rows by the thread count: the chunks of `HessianAccumulator` fix the summation order. They hand the fixed chunks out by decreasing estimated cost instead (`HessianAccumulator::chunk`, W52 Q49). With fewer than 128 shells every row is one chunk and the row costs grow with the row index, so index order would start the largest chunks last. Slots and the final sum are indexed by the chunk, so the order changes no bit.
+
 Tasks are handed out by one atomic counter inside an OpenMP `parallel` region; there is no `omp for` and no OpenMP `schedule` clause:
 
 Source: `src/drivers/parallel.hpp` lines 559–576

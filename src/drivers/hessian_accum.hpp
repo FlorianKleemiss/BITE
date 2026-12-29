@@ -29,7 +29,8 @@
 //
 // Use:
 //   HessianAccumulator acc(natom, cost);                          // cost[i]: estimated cost of item i
-//   parallel_tasks(acc.nchunk(), nthreads, [&](size_t k, ThreadState& st) {
+//   parallel_tasks(acc.nchunk(), nthreads, [&](size_t t, ThreadState& st) {
+//     const size_t k = acc.chunk(t);                              // optional: largest estimated chunk first
 //     double* s = acc.slot(k);                                    // zeroed here: call once per chunk
 //     for (size_t i = acc.begin(k); i < acc.end(k); ++i) { ... acc.add_self(s, A, blk); acc.add_pair(s, A, B, blk); }
 //   });
@@ -38,6 +39,12 @@
 //   add_self(s, A, blk)     H[A][A] += blk         blk symmetric, only x <= y is read (d2/dC dC of one centre C)
 //   add_pair(s, A, B, blk)  H[A][B] += blk and H[B][A] += blk^T  (mixed term d2/dC1 dC2 of two different centres,
 //                           C1 on atom A, C2 on atom B; A == B allowed: H[A][A] += blk + blk^T)
+// Hand-out order: chunk(t) lists the chunks by decreasing estimated cost (ties: lower index first), so that a
+// dynamic schedule ends with the small ones (longest-processing-time first). With fewer items than kMaxChunks every
+// item is its own chunk and the costs grow along the rows (row i pairs with j <= i), so the plain order 0, 1, ...
+// would hand out the largest chunks last and leave the team waiting on them (Q49: 16-thread efficiency of
+// coulomb_3c_hessian 66 % on heptane). The order decides only which thread runs a chunk and when; slots and
+// finish() are indexed by the chunk, so results are the same bits in either order.
 // Memory: nchunk upper triangles of 3 natom (3 natom + 1) / 2 doubles, nchunk <= kMaxChunks and capped so that
 // they stay below kBudgetDoubles (natom > ~400 means fewer than 128 chunks, hence less parallelism).
 // Several matrices (nmat > 1, e.g. one per multipole component): each chunk holds nmat upper triangles,
@@ -109,12 +116,20 @@ class HessianAccumulator {
           bounds_[k++] = i + 1;
       }
       buf_.reset(new double[nchunk * nmat_ * tri_]);  // zeroed per chunk by slot() (first touch by the working thread)
+      std::vector<double> ccost(nchunk, 0.0);
+      for (std::size_t k = 0; k < nchunk; ++k)
+        for (std::size_t i = bounds_[k]; i < bounds_[k + 1]; ++i) ccost[k] += cost[i];
+      order_.resize(nchunk);
+      for (std::size_t k = 0; k < nchunk; ++k) order_[k] = k;
+      std::stable_sort(order_.begin(), order_.end(), [&](std::size_t a, std::size_t b) { return ccost[a] > ccost[b]; });
     }
   }
 
   std::size_t nchunk() const noexcept { return bounds_.size() - 1; }
   std::size_t begin(std::size_t k) const noexcept { return bounds_[k]; }
   std::size_t end(std::size_t k) const noexcept { return bounds_[k + 1]; }
+  /// The chunk to hand out t-th (t < nchunk()): largest estimated cost first (see "Hand-out order").
+  std::size_t chunk(std::size_t t) const noexcept { return order_[t]; }
 
   /// Upper-triangle buffer(s) of chunk k, zeroed by this call (call it once per chunk, before adding).
   double* slot(std::size_t k) noexcept {
@@ -166,6 +181,7 @@ class HessianAccumulator {
   std::size_t n_, tri_, nmat_;
   std::vector<std::size_t> row_;
   std::vector<std::size_t> bounds_;
+  std::vector<std::size_t> order_;  // hand-out order of the chunks
   std::unique_ptr<double[]> buf_;
 };
 

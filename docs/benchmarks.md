@@ -3687,3 +3687,19 @@ points, `contract_point_potential` at 1 thread, screening off, best of 60, 10 in
 `scratch/w52-q24/r29d1/q44/s44-*`): d (25 x 35): q38 1.132 x a442c42, now 1.018 [1.016, 1.020] x a442c42, 0.897 [0.894,
 0.900] x q38 (0.909 -> 0.817 ms against 0.803 ms for a442c42); p (9 x 10): 0.935 x a442c42, 0.996 [0.994, 0.999] x q38. Output
 bits identical to q38 (R29 `acc` dump, 909 MB, `cmp`). The case is `pointpot contract two d shells, 1 primitive` in the bench.
+
+
+## AKL005 / AKL006 / AKL003G, 2026-12-26 / 29: RI Hessian chunks largest first (W52 Q49, backlog row 46)
+
+`ab.sh` (504beb3 + the same bench commit / new, suite scf, filter hess3c, n 10, shared node AKL005,
+`bench/20261226-083909-q49-hess3c`; new / old [95 %]): 8 faster, 0 slower, 8 no difference.
+
+| case | 1 t | 8 t | 16 t |
+|---|---|---|---|
+| rik loop heptane (DUSK's RI-K Hessian loop; 29 pairs at 1 t, 435 at 16 t) | 0.995 [0.982, 1.008] | - | 0.862 [0.766, 0.970] |
+| `coulomb_3c_hessian` decane | 0.994 [0.987, 1.001] | 0.960 [0.935, 0.985] | 0.950 [0.847, 1.066] |
+| `coulomb_3c_hessian` eicosane | 0.998 [0.990, 1.007] | 0.988 [0.955, 1.022] | 0.997 [0.899, 1.106] |
+| `coulomb_3c_hessian_lowrank` (H2O)6, nocc 1 / 2 / 3 / 5 / 10 | - | 0.920 / 0.922 / 0.928 / 0.907 / 0.899 (all intervals below 1) | - |
+
+Unmodified DUSK, RI-JK analytic Hessian of heptane (B3LYP/def2-SVP, 16 threads, 3 alternating rounds, AKL006): median
+74.4 -> 71.7 s, energy and Hessian identical.

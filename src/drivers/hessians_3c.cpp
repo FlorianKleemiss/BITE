@@ -180,7 +180,8 @@ void coulomb_3c_hessian_impl(const Basis& orb, const Basis& aux, const double* D
   drv::HessianAccumulator acc(natom, cost);
   std::vector<detail::Hess3cCount> cnt(count ? acc.nchunk() : 0);
   if (acc.nchunk() > 0 && nx > 0) {
-    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t ck, drv::ThreadState& st) {
+    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t t, drv::ThreadState& st) {
+      const size_t ck = acc.chunk(t);  // largest estimated chunk first (hessian_accum.hpp)
       double* slot = acc.slot(ck);
       detail::Hess3cCount* cc = count ? &cnt[ck] : nullptr;
       for (size_t i = acc.begin(ck); i < acc.end(ck); ++i) {
