@@ -555,7 +555,7 @@ $$W_k[h][r_Y] = (-1)^{|h|}\sum_{l}\sum_{h'}\tilde R_{kl}[h + h']\,E_Y[l][h'][r_Y
 
 with $\tilde R_{kl}$ the $R$ table of quartet $(k,l)$ scaled by $2\pi^{5/2}/(p_kq_l\sqrt{p_k+q_l})$. $R$ is evaluated at $\mathbf P_Y - \mathbf P_X$; then $R_{h+h'}(\mathbf P_Y - \mathbf P_X) = (-1)^{|h|+|h'|}R_{h+h'}(\mathbf P_X - \mathbf P_Y)$, so the ket sign reduces to $(-1)^{|h|}$ on the outer index for either orientation. The inner pair is contracted over $l$ inside $W_k$ before the outer $E$ product. That product therefore runs once per outer primitive pair, not once per quartet. Both $E$ matrices are already contracted and spherical.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 800–805
+Source: `src/integrals/coulomb_4c.cpp` lines 833–838
 ```cpp
   auto cost = [](const ShellPairData& X, const ShellPairData& Y) {
     const double nX = X.nprim, nY = Y.nprim, hX = X.nherm, hY = Y.nherm;
@@ -567,7 +567,7 @@ Source: `src/integrals/coulomb_4c.cpp` lines 800–805
 
 The orientation is the one with the smaller flop model: inner product $n_Xn_Yh_Xh_Y(n_{rY}+2)$ plus outer product $n_Xh_Xn_{rX}n_{rY}$.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 988–1109
+Source: `src/integrals/coulomb_4c.cpp` lines 1022–1143
 ```cpp
         if (ys1) {
           for (int h = 0; h < nhX; ++h) {
@@ -664,7 +664,7 @@ The scaled variant (`hermite_scaled_batch.cpp`) multiplies the per-lane scale in
 
 The lane set-up (`lane_tables`, lines 399–412) is itself vectorised over the auxiliary slots: $\alpha = pq/(p+q)$, $\mathbf{PC} = \mathbf P_k - \mathbf C_s$ and the scale for $W$ slots per instruction. $R$ then comes from `hermite_r_batch_scaled` ($\omega = 0$) or `hermite_r_batch` plus scaling ($\omega \ne 0$).
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 517–525
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 548–556
 ```cpp
       for (int h = 0; h < nhb; ++h) {
         const double* __restrict r = Rs + sz(idx[h]) * ldrs + roff;
@@ -679,7 +679,7 @@ Source: `src/integrals/coulomb_3c_batch.cpp` lines 517–525
 
 The ket step's inner loop runs over the $n_I$ shells of the chunk (contiguous in the reduced $R$ rows).
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 1646–1656
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 1703–1713
 ```cpp
     while (i < e) {
       int nI = 0, S = 0;
@@ -727,7 +727,7 @@ $$W_k[h][r] = (-1)^{|h|}\sum_{l\ge k}\sum_{h'}w_{kl}\tilde R_{kl}[h+h']\,E[l][h'
 
 The second (outer) product of the full block becomes an elementwise product. No primitive-quartet screening is applied.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 561–584
+Source: `src/integrals/coulomb_4c.cpp` lines 562–585
 ```cpp
     for (int k = k0; k < k1; ++k) {
       const double pk = ab.p[k], xk = ab.Px[k], yk = ab.Py[k], zk = ab.Pz[k];
@@ -1549,7 +1549,7 @@ $$ w(s) = (K_s + 0.5\, n^{\mathrm{contr}}_s)\cdot 1.7^{\,l_s}, $$
 
 with $K_s$ primitives and $n^{\mathrm{contr}}_s$ contractions. The estimated cost of a pair, triple or quartet is the product of its shells' weights. A screened block (only zero-filled) costs $10^{-3}$ of its full cost in the tensor drivers and $10^{-2}$ in `build_jk`.
 
-Source: `src/drivers/parallel.hpp` lines 396–403
+Source: `src/drivers/parallel.hpp` lines 406–413
 ```cpp
 /// Relative cost weight of a shell for task planning: the cost of a shell tuple (pair, triple, quartet) is
 /// estimated as the product of its shells' weights. Fitted to measured times of the Hermite kernels (one
@@ -1571,7 +1571,7 @@ The RI Hessian drivers (`coulomb_2c_hessian`, `coulomb_3c_hessian`, their `_gene
 
 Tasks are handed out by one atomic counter inside an OpenMP `parallel` region; there is no `omp for` and no OpenMP `schedule` clause:
 
-Source: `src/drivers/parallel.hpp` lines 559–576
+Source: `src/drivers/parallel.hpp` lines 572–589
 ```cpp
   auto work = [&]() {
     try {
@@ -1642,7 +1642,7 @@ The one exception is the factorisation of the fitting metric in `DensityFitter` 
 
 **Code.** `kernel::Workspace` (`src/integrals/workspace.hpp`) is a stack arena: 64-byte aligned allocations rounded to 8 doubles, blocks grown by doubling (at least 128 KiB), merged into one block when the arena is released completely, so that after warm-up no heap allocation happens. A `ThreadState` holds two workspaces and some vectors. One `ThreadState` per OS thread is kept between calls:
 
-Source: `src/drivers/parallel.hpp` lines 158–188
+Source: `src/drivers/parallel.hpp` lines 173–205
 ```cpp
   explicit StateLease(ProbeRecord* probe) : probe_(probe) {
     StateSlot& s = state_slot();
@@ -1670,7 +1670,7 @@ Source: `src/drivers/parallel.hpp` lines 158–188
 
 The slot is `thread_local`; the `busy` flag lends the state to one `parallel_tasks` call at a time (a nested call on the same thread gets a fresh state). After a call, a state holding more than `kKeepDoubles` $= 2^{23}$ doubles (64 MiB) is freed. All slots are registered in a process-wide list so that `release_memory()` can free the states of all threads; it takes the same `busy` flag atomically and skips states in use.
 
-Scratch estimate and cap (issue #44, `src/drivers/workspace.cpp`). `bite::workspace_bytes` installs a thread-local `ProbeRecord` and runs the entry point on one thread for an envelope basis (per l the shell with the most primitives and the one with the most contractions, on two centres); every `StateLease` of the probe uses the probe's own state and records its high-water marks (`ThreadState::peak()`: arena peaks plus the largest vector sizes) in its destructor. The parts that grow with `nbf`, `naux` or `nmo` (point-potential row buffers, `mo_eri` slabs, the B-tensor transform block, `ao_values` of the real basis) are added by formula; results are cached by a hash of basis and options. A covered entry point with `ExecOptions::workspace_bytes_max` installs a thread-local `WorkspaceBudget` (an enclosing one stays in force): `resolve_threads` then returns at most `cap / need` threads, and `BudgetedState` in `parallel_tasks` replaces a kept state larger than the share, reserves the estimated arena in one block, limits the arena to what the thread's other buffers leave of the share, sizes vectors exactly (`ThreadState::fit`), and checks the share after every task.
+Scratch estimate and cap (issue #44, `src/drivers/workspace.cpp`). `bite::workspace_bytes` installs a thread-local `ProbeRecord` and runs the entry point on one thread for an envelope basis (per l the shell with the most primitives and the one with the most contractions, on two centres 1e-4 bohr apart, all coefficients 1, so that no primitive pair is dropped); every `StateLease` of the probe uses the probe's own state and records its high-water marks (`ThreadState::peak()`: arena peaks plus the largest vector sizes) in its destructor. The parts that grow with `nbf`, `naux` or `nmo` (point-potential row buffers, `mo_eri` slabs, the B-tensor transform block, `ao_values` of the real basis) are added by formula; results are cached by a hash of basis and options. A covered entry point with `ExecOptions::workspace_bytes_max` installs a thread-local `WorkspaceBudget` (an enclosing one stays in force): `resolve_threads` then returns at most `cap / need` threads, and `BudgetedState` in `parallel_tasks` replaces a kept state larger than the share, reserves the estimated need of both arenas (`ws` and `pair_ws`) in one block each, limits each arena to what the thread's other buffers leave of the share, sizes vectors exactly (`ThreadState::fit`), and checks the share after every task.
 
 Estimate and cap of the per-atom derivative drivers, the general Hessians and `multipole_hessian` (W52 Q22). The same
 probe (`ThreadNeed`), plus `ThreadNeed::shared`: doubles the call holds once whatever the thread count (the fixed
@@ -1682,15 +1682,29 @@ buffers; the driver then calls `WorkspaceBudget::reserve(bytes)` and the team is
 the buffer an uncapped call would take, reduced to `min_unit + frac * spare`. Batched: the accumulation window of
 `coulomb_4c_deriv_jk` (chunks fold in order: bit-identical), the 256 MiB pair-data phases of the density form (each
 output element is summed over the pairs in a fixed order: bit-identical) and the blocks and phases of the MO forms
-(rounding level). The probes of the newer workloads add the capacity of `pair_ws` (it is neither reserved nor limited
-under a cap: one minimum block of 128 KiB on top of the arena) and list one charge per listed atom (the charge-group
-buffers grow with them); `coulomb_4c_deriv_jk` is probed on a four-centre envelope (`envelope_basis(b, 4)`) because a
+(rounding level). A probe records the peaks of `ws`, of `pair_ws` and of everything else a thread holds separately,
+and probes are combined and extended part by part (`tmax`, `grown`): both arenas are reserved at their estimate, so
+the largest total of several drivers would not cover the largest of each part. The `NuclearDerivAtoms` probe has one charge group per listed atom; `coulomb_4c_deriv_jk` is probed on a four-centre envelope (`envelope_basis(b, 4)`) because a
 quartet on four atoms uses the three-centre kernel set. Every `ThreadState` vector of these drivers is sized with
 `ThreadState::fit` / `fit_zero` (exact capacity under a limit, plain `resize` / `assign` without).
 The shell-pair data that `coulomb_4c_deriv_jk` holds for the whole call are in `shared`: `deriv_pair_doubles` builds one
 `DerivPair` per shell class combination (l, primitives, contractions), reads its arena peak and multiplies by the
-number of pairs of the combination. The probes use at most two densities (and ranks up to 11 for the low-rank Hessian);
-the need is taken linear beyond (`per_dens`). All arithmetic on `natoms` / `ndens` saturates, and
+number of pairs of the combination. Some kernels choose
+their layout by cost or by a budget (`coulomb_4c`: which pair is the outer one; `contract_coulomb_4c_hess`: the roles per
+block; the 3c batches: lanes per batch), so their size does not grow with the primitives; in a probe they note the bound
+over all layouts of at most their primitives (`Workspace::note`). The primitive-screening lists of `coulomb_4c` are
+allocated whether or not they are used, so no size depends on exponents or coefficients. The point-potential drivers add
+a bound over the shell classes of the real basis (`point_potential_pair_need`: buffers of partly kept blocks, and for
+`PointPotentialGrid` the pair data that the plan does not hold). Counts of the call (listed atoms $U$,
+densities or vectors, point charges) enter by an upper bound, not by extrapolation. Buffer $i$ of a thread has
+$b_i(n, s)$ doubles for the counts $n$ and the shell tuple $s$; with small counts $n_0$ of the probe,
+$\max_s \sum_i b_i(n, s) \le \max_s \sum_i b_i(n_0, s) + \sum_i \max_s [b_i(n, s) - b_i(n_0, s)]$. The driver is probed at
+$n_0$ (at most two listed atoms, one density, 64 charges) and `grown` adds the growth of every count-dependent buffer from its
+size formula at the largest shells (a line through two probes is no bound: the maximum over $s$ is convex in $n$). The probe
+lists the atoms of the envelope, so that every pair on two atoms takes the A and C derivatives of every auxiliary shell;
+the two-index form is probed on the envelope of the auxiliary basis for the same reason. `coulomb_4c_deriv_jk` has no
+per-thread buffer that grows with a count; the low-rank Hessian is probed at the rank itself up to
+`kLowRankFusedMaxRank`, above that only four rows of coefficients (`4 rank` doubles) depend on the rank. All arithmetic on `natoms` / `ndens` saturates, and
 `workspace_bytes` throws `std::length_error` (C: `BITE_ERR_INVALID_ARGUMENT`) if the estimate does not fit; an `order`
 outside 0..4 is `std::invalid_argument`.
 
@@ -1779,7 +1793,7 @@ Source: `src/drivers/contracted_3c.cpp` lines 372–386
 
 The Hermite density itself:
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 1666–1686
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 1723–1743
 ```cpp
 void hermite_density(const ShellPairData& ab, std::size_t nd, const double* Dp, std::size_t ldh, double* Dh) {
   BITE_ISA_TRY_AVX2(hermite_density(ab, nd, Dp, ldh, Dh));
@@ -1808,7 +1822,7 @@ $E$ is stored as `E[k*nherm + h][row]` with padded rows, so each $(k,h)$ is a do
 
 The potential side, coefficient folding into the ket (inside `jpot_chunk`):
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 1385–1395
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 1416–1426
 ```cpp
     const double* fv = cx.fold ? cx.fold + d * cx.ldf : nullptr;
     for (int gi = 0; gi < ng; ++gi) {

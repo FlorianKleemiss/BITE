@@ -248,6 +248,13 @@ Additions:
   `bite_workspace_bytes_atoms` / `bite_workload_atoms` (new). `workspace_bytes` counts a fixed per-call part once
   (the Hessian chunk accumulators, the multipole slots, one batch unit). With `workspace_bytes_max` = 0 nothing
   changes (bytes and speed); with a cap the listed drivers run on fewer threads or throw `workspace_limit_error`.
+- `workspace_bytes` returns other values (R14; signatures, uncapped results and speed unchanged). It now counts the second
+  thread arena, the bounds of kernels that choose their layout, and for the per-atom drivers an upper bound in the listed
+  atoms, densities and charges, so a call capped at the estimate runs. The value is usually larger, for some workloads
+  smaller: do not store estimates or hard-code caps, ask again. A cap taken from an older version may give fewer threads
+  or `workspace_limit_error`. `pnucp_deriv_atoms` / `pnucp_gradient` with more point charges than atoms in `orb`
+  (external charges): pass `args.ndens` = number of charges (C: `ndens` of `bite_workspace_bytes_atoms`), 64 bytes per
+  charge and thread; otherwise the cap can be too small and the call throws.
 - Per-thread scratch: an estimate and a cap (issue #44; docs/guide.md, section 11.2). `ExecOptions::workspace_bytes_max`
   (C: `bite_set_workspace_bytes_max` / `bite_get_workspace_bytes_max`) caps the scratch every thread of a call holds,
   summed over the team; 0, the default, is no cap and changes nothing. With a cap the covered drivers (`build_jk`,

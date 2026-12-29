@@ -296,7 +296,8 @@ void coulomb_4c_ssss(const ShellPairData& ab, const ShellPairData& cd, double om
   const std::size_t nPQ = sz(nP) * sz(nQ);
   const std::size_t nn = r8(nPQ);
   Workspace::Scope scope(ws);
-  double* base = ws.alloc(3 * nn + r8(sz(ncd)) + (scr ? nn + r8((sz(nP) + nPQ + 1) / 2) : 0));
+  // with the screening lists even if not needed: the size must depend on the shell classes only (bite::workspace_bytes)
+  double* base = ws.alloc(3 * nn + r8(sz(ncd)) + nn + r8((sz(nP) + nPQ + 1) / 2));
   double* T = base;
   double* F = T + nn;
   double* F0 = F + nn;
@@ -651,8 +652,9 @@ void coulomb_4c_small(const ShellPairData& X, const ShellPairData& Y, bool x_is_
   const bool scr = screening_needed(X, Y, thr);
   const bool dt = !ys1 && !x_is_ab;
   const std::size_t ldr = r8(nXY);
-  const std::size_t n_int = r8((sz(nX) + (scr ? nXY : 0) + nXY + 1) / 2);
-  const std::size_t n_est = scr ? r8(nXY) : 0;
+  // n_int, n_est: also if !scr, so that the size depends on the shell classes only (bite::workspace_bytes)
+  const std::size_t n_int = r8((sz(nX) + 2 * nXY + 1) / 2);
+  const std::size_t n_est = r8(nXY);
   const std::size_t n_lane = 5 * ldr, n_Rb = sz(nR) * ldr;
   const std::size_t n_scr =
       r8(std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, nXY)));
@@ -778,6 +780,35 @@ void coulomb_4c_small(const ShellPairData& X, const ShellPairData& Y, bool x_is_
   }
 }
 
+// Upper bound (doubles) of the block that coulomb_4c_core or coulomb_4c_small takes with X as the outer pair, for X and Y
+// of at most these primitive counts (every term of coulomb_4c_core's sizes grows with nX and nY; the lean driver takes no
+// more). Which pair is the outer one depends on the primitive counts, so the largest pairs do not bound the smaller
+// ones by themselves: a probe notes both orientations.
+BITE_WS_NOINLINE std::size_t core_doubles(const ShellPairData& X, const ShellPairData& Y) {
+  const std::size_t nX = sz(X.nprim), nY = sz(Y.nprim), nhX = sz(X.nherm), nhY = sz(Y.nherm), nXY = nX * nY;
+  const std::size_t nrX = sz(X.nrows), nrXp = sz(X.nrows_pad), nrY = sz(Y.nrows), nrYp = sz(Y.nrows_pad);
+  const int L = X.L + Y.L;
+  const std::size_t nR = sz(md::nherm(L));
+  const bool ys1 = nhY == 1 && nrY == 1;
+  const std::size_t wblk = nhX * (ys1 ? 1 : nrYp);
+  const std::size_t maxlanes = std::min(std::max(sz(kLaneCap.v[L]), nY), nXY);
+  const std::size_t maxmem = std::max<std::size_t>(1, std::min(std::min(maxlanes, nX), 65536 / wblk));
+  const std::size_t ldr = r8(maxlanes);
+  std::size_t n = r8((nX + 2 * nXY + maxlanes + 3 * maxmem + 1) / 2) + r8(maxmem * (sizeof(Seg) / sizeof(double))) +
+                  r8(nXY) + 5 * ldr + nR * ldr + r8(maxmem * wblk) + r8(std::max(nrX * nrYp, nrY * nrXp)) +
+                  r8(std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, maxlanes)));
+  if (!ys1 && nhX * nhY >= 700) {  // the gathered T block and, for a general contraction, V
+    constexpr std::size_t kTBudget = 16384;
+    std::size_t HB = nhX;
+    if (nhX * nhY > kTBudget) HB = std::min(nhX, std::max<std::size_t>(4, (kTBudget / nhY) & ~std::size_t{3}));
+    const std::size_t cs = std::min(nY, std::max<std::size_t>(1, kTBudget / (HB * nhY)));
+    n += r8(HB * cs * nhY) + r8(cs * (sizeof(Seg) / sizeof(double)));
+    if (Y.Eu != nullptr) n += r8(HB * sz(Y.nfp));
+  }
+  if (X.Eu != nullptr) n += r8(sz(X.nfa) * sz(X.nfb) * nrYp);
+  return n;
+}
+
 // ncomp2 > 0: both pairs component-expanded (ncomp bra components, ncomp2 ket components; reduce_deriv_block2)
 // oscale: factor of the plain block output (weights == nullptr), applied when the block is written out
 void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double omega, double thr, Workspace& ws,
@@ -797,6 +828,8 @@ void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double om
       for (std::size_t e = 0; e < out_size; ++e) out[e] *= oscale;
     return;
   }
+
+  if (ws.tracking()) [[unlikely]] ws.note(std::max(core_doubles(ab, cd), core_doubles(cd, ab)));
 
   // ---- orientation: flops of the inner product (all quartets) + outer product -----------------------
   auto cost = [](const ShellPairData& X, const ShellPairData& Y) {
@@ -844,9 +877,10 @@ void coulomb_4c_core(const ShellPairData& ab, const ShellPairData& cd, double om
   const std::size_t ldr = r8(sz(maxlanes));
   const std::size_t nXY = sz(nX) * sz(nY);
   const bool scr = screening_needed(X, Y, thr);
-  const std::size_t n_int = r8((sz(nX) + (scr ? nXY : 0) + sz(maxlanes) + 3 * sz(maxmem) + 1) / 2);
+  // n_int, n_est: also if !scr, so that the size depends on the shell classes only (bite::workspace_bytes)
+  const std::size_t n_int = r8((sz(nX) + nXY + sz(maxlanes) + 3 * sz(maxmem) + 1) / 2);
   const std::size_t n_seg = r8(sz(maxmem) * (sizeof(Seg) / sizeof(double)));
-  const std::size_t n_est = scr ? r8(nXY) : 0;
+  const std::size_t n_est = r8(nXY);
   const std::size_t n_lane = 5 * ldr, n_Rb = sz(nR) * ldr;
   const std::size_t n_scr = r8(std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, sz(maxlanes)))), n_W = r8(sz(maxmem) * wblk);
   const std::size_t n_C = r8(std::max(sz(nrX) * sz(nrYp), sz(nrY) * sz(nrXp)));

@@ -342,7 +342,8 @@ enum class Workload : int {
   MoEri = 8,                ///< mo_eri and mo_eri_half with args.nmo = {nmo1, nmo2, nmo3, nmo4}
   // 9 is the C-only B_TENSOR_Q_SLICE (BITE_WORKLOAD_B_TENSOR_Q_SLICE)
   NuclearDerivAtoms = 10,   ///< nuclear_deriv_atoms, multipole_deriv_atoms (args.order), pnucp_deriv_atoms, pnucp_gradient
-                            ///< (args.natoms listed atoms)
+                            ///< (args.natoms listed atoms; the pnucp ones with more point charges than atoms in orb:
+                            ///< args.ndens = number of charges)
   CoulombDerivAtoms = 11,   ///< coulomb_3c_deriv_atoms_density / _coefficients (args.aux, args.ndens densities or vectors,
                             ///< args.natoms); without args.aux: coulomb_2c_deriv_atoms of orb as auxiliary basis
   CoulombDerivAtomsMo = 12, ///< coulomb_3c_deriv_atoms_mo / _half (args.aux, args.natoms, args.nmo = {nmo1, nmo2}; _half:

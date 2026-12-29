@@ -117,9 +117,8 @@ struct PairInfo {
 constexpr int kTgemmCols = 8;
 constexpr int kTgemmVecs = kTgemmCols / simd::width;
 constexpr int kTgemmRows = simd::width >= 4 ? 6 : simd::width == 2 ? 3 : 1;  // 12 (24, 8) accumulators
-constexpr int kTgemmMaxK = 256;
-constexpr size_t kTgemmMaxWork = 1024;
-static_assert(drv::kPointPotentialGridPad >= 8 * size_t{kTgemmMaxK});  // the estimate covers grid_fill
+constexpr int kTgemmMaxK = static_cast<int>(drv::kPointPotentialSmallK);
+constexpr size_t kTgemmMaxWork = drv::kPointPotentialSmallWork;
 template <int RB>
 BITE_SIMD_INLINE void tgemm_tile(int K, const double* E, size_t lde, const double* V, size_t ldv, double* C,
                                  size_t ldc) noexcept {
@@ -514,6 +513,8 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
         if (d.nprim == 0) return;
         const size_t oa = S.v[p.i].offset, ob = S.v[p.j].offset, da = S.dim[p.i], db = S.dim[p.j];
         const bool diag = p.i == p.j;
+        // ThreadState::fit_zero written out: clang -O2 leaves it a weak symbol of the AVX2 copy (tests/isa_dispatch_objs.sh)
+        if (st.limit != 0 && st.tmp.capacity() < sz(d.nrows)) st.tmp.reserve(sz(d.nrows));
         st.tmp.assign(sz(d.nrows), 0.0);
         for (size_t x = 0; x < da; ++x)
           for (size_t y = 0; y < (diag ? x + 1 : db); ++y) {
@@ -1647,6 +1648,7 @@ void grid_count(const PointPotentialGrid::Impl& grid, const double* F, const Exe
 // Every entry: At of all points of its block by the calls of run() for a (pair, block) whose points are all kept
 // (hermite_r_point_box per primitive pair into Vt, then tgemm; coordinates by axis, padded with the block's first
 // point to a multiple of 8 as run() pads with its first kept point). Blocks in parallel, entries of a block in order.
+// The allocations are mirrored by point_potential_pair_need (workspace.cpp): keep both in step.
 void grid_fill(PointPotentialGrid::Impl& grid, const ExecOptions& opt) {
   BITE_ISA_TRY_AVX2(grid_fill(grid, opt));
   const Plan& plan = *grid.plan;

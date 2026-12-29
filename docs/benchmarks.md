@@ -3720,5 +3720,5 @@ screening off; grid contractions memcmp-equal to the plan call in every case. Ra
 
 Grid build against plan call at threads 1 / 3 / 16 and 1 / 2 / 12 densities (`scratch/w53-xrev3-fixes/q42.cpp`):
 bit-identical. The longer rows made construction exceed a cap equal to the `workspace_bytes` estimate (one s shell
-pair of 12 or more primitives, plan without stored pair data); the PointPotential estimate now includes 2048 more
-doubles per thread for them.
+pair of 12 or more primitives, plan without stored pair data); the PointPotential estimate
+now has a bound over the shell classes that includes them (R14).

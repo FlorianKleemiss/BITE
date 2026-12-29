@@ -160,7 +160,8 @@ struct Coulomb3cWeights {
   /// block(ish, jsh, buf) must write buf[x][y][P] = Gamma[offset(ish) + x][offset(jsh) + y][P] for every function
   /// x of orbital shell ish, y of jsh and every auxiliary function P: nfunc(ish) nfunc(jsh) aux.nbf() doubles,
   /// row-major (buf is not zeroed). Called once per needed ordered pair, concurrently from several threads for
-  /// different pairs (must be thread-safe); an exception propagates out of coulomb_3c_hessian_general.
+  /// different pairs (must be thread-safe); an exception propagates out of coulomb_3c_hessian_general. The order of the
+  /// calls, and which exception propagates if several calls throw, are unspecified.
   std::function<void(std::size_t ish, std::size_t jsh, double* buf)> block;
   /// false (default, correct for every Gamma): block is called for (ish, jsh) and (jsh, ish), and an off-diagonal
   /// pair block enters as Gamma_mn^P + Gamma_nm^P, as in the dense form. true: an opt-in speed-up (half the block

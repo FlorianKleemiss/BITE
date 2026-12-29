@@ -246,7 +246,8 @@ TEST_CASE("PointPotentialGrid: workspace cap, moved-from grid, empty inputs") {
 }
 
 TEST_CASE("PointPotentialGrid: construction fits the estimate for one contracted s shell and a budgeted plan") {
-  for (int nprim = 10; nprim <= 16; ++nprim) {
+  // the pair data the plan does not hold are built in the thread's workspace beside the Hermite rows
+  for (int nprim = 1; nprim <= 30; ++nprim) for (const bool screen : {true, false}) {
     Shell s;
     s.l = 0;
     for (int k = 0; k < nprim; ++k) {
@@ -257,7 +258,8 @@ TEST_CASE("PointPotentialGrid: construction fits the estimate for one contracted
     const std::size_t npt = 128;
     const Vec pts = spiral(npt);
     const PointPotentialPlan plan(bs, false, {}, 0);  // pair data built in the thread workspace
-    ExecOptions o = opts(1, 1e-14);  // Screening::off(): short by 1664 bytes at 16 primitives, also before W52 Q44
+    ExecOptions o = opts(1, 1e-14);
+    if (!screen) o.screening = Screening::off();  // was short by 1664 bytes at 16 primitives
     release_memory();
     o.workspace_bytes_max = workspace_bytes(Workload::PointPotential, bs, o);
     CHECK_NOTHROW(PointPotentialGrid(plan, npt, pts.data(), kAll, nullptr, o));

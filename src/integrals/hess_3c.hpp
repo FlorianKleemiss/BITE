@@ -12,6 +12,8 @@
 //     A:  2a E^{i+1,j} - i E^{i-1,j}                     B: likewise on j with b
 //     AA: 4a^2 E^{i+2,j} - 2a (2i+1) E^{i,j} + i(i-1) E^{i-2,j}          BB: likewise
 //     AB: 4ab E^{i+1,j+1} - 2a j E^{i+1,j-1} - 2b i E^{i-1,j+1} + ij E^{i-1,j-1}
+// These are the rules for exponents of similar size. Above an exponent ratio of 16 the factors of the tight side are
+// formed from the diffuse centre instead, where nothing cancels (W52 Q47; rules in hess_bra.cpp, fill_tables).
 // A component xy (x != y) is the product of two first-derivative factors; xx uses the second-derivative
 // factor of direction x. Contraction coefficients and cart->sph are folded in as in ShellPairData::E.
 // The ket centre needs no new bra: d/dC is a shift of the Hermite index (minus sign, see deriv_kernels.hpp),

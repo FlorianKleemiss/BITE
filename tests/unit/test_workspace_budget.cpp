@@ -33,9 +33,13 @@
 #include "bite/hessians.hpp"
 #include "bite/point_potential.hpp"
 #include "bite/relativistic.hpp"
+#include "common/capped_drivers.hpp"
 #include "common/contracted.hpp"
 #include "common/molecules.hpp"
 #include "drivers/parallel.hpp"
+#include "integrals/kernels.hpp"
+#include "integrals/deriv_kernels.hpp"
+#include "drivers/contracted_detail.hpp"
 #include "integrals/workspace.hpp"
 
 using namespace bite;
@@ -525,6 +529,214 @@ TEST_CASE("workspace_bytes_max: after uncapped calls, a cap of exactly the estim
   }
 }
 
+TEST_CASE("workspace_bytes_max: every driver runs at exactly the estimate on random bases, threads 1, 3 and 16") {
+  // R14 F5: pair_ws was neither reserved nor limited under a cap and grew by doubling, so what a thread held depended
+  // on the order in which it met the shell pairs; calls capped at workspace_bytes() threw workspace_limit_error on bases
+  // with many primitives and contractions. The estimate also took the maximum over drivers of the totals, not of the
+  // parts. Caps: the estimate for the team, and for one thread with the whole team asked for.
+  for (std::uint64_t seed : {3, 5, 8, 13, 16, 34}) {
+    const testing::CappedDrivers d(seed);
+    for (const testing::CappedCall& c : d.calls) {
+      ExecOptions o;
+      o.nthreads = 1;
+      if (seed == 5) o.screening = Screening::off();
+      Vec ref(c.nout), out(c.nout);
+      c.run(ref.data(), o);
+      for (int nt : {1, 3, 16})
+        for (int nest : {nt, 1}) {
+          const std::string what = "seed " + std::to_string(seed) + " " + c.name + " nt=" + std::to_string(nt) +
+                                   " estimate for " + std::to_string(nest);
+          CAPTURE(what);
+          ExecOptions oc = o;
+          oc.nthreads = nest;
+          oc.workspace_bytes_max = workspace_bytes(c.w, *c.basis, oc, c.args);
+          oc.nthreads = nt;
+          CHECK_NOTHROW(c.run(out.data(), oc));
+          CHECK(same(ref, out));
+          CHECK(kept_latest().sum <= oc.workspace_bytes_max);
+        }
+    }
+  }
+}
+
+TEST_CASE("workspace_bytes_max: many atoms, densities, charges and ranks run at exactly the estimate (grown probes)") {
+  // Counts beyond those of the probes. HS-CH2-CH2-OH with the sulfur last: the largest auxiliary shells sit on an atom that
+  // the short lists below leave out.
+  using testing::detail::atom_ang;
+  const std::vector<Atom> at{atom_ang(1, -0.9, 0.55, 0), atom_ang(8, 0, 0, 0), atom_ang(6, 1.26, 0.87, 0),
+                             atom_ang(1, 1.26, 1.47, 0.89), atom_ang(1, 1.26, 1.47, -0.89), atom_ang(6, 2.52, 0, 0),
+                             atom_ang(1, 2.52, -0.6, 0.89), atom_ang(1, 2.52, -0.6, -0.89), atom_ang(1, 4.9, 0.4, 0.1),
+                             atom_ang(16, 3.98, 1.0, 0)};
+  const Basis orb = testing::load_basis(at, "def2-svp"), aux = testing::load_basis(at, "def2-universal-jkfit");
+  const std::size_t n = orb.nbf(), m = aux.nbf(), na = at.size();
+  const auto fill = [](std::size_t len) {
+    Vec v(len);
+    for (std::size_t i = 0; i < len; ++i) v[i] = 0.02 * static_cast<double>((i * 7) % 13) - 0.11;
+    return v;
+  };
+  const Vec D = fill(n * n), c = fill(45 * m), A = fill(64 * n), C = fill(64 * m);
+  std::vector<int> all, light{0}, qa;
+  std::vector<PointCharge> q;
+  for (std::size_t k = 0; k < na; ++k) {
+    all.push_back(static_cast<int>(k));
+    qa.push_back(static_cast<int>(k));
+    q.push_back({static_cast<double>(at[k].Z), at[k].position});
+  }
+  for (int k = 0; k < 150; ++k) {  // fixed charges
+    qa.push_back(-1);
+    q.push_back({0.1, {3.0 * (k % 10), 6.0 + (k / 10) % 5, 5.0 + k / 50}});
+  }
+  struct Call {
+    std::string name;
+    Workload w;
+    const Basis* b;
+    WorkspaceArgs a;
+    std::size_t nout;
+    std::function<void(double*, const ExecOptions&)> run;
+  };
+  std::vector<Call> calls;
+  for (const std::vector<int>* list : {&light, &all}) {
+    const std::size_t U = list->size();
+    WorkspaceArgs a, ax;
+    a.natoms = ax.natoms = U;
+    ax.aux = &aux;
+    for (std::size_t nd : {std::size_t{1}, std::size_t{45}}) {
+      a.ndens = ax.ndens = nd;
+      const std::string s = " U" + std::to_string(U) + " nd" + std::to_string(nd);
+      calls.push_back({"2c" + s, Workload::CoulombDerivAtoms, &aux, a, nd * U * 3 * m,
+                       [&, list, nd](double* o, const ExecOptions& x) { coulomb_2c_deriv_atoms(aux, nd, c.data(), *list, o, x); }});
+      calls.push_back({"3c coefficients" + s, Workload::CoulombDerivAtoms, &orb, ax, nd * U * 3 * n * n, [&, list, nd](double* o, const ExecOptions& x) {
+                         coulomb_3c_deriv_atoms_coefficients(orb, aux, nd, c.data(), *list, o, x);
+                       }});
+    }
+    a.ndens = q.size();
+    calls.push_back({"pnucp" + std::to_string(U), Workload::NuclearDerivAtoms, &orb, a, U * 3 * n * n,
+                     [&, list](double* o, const ExecOptions& x) { pnucp_deriv_atoms(orb, q, qa, *list, o, x); }});
+  }
+  WorkspaceArgs a;
+  a.natoms = na;
+  a.ndens = q.size();
+  calls.push_back({"pnucp_gradient", Workload::NuclearDerivAtoms, &orb, a, 3 * na, [&](double* o, const ExecOptions& x) {
+                     pnucp_gradient(orb, q, D.data(), qa, static_cast<int>(na), o, x);
+                   }});
+  a.aux = &aux;
+  a.ndens = 64;
+  calls.push_back({"lowrank 64", Workload::HessianGeneral, &orb, a, 9 * na * na, [&](double* o, const ExecOptions& x) {
+                     coulomb_3c_hessian_lowrank(orb, aux, A.data(), A.data(), C.data(), 64, static_cast<int>(na), o, x);
+                   }});
+  for (const Call& k : calls) {
+    CAPTURE(k.name);
+    ExecOptions o;
+    o.nthreads = 1;
+    Vec ref(k.nout), out(k.nout);
+    k.run(ref.data(), o);
+    for (int nt : {3}) {
+      ExecOptions oc = o;
+      oc.nthreads = nt;
+      oc.workspace_bytes_max = workspace_bytes(k.w, *k.b, oc, k.a);
+      CHECK_NOTHROW(k.run(out.data(), oc));
+      CHECK(same(ref, out));
+      CHECK(kept_latest().sum <= oc.workspace_bytes_max);
+    }
+  }
+}
+
+namespace {
+Shell even_shell(int l, int nprim, int ncontr, int atom) {
+  Shell x;
+  x.l = l;
+  x.ncontr = ncontr;
+  x.atom = atom;
+  x.center = {1e-4 * atom, 2e-4 * atom * atom, 0.0};
+  for (int p = 0; p < nprim; ++p) x.exponents.push_back(0.5 * std::pow(2.1, p));
+  x.coefficients.assign(static_cast<std::size_t>(nprim * ncontr), 1.0);
+  return x;
+}
+}  // namespace
+
+TEST_CASE("workspace estimate: the probed peak of the largest pairs bounds pairs of fewer primitives (4c derivatives)") {
+  // coulomb_4c takes the bra or the ket as the outer pair, by cost: (d d|d d) of 2 2 1 2 primitives held 37114 doubles
+  // more than of 2 2 2 2
+  for (int la : {0, 1, 2})
+    for (int lc : {1, 2})
+      for (unsigned mask : {1u, 4u, 3u, 12u, 7u}) {
+        std::size_t top = 0;
+        for (int bits = 15; bits >= 0; --bits) {  // 15: all shells with 3 primitives, the probe; then fewer
+          std::vector<Shell> v;
+          const int l[4] = {la, 2, lc, 2};
+          for (int i = 0; i < 4; ++i) v.push_back(even_shell(l[i], (bits >> i) & 1 ? 3 : 1, 2, i));
+          const Basis b(v, Angular::Spherical);
+          const drv::ctr::Shells O(b);
+          kernel::Workspace w0, w;
+          const unsigned need = kernel::kPairNeedA | kernel::kPairNeedB;
+          const auto P = kernel::make_deriv_pair(O.v[0], O.v[1], O.ang, need, w0);
+          const auto Q = kernel::make_deriv_pair(O.v[2], O.v[3], O.ang, need, w0);
+          Vec out(9 * O.dim[0] * O.dim[1] * O.dim[2] * O.dim[3]);
+          if (bits == 15) {
+            w.set_tracking(true);
+          } else {
+            w.set_limit(top);
+            w.reserve(top);
+          }
+          CAPTURE(la);
+          CAPTURE(lc);
+          CAPTURE(mask);
+          CAPTURE(bits);
+          CHECK_NOTHROW(kernel::coulomb_4c_deriv(P, Q, 0.0, mask, w, out.data()));
+          if (bits == 15) top = w.peak();
+        }
+      }
+}
+
+TEST_CASE("workspace estimate: the probed peak of the largest pair bounds every batch of auxiliary shells (3c)") {
+  // batches are filled up to a lane budget, so the largest one depends on the pair's primitives and on the selection
+  for (int l : {0, 1, 3})
+    for (int lc : {0, 1, 2, 4}) {
+      std::vector<Shell> as;
+      for (int i = 0; i < 150; ++i) as.push_back(even_shell(lc, 1 + (i * 7) % 4, 1, i));
+      const Basis ax(as, Angular::Spherical);
+      const drv::ctr::Shells X(ax);
+      kernel::Workspace wa;
+      std::vector<kernel::ShellPairData> one;
+      for (std::size_t i = 0; i < X.size(); ++i) one.push_back(kernel::make_one_centre_data(X.v[i], X.ang, wa));
+      std::size_t top[2] = {0, 0};
+      for (int np = 6; np >= 1; --np)
+        for (int mode : {0, 1}) {
+          const Basis b({even_shell(l, np, 1, 0), even_shell(1, np, 1, 1)}, Angular::Spherical);
+          const drv::ctr::Shells O(b);
+          kernel::Workspace w0, w;
+          const auto P = kernel::make_shell_pair_data(O.v[0], O.v[1], O.ang, w0);
+          std::vector<const kernel::ShellPairData*> cs;
+          std::vector<std::size_t> off;
+          std::size_t nc = 0;
+          for (std::size_t i = 0; i < one.size(); ++i) {
+            if (np < 6 && i % static_cast<std::size_t>(np + 2) == 0) continue;
+            cs.push_back(&one[i]);
+            off.push_back(nc);
+            nc += X.dim[i];
+          }
+          const std::size_t nr = static_cast<std::size_t>(P.nrows), nh = static_cast<std::size_t>(P.nprim * P.nherm);
+          const Vec dh(nh, 1.0), dp(nr, 1.0);
+          Vec out(nr * nc);
+          if (np == 6) {
+            w.set_tracking(true);
+          } else {
+            w.set_limit(top[mode]);
+            w.reserve(top[mode]);
+          }
+          CAPTURE(l);
+          CAPTURE(lc);
+          CAPTURE(np);
+          CAPTURE(mode);
+          if (mode == 0)
+            CHECK_NOTHROW(kernel::coulomb_3c(P, cs, off.data(), nc, 0.0, w, out.data()));
+          else
+            CHECK_NOTHROW(kernel::coulomb_3c_jdens(P, 1, dh.data(), nh, dp.data(), cs, off.data(), nc, 0.0, w, out.data()));
+          if (np == 6) top[mode] = w.peak();
+        }
+    }
+}
+
 TEST_CASE("workspace_bytes_max: capped calls of different drivers in sequence (process-wide budget ids)") {
   // XREV2_W10 F1: the budget id came from a static counter inside the WorkspaceBudget constructor template, i.e. one
   // counter per driver (per `need` type): the first capped call of every driver got id 1 and kept the thread state of
@@ -846,7 +1058,7 @@ TEST_CASE("workspace_bytes: argument checks of the per-atom workloads (overflow,
     a.order = -3;
     CHECK_THROWS_AS(workspace_bytes(w, s.orb, o, a), std::invalid_argument);
   }
-  // the estimate is linear in ndens beyond the probes (two densities at most are probed)
+  // the estimate grows with ndens
   WorkspaceArgs a;
   a.aux = &s.aux;
   a.natoms = 3;

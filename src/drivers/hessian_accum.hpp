@@ -70,6 +70,7 @@
 
 #include "bite/basis.hpp"
 #include "bite/drivers.hpp"
+#include "core/cpu_features.h"
 #include "drivers/parallel.hpp"
 #include "integrals/deriv_kernels.hpp"
 
@@ -87,6 +88,12 @@ inline constexpr std::size_t kMultipoleTaskTarget = 2048;
 inline constexpr std::size_t kMultipoleSlotBudget = std::size_t{1} << 22;
 
 class HessianAccumulator {
+  /// Larger cost first. A hidden type: the std::stable_sort instantiated with it is not exported.
+  struct BITE_ISA_INTERNAL ByCost {
+    const double* cost;
+    bool operator()(std::size_t a, std::size_t b) const noexcept { return cost[a] > cost[b]; }
+  };
+
  public:
   static constexpr std::size_t kMaxChunks = 128;
   static constexpr std::size_t kBudgetDoubles = std::size_t{1} << 24;  // 128 MiB of chunk buffers at most
@@ -121,7 +128,7 @@ class HessianAccumulator {
         for (std::size_t i = bounds_[k]; i < bounds_[k + 1]; ++i) ccost[k] += cost[i];
       order_.resize(nchunk);
       for (std::size_t k = 0; k < nchunk; ++k) order_[k] = k;
-      std::stable_sort(order_.begin(), order_.end(), [&](std::size_t a, std::size_t b) { return ccost[a] > ccost[b]; });
+      std::stable_sort(order_.begin(), order_.end(), ByCost{ccost.data()});
     }
   }
 

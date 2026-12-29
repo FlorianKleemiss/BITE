@@ -184,7 +184,8 @@ BITE_API int bite_workspace_bytes(int workload, const bite_basis* orb, const bit
  * multipole_hessian, which the cap of bite_set_workspace_bytes_max also covers (docs/guide.md section 11.2). The
  * estimate counts the per-thread scratch for every thread of opts plus the call's fixed buffers once.
  *   NUCLEAR_DERIV_ATOMS   bite_nuclear_deriv_atoms, bite_pnucp_deriv_atoms, bite_pnucp_gradient, bite_multipole_deriv_atoms
- *                         (natoms listed atoms, order = multipole order 0..4)
+ *                         (natoms listed atoms, order = multipole order 0..4; the pnucp ones with more point charges
+ *                         than atoms in orb: ndens = number of charges)
  *   COULOMB_DERIV_ATOMS   bite_coulomb_3c_deriv_atoms_density / _coefficients (aux, ndens densities or vectors, natoms);
  *                         aux NULL: bite_coulomb_2c_deriv_atoms with orb as the auxiliary basis
  *   COULOMB_DERIV_ATOMS_MO  bite_coulomb_3c_deriv_atoms_mo / _half (aux, natoms, nmo = {nmo1, nmo2}; _half: nmo1 = 0)
