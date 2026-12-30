@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -36,15 +37,28 @@
 
 #ifndef BITE_ISA_AVX2_TU
 // the single, baseline instantiation of the angular-table cache (extern template in ecp_kernel.hpp for the AVX2 copy)
-template class std::unordered_map<bite::ecpk::AngKey, std::vector<double>, bite::ecpk::AngKeyHash>;
+template class std::unordered_map<bite::ecpk::AngKey, const double*, bite::ecpk::AngKeyHash>;
 
 namespace bite::ecpk {
-const std::vector<double>& ang_insert(Scratch& s, const AngKey& key, std::vector<double>&& t) {
-  return s.ang.emplace(key, std::move(t)).first->second;
+double* ang_alloc(Scratch& s, std::size_t n) {
+  if (!s.ang_buf) {
+    for (const std::size_t cap : Scratch::kAngSizes) {
+      s.ang_buf.reset(new (std::nothrow) double[cap + 8]);  // not initialised: untouched pages cost nothing
+      if (!s.ang_buf) continue;
+      s.ang_cap = cap;
+      break;
+    }
+    if (!s.ang_buf) throw std::bad_alloc();
+  }
+  if (s.ang_doubles + n > s.ang_cap) return nullptr;
+  double* t = align64(s.ang_buf.get()) + s.ang_doubles;
+  s.ang_doubles += n;
+  return t;
 }
-const std::vector<double>* ang_find(const Scratch& s, const AngKey& key) {
+void ang_insert(Scratch& s, const AngKey& key, const double* t) { s.ang.emplace(key, t); }
+const double* ang_find(const Scratch& s, const AngKey& key) {
   const auto it = s.ang.find(key);
-  return it == s.ang.end() ? nullptr : &it->second;
+  return it == s.ang.end() ? nullptr : it->second;
 }
 }  // namespace bite::ecpk
 #endif
@@ -368,7 +382,6 @@ void project(int lsh, double d, const Frame& F, double r, double alpha, int l, S
 // key and kept in s.ang. Same points and weights as project(); the sums over the points run in SIMD lanes (issue #27),
 // so the result differs from project() by rounding only. The Gauss-Laguerre branch (w = t/x) builds a table of the
 // same layout per call.
-constexpr std::size_t kAngCacheMax = std::size_t{1} << 23;  // doubles (64 MiB per thread); cleared when exceeded
 
 // Table layout for G points, Gp = G rounded up to the SIMD width, nmp = 2l+1 rounded up to even: rows X, Y, w
 // (Gp each), then nmp rows Y_lm and nmp rows |Y_lm| (point g of row m at m * Gp + g). Padding entries are 0.
@@ -378,27 +391,37 @@ constexpr std::size_t pad_points(std::size_t G) {
 }
 constexpr std::size_t pad_even(std::size_t n) { return (n + 1) & ~std::size_t{1}; }
 
-void set_point(double* t, std::size_t Gp, std::size_t nmp, std::size_t g, const Frame& F, int l, double X, double Yv,
-               double w) {
-  double u[3], Y[kMaxLmax * kMaxLmax];
-  for (int k = 0; k < 3; ++k) u[k] = X * F.e1[k] + Yv * F.e2[k] + (1.0 - w) * F.n[k];
-  real_ylm(l, u[0], u[1], u[2], Y);
-  t[g] = X;
-  t[Gp + g] = Yv;
-  t[2 * Gp + g] = w;
-  for (int m = 0; m < 2 * l + 1; ++m) {
-    t[(3 + static_cast<std::size_t>(m)) * Gp + g] = Y[l * l + m];
-    t[(3 + nmp + static_cast<std::size_t>(m)) * Gp + g] = std::abs(Y[l * l + m]);
+BITE_SIMD_INLINE simd::vd vabs(simd::vd x) noexcept {
+  return simd::as_vd(simd::as_vi(x) & simd::set1i(0x7fffffffffffffffLL));
+}
+
+// Rows Y_lm and |Y_lm| of a table from its rows X, Y, w (all Gp lanes), in SIMD lanes.
+inline void fill_ylm(double* t, std::size_t Gp, std::size_t nmp, const Frame& F, int l) {
+  const std::size_t nm = 2 * static_cast<std::size_t>(l) + 1;
+  for (std::size_t g = 0; g < Gp; g += static_cast<std::size_t>(simd::width)) {
+    const simd::vd X = simd::load(t + g), Yv = simd::load(t + Gp + g), w1 = simd::set1(1.0) - simd::load(t + 2 * Gp + g);
+    simd::vd u[3], Yl[kMaxLmax * kMaxLmax];
+    for (int k = 0; k < 3; ++k)
+      u[k] = X * simd::set1(F.e1[k]) + Yv * simd::set1(F.e2[k]) + w1 * simd::set1(F.n[k]);
+    real_ylm_t<simd::vd>(l, u[0], u[1], u[2], Yl);
+    for (std::size_t m = 0; m < nmp; ++m) {
+      const simd::vd y = m < nm ? Yl[static_cast<std::size_t>(l * l) + m] : simd::set1(0.0);
+      simd::store(t + (3 + m) * Gp + g, y);
+      simd::store(t + (3 + nmp + m) * Gp + g, vabs(y));
+    }
   }
 }
 
 static_assert(kNw < Scratch::kAngFastN);
+// the largest table (degree kMaxShellL + kMaxLmax - 1, kNw points in w) fits into the smallest block
+static_assert((3 + 2 * pad_even(2 * kMaxLmax - 1)) * pad_points(static_cast<std::size_t>(kNw) * (kMaxShellL + kMaxLmax)) <=
+              Scratch::kAngSizes[2]);
 #if defined(BITE_ISA_AVX2_TU)
 [[maybe_unused]] constexpr int kAngCopy = 2;  // Scratch::ang_copy of the AVX2 + FMA copy of this file (core/isa.hpp)
 #else
 [[maybe_unused]] constexpr int kAngCopy = 1;
 #endif
-const std::vector<double>& ang_table(Scratch& s, const Frame& F, int l, int D, int n) {
+const double* ang_table(Scratch& s, const Frame& F, int l, int D, int n) {
 #if BITE_ISA_DISPATCH || defined(BITE_ISA_AVX2_TU)
   if (s.ang_copy != kAngCopy) {  // tables of the other kernel copy (other layout): start afresh
     s.ang.clear();
@@ -416,47 +439,52 @@ const std::vector<double>& ang_table(Scratch& s, const Frame& F, int l, int D, i
       slot = &f;
       break;
     }
-  if (slot && slot->t[n]) return *slot->t[n];
-  const auto remember = [&](const std::vector<double>& t) -> const std::vector<double>& {
+  if (slot && slot->t[n]) return slot->t[n];
+  const auto remember = [&](const double* t) {
     if (!slot) {
       slot = &s.ang_fast[s.ang_fast_next++ % Scratch::kAngFastSlots];
       slot->key = key;
       slot->used = true;
       std::fill(std::begin(slot->t), std::end(slot->t), nullptr);
     }
-    slot->t[n] = &t;
+    slot->t[n] = t;
     return t;
   };
   key.nw = n;
-  if (const std::vector<double>* hit = ang_find(s, key)) {
+  if (const double* hit = ang_find(s, key)) {
     key.nw = 0;
-    return remember(*hit);
+    return remember(hit);
   }
   const Tables& T = tables();
   const int np = D + 1;
   const std::size_t Gp = pad_points(static_cast<std::size_t>(n) * np), nmp = pad_even(2 * static_cast<std::size_t>(l) + 1);
-  std::vector<double> t((3 + 2 * nmp) * Gp, 0.0);
-  for (int i = 0; i < n; ++i) {
-    const double w = T.wx[n][static_cast<std::size_t>(i)];
-    const double sq = std::sqrt(std::max(0.0, w * (2.0 - w)));
-    for (int j = 0; j < np; ++j)
-      set_point(t.data(), Gp, nmp, static_cast<std::size_t>(i) * np + j, F, l,
-                sq * T.cph[np][static_cast<std::size_t>(j)], sq * T.sph[np][static_cast<std::size_t>(j)], w);
-  }
-  if (s.ang_doubles + t.size() > kAngCacheMax) {
+  const std::size_t size = (3 + 2 * nmp) * Gp;
+  double* t = ang_alloc(s, size);
+  if (!t) {  // full: start again with an empty block (it holds many tables of the largest size)
     s.ang.clear();
     s.ang_doubles = 0;
     for (Scratch::AngFast& f : s.ang_fast) f.used = false;  // their pointers are gone
     slot = nullptr;
+    t = ang_alloc(s, size);
   }
-  s.ang_doubles += t.size();
-  const std::vector<double>& stored = ang_insert(s, key, std::move(t));
+  double *tX = t, *tY = t + Gp, *tW = t + 2 * Gp;
+  for (int i = 0; i < n; ++i) {
+    const double w = T.wx[n][static_cast<std::size_t>(i)];
+    const double sq = std::sqrt(std::max(0.0, w * (2.0 - w)));
+    for (int j = 0; j < np; ++j) {
+      const std::size_t g = static_cast<std::size_t>(i) * np + j;
+      tX[g] = sq * T.cph[np][static_cast<std::size_t>(j)];
+      tY[g] = sq * T.sph[np][static_cast<std::size_t>(j)];
+      tW[g] = w;
+    }
+  }
+  const std::size_t G = static_cast<std::size_t>(n) * np;
+  for (std::size_t g = G; g < Gp; ++g) tX[g] = tY[g] = tW[g] = 0.0;
+  fill_ylm(t, Gp, nmp, F, l);
+  for (std::size_t m = 3; m < 3 + 2 * nmp; ++m) std::fill(t + m * Gp + G, t + (m + 1) * Gp, 0.0);
+  ang_insert(s, key, t);
   key.nw = 0;
-  return remember(stored);
-}
-
-BITE_SIMD_INLINE simd::vd vabs(simd::vd x) noexcept {
-  return simd::as_vd(simd::as_vi(x) & simd::set1i(0x7fffffffffffffffLL));
+  return remember(t);
 }
 
 // Cartesian monomials of degree l of the SIMD lanes (px, py, pz: powers 0..l), times wt, into rows of dst (stride ld);
@@ -574,7 +602,7 @@ struct RowGroups {
 // padding; values, then absolute values; see scaled_transposed), ready for add_projection_product as the b side.
 template <int NG>
 void project_points(const int* deg, const Frame& Fr, double r, double rho, int l, const double* t, std::size_t Gp,
-                    std::vector<double>& buf, double* const* P, unsigned transposed) {
+                    double* buf, double* const* P, unsigned transposed) {
   using simd::vd;
   constexpr std::size_t W = static_cast<std::size_t>(simd::width), kBlk = 64;
   static_assert(kBlk % W == 0);
@@ -583,8 +611,8 @@ void project_points(const int* deg, const Frame& Fr, double r, double rho, int l
   const RowGroups<NG> grp(deg);
   const std::size_t rows = grp.rows;
   // buf: weights (Gp), F block (rows x kBlk), accumulators (2 x rows x nmp vectors: values, absolute values)
-  const double* wt = buf.data();
-  double* Fb = buf.data() + Gp;
+  const double* wt = buf;
+  double* Fb = buf + Gp;
   double* acc = Fb + rows * kBlk;
   if (rows > grp.used()) std::fill(Fb + grp.used() * kBlk, Fb + rows * kBlk, 0.0);  // padding row stays 0
   const double *ty = t + 3 * Gp, *tya = t + (3 + nmp) * Gp;
@@ -786,18 +814,21 @@ void project_groups(const int* deg, double d, const Frame& F, double r, double r
   const double x = 2.0 * alpha * d * r, dphi = 2.0 * kPi / np;
   const std::size_t nmp = pad_even(2 * static_cast<std::size_t>(l) + 1);
   const std::size_t rows = RowGroups<NG>(deg).rows;
-  std::vector<double>& buf = s.v[6];
+  std::vector<double>& vbuf = s.v[6];
+  double* buf = nullptr;
   const auto size_buf = [&](std::size_t Gp) {
     const std::size_t need = Gp + rows * 64 + 2 * rows * nmp * (static_cast<std::size_t>(simd::width) + 1);
-    if (buf.size() < need) buf.resize(need);
+    if (vbuf.size() < need + 8) vbuf.resize(need + 8);
+    buf = align64(vbuf.data());
   };
   if (x >= D + 25.0) {
     const int n = D / 2 + 1;
     const std::size_t G = static_cast<std::size_t>(n) * np, Gp = pad_points(G);
-    std::vector<double>& t = s.v[11];
-    if (t.size() < (3 + 2 * nmp) * Gp) t.resize((3 + 2 * nmp) * Gp);
+    std::vector<double>& vt = s.v[11];
+    if (vt.size() < (3 + 2 * nmp) * Gp + 8) vt.resize((3 + 2 * nmp) * Gp + 8);
+    double* t = align64(vt.data());
     size_buf(Gp);
-    double *tX = t.data(), *tY = tX + Gp, *tW = tY + Gp;
+    double *tX = t, *tY = tX + Gp, *tW = tY + Gp;
     for (int i = 0; i < n; ++i) {
       const double w = T.lx[n][static_cast<std::size_t>(i)] / x, wt = T.lw[n][static_cast<std::size_t>(i)] / x * dphi;
       const double sq = std::sqrt(std::max(0.0, w * (2.0 - w)));
@@ -810,27 +841,14 @@ void project_groups(const int* deg, double d, const Frame& F, double r, double r
       }
     }
     for (std::size_t g = G; g < Gp; ++g) tX[g] = tY[g] = tW[g] = buf[g] = 0.0;
-    // Y_lm(u) of the points in SIMD lanes (the operations of set_point / real_ylm)
-    const std::size_t nm = 2 * static_cast<std::size_t>(l) + 1;
-    for (std::size_t g = 0; g < Gp; g += static_cast<std::size_t>(simd::width)) {
-      const simd::vd X = simd::load(tX + g), Yv = simd::load(tY + g), w1 = simd::set1(1.0) - simd::load(tW + g);
-      simd::vd u[3], Yl[kMaxLmax * kMaxLmax];
-      for (int k = 0; k < 3; ++k)
-        u[k] = X * simd::set1(F.e1[k]) + Yv * simd::set1(F.e2[k]) + w1 * simd::set1(F.n[k]);
-      real_ylm_t<simd::vd>(l, u[0], u[1], u[2], Yl);
-      for (std::size_t m = 0; m < nmp; ++m) {
-        const simd::vd y = m < nm ? Yl[static_cast<std::size_t>(l * l) + m] : simd::set1(0.0);
-        simd::store(t.data() + (3 + m) * Gp + g, y);
-        simd::store(t.data() + (3 + nmp + m) * Gp + g, vabs(y));
-      }
-    }
-    project_points<NG>(deg, F, r, rho, l, t.data(), Gp, buf, P, transposed);
+    fill_ylm(t, Gp, nmp, F, l);
+    project_points<NG>(deg, F, r, rho, l, t, Gp, buf, P, transposed);
   } else {
     const int n = std::min(kNw, D / 2 + 1 + static_cast<int>(std::ceil(8.0 + 1.2 * x)));
-    const std::vector<double>& t = ang_table(s, F, l, D, n);
+    const double* t = ang_table(s, F, l, D, n);
     const std::size_t G = static_cast<std::size_t>(n) * np, Gp = pad_points(G);
     size_buf(Gp);
-    double* wv = buf.data();
+    double* wv = buf;
     double e[kNw + simd::width] = {};  // exp(-x w_i), SIMD exp (2 ulp)
     for (int i = 0; i < n; ++i) e[i] = x * T.wx[n][static_cast<std::size_t>(i)];
     for (int i = 0; i < n; i += simd::width) simd::store(e + i, kernel::exp_neg(simd::load(e + i)));
@@ -839,7 +857,7 @@ void project_groups(const int* deg, double d, const Frame& F, double r, double r
       for (int j = 0; j < np; ++j) wv[static_cast<std::size_t>(i) * np + j] = wt;
     }
     std::fill(wv + G, wv + Gp, 0.0);
-    project_points<NG>(deg, F, r, rho, l, t.data(), Gp, buf, P, transposed);
+    project_points<NG>(deg, F, r, rho, l, t, Gp, buf, P, transposed);
   }
 }
 

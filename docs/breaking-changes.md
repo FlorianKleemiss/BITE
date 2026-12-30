@@ -23,6 +23,17 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 **Everything from here down to the line "GitHub main e19d112" is newer than that commit.** If you built against it: recompile
 all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code needs no change.
 
+## W53 Q54 (memory of the ECP functions, branch claude/w53-q54)
+
+- `ecp`, `ecp_gradient`, `ecp_hessian` and `ecp_deriv_atoms` free their angular tables when they return. Before, every
+  thread kept them until `release_memory()`: 23 to 48 MB per thread for W(CO)6 / def2-TZVP, at most 64 MiB. Results are bit-identical.
+- During a call each thread reserves 64 MiB of address space, of which only the used part becomes resident. This matters
+  only under a limit on address space (`ulimit -v`) and for the commit charge on Windows. Under a tight limit a call can now
+  end with `std::bad_alloc` where it did not before: use fewer threads (numbers in `bite/ecp.hpp`).
+- **On your side:** nothing. A `release_memory()` called only because of the ECP functions is no longer needed.
+
+---
+
 ## W53 Q52 (time limit for the file of `StoredJK::create_streaming`, branch claude/w53-q52)
 
 - Additions: `bite::StreamWrite` and an overload of `StoredJK::create_streaming` that takes it; C

@@ -36,7 +36,7 @@
 //   * Memory kept between calls (to avoid re-faulting fresh pages in every call): each OS thread that ran
 //     a driver keeps its scratch workspace (released after a call if it grew beyond 64 MiB), and the
 //     pair-data arenas are recycled through a process-wide pool (at most 256 MiB). release_memory()
-//     (end of this header) frees all of it.
+//     (end of this header) frees all of it. The angular tables of the ECP functions are not kept (bite/ecp.hpp).
 //   * coulomb_4c computes the unique quartet blocks into a packed scratch buffer (about nbf^4 / 8
 //     doubles; one buffer of up to 512 MiB is kept for the next call) and then writes the dense tensor
 //     row by row; if the scratch buffer cannot be allocated it scatters the blocks directly (slower).

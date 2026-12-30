@@ -45,8 +45,8 @@
 
 namespace bite::drv {
 
-/// Per-thread scratch of one source file (ecp.cpp, ao_grid.cpp), kept in the ThreadState so that
-/// release_memory() frees it and retained_bytes() counts it.
+/// Per-thread scratch of one source file (ecp.cpp, ao_grid.cpp), held in the ThreadState. That of ao_grid.cpp is kept
+/// between calls (release_memory() frees it, retained_bytes() counts it), that of ecp.cpp is freed after every call.
 struct Retained {
   virtual ~Retained() = default;
   virtual std::size_t doubles() const noexcept = 0;
@@ -86,8 +86,7 @@ struct ThreadState {
     pair_ws.reset_peak();
   }
 
-  /// held() plus the scratch of ecp.cpp and ao_grid.cpp. Not what decides whether a state is kept after a
-  /// call: the ECP angular cache alone may reach kKeepDoubles.
+  /// held() plus the scratch of ecp.cpp (during a call only) and ao_grid.cpp. held() decides whether a state is kept.
   std::size_t retained() const noexcept { return held() + (ecp ? ecp->doubles() : 0) + (ao ? ao->doubles() : 0); }
 
   /// doubles held (workspaces + vectors)
@@ -206,6 +205,7 @@ class StateLease {
     }
     if (!pooled_) return;
     StateSlot& s = state_slot();
+    s.st->ecp.reset();  // its angular tables belong to one geometry and are large (tens of MB): never kept (W53 Q54)
     if (p_->held() > kKeepDoubles) s.st.reset();
     s.busy.store(false, std::memory_order_release);
   }

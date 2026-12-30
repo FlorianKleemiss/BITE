@@ -3946,3 +3946,22 @@ Energy differences: patch 5.3e-11 Eh (B3LYP) and 2.6e-10 Eh (HF) for glycine-15,
 
 Tried and dropped (unscreened path, sucrose, `scratch/w53-m2/k7.sh`, 3 runs): one Z buffer instead of two half-size ones (slower
 in all three cases), three (no clear difference). Bench case: `bench/scf_cases_riexchange.hpp` (`--suite scf --filter ri_exchange`).
+
+## AKL006 (shared), 2026-12-30: memory and time of the ECP functions (W53 Q54, backlog row 52)
+
+W(CO)6, def2-TZVP with the def2 ECP on W (412 functions, one ECP centre), clang 22, x86-64-v3, before and after in turn, medians;
+n = 5 pairs at 16 threads, 3 at 1 thread, other jobs on the node. "First": the first call after `release_memory()`, as in an SCF. "Repeat":
+the same call again, for which the old code still had its tables.
+
+| function | threads | before, first / repeat, s | after / before, first | after / before, repeat | kept before | kept after | resident after the call, before -> after |
+|---|---|---|---|---|---|---|---|
+| `ecp` | 16 | 0.382 / 0.368 | 0.959 | 0.994 | 355 MB | < 0.1 MB | +351 -> +5 MB |
+| `ecp_gradient` | 16 | 0.963 / 0.959 | 0.963 | 0.976 | 480 MB | < 0.1 MB | +470 -> +4 MB |
+| `ecp_hessian` | 16 | 2.306 / 2.277 | 0.948 | 0.960 | 647 MB | < 0.1 MB | +632 -> +6 MB |
+| `ecp` | 1 | 4.87 / 4.82 | 0.961 | 0.971 | 23 MB | < 0.1 MB | |
+| `ecp_gradient` | 1 | 12.0 / 12.0 | 0.973 | 0.973 | 31 MB | < 0.1 MB | |
+| `ecp_hessian` | 1 | 28.4 / 28.3 | 0.979 | 0.984 | 48 MB | < 0.1 MB | |
+
+RbH / def2-SVP at 8 threads (3 to 9 ms per call, n = 3): first call 0.96 to 1.02, repeated call 1.03 to 1.12, since the tables are built again.
+Results bit-identical (also iodobenzene and two W(CO)6 at 10 A). DUSK, W(CO)6 PBE0/def2-TZVP energy with `memory_mb=3000`:
+peak 3170 / 3165 -> 2828 / 2816 MB at 16 threads, 2865 -> 2683 MB at 8 threads.

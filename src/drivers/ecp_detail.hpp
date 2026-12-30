@@ -139,7 +139,7 @@ inline void deriv_blocks_both(const ShellView& a, const ShellView& b, const EcpC
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Per-thread workspace, kept in the thread's ThreadState (ThreadState::ecp) so that release_memory() frees it.
+// Per-thread workspace of one call: in the thread's ThreadState (ThreadState::ecp), freed when the call returns (~StateLease).
 // h: buffers of the second-derivative driver (ecp_hessian.cpp).
 struct EcpWork final : drv::Retained {
   ecpk::Scratch s;

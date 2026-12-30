@@ -843,6 +843,9 @@ after a call returns:
 | pair-data arena pool (process-wide) | 256 MiB | arenas beyond the cap are freed when returned |
 | `coulomb_4c` packed scratch buffer (process-wide) | 512 MiB | one buffer; larger ones are freed after the call |
 
+Measured per thread after a call (W(CO)6 / def2-TZVP, def2-universal-jkfit): 0.1 to 4 MB for every driver tried. The ECP
+functions hold more during a call (23 to 48 MB per thread there, at most 64 MiB) and keep none of it (`bite/ecp.hpp`, MEMORY).
+
 With 32 OpenMP threads this is at most about 2.8 GiB (in practice far less: the workspaces only grow to what
 the largest shell tuple needed). `bite::release_memory()` (`drivers.hpp`; C: `bite_release_memory()`)
 frees all of it (in MKL builds also MKL's idle per-thread work buffers, via `mkl_free_buffers()`), e.g. after the integral phase of a program; the next driver call allocates afresh. It is
@@ -894,7 +897,7 @@ Not counted (and not capped): the output, the per-call buffers capped by `buffer
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
 (`memory_bytes()`), the potentials a `PointPotentialGrid` keeps (`memory_bytes()`, capped by its `budget_bytes`;
 its construction and its calls use the `PointPotential` estimate and cap like `contract_point_potential`) and MKL's
-buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffers of `contract_point_potential` with 2 to 47 point blocks, which keep the G rows of a block's second pair segment when it ends before the first (`ndens` x nbf x 128 doubles each, at most 64 MiB at a time; beyond that the second segment waits for the first, so the bytes never exceed that and the results do not change). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap; among them are `coulomb_4c_gradient` and `StoredJK::create` / `create_streaming` (budget and buffer arguments of their own), whose per-thread scratch, the buffers of their ket batches included, no estimate covers.
+buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffers of `contract_point_potential` with 2 to 47 point blocks, which keep the G rows of a block's second pair segment when it ends before the first (`ndens` x nbf x 128 doubles each, at most 64 MiB at a time; beyond that the second segment waits for the first, so the bytes never exceed that and the results do not change). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap; among them are `coulomb_4c_gradient` and `StoredJK::create` / `create_streaming` (budget and buffer arguments of their own), whose per-thread scratch, the buffers of their ket batches included, no estimate covers, and the ECP functions (at most 64 MiB of tables per thread during the call, `bite/ecp.hpp`).
 
 Drivers that honour `workspace_bytes_max` (`Workload` is the value for `bite::workspace_bytes` / `args`; `shared` is
 counted once in the estimate and taken off the cap before the threads, the rest is per thread):
