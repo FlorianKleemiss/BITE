@@ -217,8 +217,18 @@ function(bite_apply_options tgt)
     target_compile_definitions(${tgt} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
   else()
     target_compile_options(${tgt} PRIVATE -Wall -Wextra -ffp-contract=off)
+    # -Wpsabi (GCC, and clang such as 19; clang 22 is silent): a portable build passes 32-byte vectors between functions
+    # compiled without AVX. That is harmless here: every such function is file-local, always inlined, or (kernel::exp_neg,
+    # private header) takes only 16-byte vectors in baseline objects and lives in its own namespace in the AVX2 copies,
+    # and no vector type is in a public header, so caller and callee always agree on the ABI. PRIVATE.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+      include(CheckCXXCompilerFlag)
+      check_cxx_compiler_flag(-Wpsabi BITE_CXX_HAS_WPSABI)
+      if(BITE_CXX_HAS_WPSABI)
+        target_compile_options(${tgt} PRIVATE -Wno-psabi)
+      endif()
+    endif()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      target_compile_options(${tgt} PRIVATE -Wno-psabi)  # GCC notes about 32-byte vector ABI of internal functions
       # GCC vectorises only from -O3 (GCC 11; cheap vectorisation at -O2 from GCC 12), clang already at -O2.
       # Measured 2026-11-28, GCC 11.5, unit.test_pair_data: 122 s at -O2, 12.8 s at -O3 (clang 22: 6.7 s).
       target_compile_options(${tgt} PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
