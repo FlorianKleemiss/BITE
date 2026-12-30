@@ -560,6 +560,19 @@ the libcint reference were on, and an MKL found by BITE was not visible where th
 - Not checked: macOS, a parent with OpenBLAS (`BITE_BLAS=OPENBLAS` looks for its own `OpenBLAS` package), the
   real MSVC compiler (never supported), tests or benchmarks switched on under a parent, and NoSpherA2 itself.
 
+## Symmetry-unique shell quartets in build_jk and StoredJK (2026-12-30, stage 5 of DUSK's symmetry work)
+
+- Optional `ShellSymmetry{order, image}` on `build_jk` and the `StoredJK` builders / loaders (C++ only, no C ABI).
+  Only the bra rows that are the last pair of their orbit run; J and K come back as skeletons that the caller
+  averages over the group (`fock.hpp`, SYMMETRY). Without a symmetry: same code path, same file bytes.
+- The geometry check compares Schwarz factors within an orbit for pairs of two s shells only: with l > 0 the
+  largest (ab|ab) depends on the orientation (28-40 % spread within an orbit for C3v, Td, Oh with s and p).
+  A centre without an s shell is not checked.
+- `tests/properties/test_symmetry_jk.cpp`.
+- build_jk J + K, benzene def2-SVP, 8 threads, interleaved, n = 12, loaded workstation: D2h / none 0.310
+  [95 % 0.290, 0.333], D6h / none 0.137 [0.129, 0.146]. No symmetry (alanine def2-SVP) against e19d112, n = 20:
+  0.965 [0.925, 1.006], no difference.
+
 ## Conventions fixed
 - Kernels integrate unnormalised cartesian primitives × internal coefficient; cart→sph matrix maps
   to r^l Y_lm (orthonormal real Y_lm, m = −l…l). Cartesian order lexicographic.
