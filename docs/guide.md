@@ -1358,6 +1358,18 @@ Here the stored integrals take 429 032 bytes, and `J`, `K` from `StoredJK` agree
 buffer_bytes)` writes it to `path` block by block and returns an object that reads it back on every `contract`,
 holding at most `buffer_bytes` of stored values (at least `StoredJK::min_stream_buffer_bytes(orb)`, the largest
 shell-quartet block); `open_streaming` does the same for a file written earlier by `save` or `create_streaming`.
-The results are bit-identical to the in-memory object. For larger molecules part of the integrals is kept in single
+The results are bit-identical to the in-memory object.
+
+On a slow (network) disk writing that file can take longer than the SCF with `build_jk`. An overload of `create_streaming`
+takes a `bite::StreamWrite` whose `max_seconds` limits the time spent writing (C:
+`bite_stored_jk_create_streaming_limited`). As soon as the measured rate shows that the file would take longer, the
+partial file is removed and the call returns `nullopt` with `limit_exceeded = true` and the rate in `reason`; use `build_jk`
+then. With a limit the data are flushed to the disk while they are written, so that the page cache does not hide its
+speed. The default is no limit.
+
+`save` and `create_streaming` write to a temporary file `<path>.<pid>-<n>.tmp` next to `path` and rename it at the end. It is
+removed after an error, but a killed process leaves it behind and no later run removes it: delete such files by hand.
+
+For larger molecules part of the integrals is kept in single
 precision within the same error bound (section 11.3). The snippet was compiled against an installed BITE with the
 toolchain of section 1 and run (0 warnings).

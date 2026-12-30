@@ -107,22 +107,33 @@ int bite_stored_jk_open_streaming(bite_stored_jk** out, const char* path, const 
 
 int bite_stored_jk_create_streaming(bite_stored_jk** out, const char* path, const bite_basis* orb,
                                     int64_t buffer_bytes, const bite_exec_options* opts) {
+  return bite_stored_jk_create_streaming_limited(out, path, orb, buffer_bytes, 0.0, nullptr, opts);
+}
+
+int bite_stored_jk_create_streaming_limited(bite_stored_jk** out, const char* path, const bite_basis* orb,
+                                            int64_t buffer_bytes, double max_write_seconds, int* limit_exceeded,
+                                            const bite_exec_options* opts) {
   if (out) *out = nullptr;
+  if (limit_exceeded) *limit_exceeded = 0;
   return guard([&] {
     require(out != nullptr, "out is NULL");
     require(path != nullptr, "path is NULL");
+    require(max_write_seconds >= 0.0, "max_write_seconds must be >= 0");
+    bite::StreamWrite write;
+    write.max_seconds = max_write_seconds;
     const std::size_t nbuf = count(buffer_bytes, "buffer_bytes");
     const bite::Basis& basis = B(orb);
     const bite::ExecOptions op = exec_of(opts);
     std::string reason, message;
     std::optional<bite::StoredJK> stored;
     try {  // I/O failures only; argument errors above keep their codes
-      stored = bite::StoredJK::create_streaming(path, basis, op, nbuf, &reason);
+      stored = bite::StoredJK::create_streaming(path, basis, op, nbuf, write, &reason);
     } catch (const std::runtime_error& e) {
       message = e.what();
     }
     if (!message.empty()) fail(BITE_ERR_IO, std::move(message));
-    if (!stored) fail(BITE_ERR_INVALID_ARGUMENT, std::move(reason));
+    if (limit_exceeded) *limit_exceeded = write.limit_exceeded ? 1 : 0;
+    if (!stored) fail(write.limit_exceeded ? BITE_ERR_IO : BITE_ERR_INVALID_ARGUMENT, std::move(reason));
     *out = new bite_stored_jk{std::move(*stored)};
   });
 }

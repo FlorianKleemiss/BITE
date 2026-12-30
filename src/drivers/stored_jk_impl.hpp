@@ -129,6 +129,18 @@ BITE_ISA_BEGIN  // AVX2 + FMA copy in the inline namespace avx2 (core/isa.hpp)
 void contract(const StoredJK::Impl& m, std::size_t ndens, const double* D, double* J, double* K,
               const ExecOptions& opt);
 BITE_ISA_END
+
+/// One write to a file descriptor, repeated while a signal interrupts it (EINTR). Returns the bytes written, possibly
+/// fewer than len, or -1 with errno set.
+std::ptrdiff_t write_some(int fd, const void* data, std::size_t len);
+/// Test hook (stored_jk.cpp): called on the writing thread before every write of a StoredJK file with the file offset and
+/// the length; returns how many bytes the disk takes (fewer than len: a short write, which is continued; 0: a full disk)
+/// and may sleep, which counts as writing time. nullptr: off. GLOBAL, test-only.
+using WriteHook = std::size_t (*)(std::uint64_t offset, std::size_t len);
+void set_write_hook(WriteHook hook);
+/// Test hook: task number `task` of the next create_streaming (counted over its windows) throws std::runtime_error
+/// (once); < 0: off. GLOBAL, test-only.
+void set_streaming_fault(long task);
 }  // namespace drv::sjk
 
 }  // namespace bite

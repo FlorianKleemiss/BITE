@@ -37,10 +37,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -50,7 +53,19 @@
 #include <string>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <share.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "drivers/contracted_detail.hpp"
 #include "drivers/jk_rule.hpp"
@@ -284,41 +299,187 @@ std::optional<std::string> buffer_too_small(const StoredJK::Impl& m, size_t buff
          std::to_string(need) + " bytes)";
 }
 
-/// Writes header, index, the values (values(w) calls w(data, bytes) in file order) and the checksum to
-/// "<path>.tmp", renames it to path and returns the byte offset of the values.
-template <class Values>
-uint64_t write_file(const std::filesystem::path& path, const StoredJK::Impl& m, Values&& values) {
-  const auto hdr = expected_header(m, kVersion);
-  const uint64_t np = m.pairs.size();
-  uint64_t val_off = 0;
-  std::filesystem::path tmp = path;
-  tmp += ".tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("bite::StoredJK: cannot open " + tmp.string());
-    std::uint64_t h = kSeed;
-    auto w = [&](const void* data, size_t len) {
-      h = mix(h, data, len);
-      f.write(static_cast<const char*>(data), static_cast<std::streamsize>(len));
-    };
-    // shortcut: checksum and write are single-threaded (~GB/s); fine for the small systems this is for
-    for (const auto& seg : hdr) w(seg.second.data(), seg.second.size());  // same pieces as load() hashes
-    w(&np, sizeof(np));
-    w(&m.nword, sizeof(m.nword));
-    w(m.pairs.data(), m.pairs.size() * sizeof(PairIJ));
-    w(m.q.data(), m.q.size() * sizeof(double));
-    w(m.nq.data(), m.nq.size() * sizeof(uint64_t));
-    val_off = static_cast<uint64_t>(f.tellp());
-    values(w);  // pieces of whole 8-byte words: the checksum does not depend on how the values are split
-    f.write(reinterpret_cast<const char*>(&h), sizeof(h));
-    f.close();
-    if (!f) {
-      std::error_code ec;
-      std::filesystem::remove(tmp, ec);
-      throw std::runtime_error("bite::StoredJK: write failed: " + tmp.string());
+std::atomic<drv::sjk::WriteHook> g_write_hook{nullptr};  // test hook drv::sjk::set_write_hook
+std::atomic<long> g_streaming_fault{-1};                 // test hook drv::sjk::set_streaming_fault
+
+/// Thrown by FileWriter::write (serial code) when StreamWrite::max_seconds cannot be kept
+struct WriteLimitExceeded {
+  std::string why;
+};
+
+/// A new file "<path>.<pid>-<n>.tmp" while it is written; the destructor closes and removes it unless commit() renamed it
+/// to <path>. The file is created exclusively, so no other writer has it open and nobody else's file is touched. Plain
+/// descriptors: write() can be continued after a signal or a short write (fwrite cannot), the flushes need one, and
+/// errno says why a write failed.
+class FileWriter {
+ public:
+  FileWriter(const std::filesystem::path& path, StreamWrite& report)
+      : path_(path), report_(report), limit_(std::isfinite(report.max_seconds) ? report.max_seconds : 0.0) {
+    static std::atomic<unsigned> counter{0};
+#if defined(_WIN32)
+    const long pid = static_cast<long>(_getpid());
+#else
+    const long pid = static_cast<long>(getpid());
+#endif
+    // a name can be taken: left by a killed process, or by a process of the same number on another machine
+    for (int attempt = 0; attempt < 1000 && fd_ < 0; ++attempt) {
+      tmp_ = path;
+      tmp_ += "." + std::to_string(pid) + "-" + std::to_string(counter++) + ".tmp";
+      errno = 0;
+#if defined(_WIN32)
+      _wsopen_s(&fd_, tmp_.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _SH_DENYNO,
+                _S_IREAD | _S_IWRITE);
+#else
+      fd_ = ::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+#endif
+      if (fd_ < 0 && errno != EEXIST && errno != EINTR) break;
+    }
+    if (fd_ < 0) throw std::runtime_error("bite::StoredJK: cannot open " + tmp_.string() + why_errno());
+  }
+  FileWriter(const FileWriter&) = delete;
+  FileWriter& operator=(const FileWriter&) = delete;
+  ~FileWriter() {
+    if (committed_) return;
+    if (fd_ >= 0) {
+#if defined(_WIN32)
+      _close(fd_);
+#else
+      // drops what the page cache still holds: closing a file on a network disk would first write it
+      if (ftruncate(fd_, 0) != 0) errno = 0;
+      ::close(fd_);
+#endif
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmp_, ec);
+  }
+
+  /// Appends len bytes. Throws std::runtime_error at the first failure, WriteLimitExceeded if the limit cannot be kept.
+  void write(const void* data, size_t len) {
+    const char* c = static_cast<const char*>(data);
+    while (len > 0) {
+      const size_t n = std::min(len, limit_ > 0.0 ? piece_ - unsynced_ : kMaxWrite);
+      const auto t0 = Clock::now();
+      const auto hook = g_write_hook.load(std::memory_order_relaxed);
+      const size_t take = hook ? std::min(n, hook(report_.bytes_written, n)) : n;
+      const std::ptrdiff_t got = take > 0 ? drv::sjk::write_some(fd_, c, take) : 0;
+      if (got == 0) errno = ENOSPC;
+      if (got <= 0) failed();
+      const size_t put = static_cast<size_t>(got);  // fewer than n: the loop goes on behind them
+      report_.bytes_written += put;
+      c += put;
+      len -= put;
+      unsynced_ += put;
+      const bool full = limit_ > 0.0 && unsynced_ >= piece_;
+      if (full) sync();
+      const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+      report_.seconds += dt;
+      if (limit_ > 0.0) check(full);
+      if (full && dt < 0.01 * limit_) piece_ = std::min(2 * piece_, kMaxPiece);
     }
   }
-  std::filesystem::rename(tmp, path);  // throws std::filesystem_error (a std::runtime_error)
+
+  /// Closes the file and gives it its final name (replacing a file that is there).
+  void commit() {
+    const auto t0 = Clock::now();
+    if (limit_ > 0.0) sync();
+    errno = 0;
+#if defined(_WIN32)
+    const int rc = _close(std::exchange(fd_, -1));
+#else
+    const int rc = ::close(std::exchange(fd_, -1));
+#endif
+    if (rc != 0) failed();
+    report_.seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+    std::filesystem::rename(tmp_, path_);  // throws std::filesystem_error (a std::runtime_error)
+    committed_ = true;
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  static constexpr size_t kMinPiece = size_t{1} << 20, kMaxPiece = size_t{1} << 24;
+  static constexpr size_t kMaxWrite = size_t{1} << 30;  // per call: macOS and Windows take less than 2 GiB
+
+  static std::string why_errno() {
+    return errno != 0 ? " (" + std::generic_category().message(errno) + ")" : std::string();
+  }
+  [[noreturn]] void failed() const {
+    const std::string why = why_errno();
+    throw std::runtime_error("bite::StoredJK: write failed: " + tmp_.string() + why);
+  }
+  /// Everything written so far to the disk
+  void sync() {
+#if defined(_WIN32)
+    if (_commit(fd_) != 0) failed();
+#else
+    int rc;
+    do rc = fsync(fd_);
+    while (rc != 0 && errno == EINTR);
+    if (rc != 0 && errno != EINVAL && errno != ENOTSUP) failed();  // these two: a file that cannot be flushed
+#endif
+    unsynced_ = 0;
+  }
+  /// Gives up if the limit is reached, or if the bytes that are left do not fit it at the rate of the flushed pieces.
+  /// The first piece does not count for the rate (one slow first access is not a slow disk). flushed: right after sync().
+  void check(bool flushed) {
+    if (report_.bytes_written >= report_.bytes_total) return;
+    const double t = report_.seconds, done = static_cast<double>(report_.bytes_written);
+    const double all = static_cast<double>(report_.bytes_total);
+    std::string expect;
+    if (flushed && first_bytes_ == 0.0) {
+      first_bytes_ = done;
+      first_seconds_ = t;
+    } else if (flushed && t >= 0.1 * limit_ && done - first_bytes_ >= std::min(0.01 * all, 0x1p24)) {
+      const double whole = t + (all - done) * (t - first_seconds_) / (done - first_bytes_);
+      if (whole > limit_) expect = number(whole);
+    }
+    if (t < limit_ && expect.empty()) return;
+    throw WriteLimitExceeded{"writing stopped after " + number(t) + " s: " + number(done * 1e-6) + " of " +
+                             number(all * 1e-6) + " MB at " + number(done * 1e-6 / t) + " MB/s, " +
+                             (expect.empty() ? "" : "the whole file would take " + expect + " s, ") + "the limit is " +
+                             number(limit_) + " s"};
+  }
+  static std::string number(double x) {
+    char s[32];
+    std::snprintf(s, sizeof(s), "%.4g", x);
+    return s;
+  }
+
+  std::filesystem::path path_, tmp_;
+  StreamWrite& report_;
+  double limit_;  // seconds, 0: none
+  int fd_ = -1;
+  bool committed_ = false;
+  size_t piece_ = kMinPiece;  // bytes between two flushes (with a limit only)
+  size_t unsynced_ = 0;
+  double first_bytes_ = 0.0, first_seconds_ = 0.0;  // when the first piece was flushed
+};
+
+/// Writes header, index, the values (values(w) calls w(data, bytes) in file order) and the checksum to
+/// a temporary file, renames it to path and returns the byte offset of the values. The temporary file is gone if this
+/// throws.
+template <class Values>
+uint64_t write_file(const std::filesystem::path& path, const StoredJK::Impl& m, StreamWrite& report, Values&& values) {
+  const auto hdr = expected_header(m, kVersion);
+  const uint64_t np = m.pairs.size();
+  uint64_t val_off = sizeof(np) + sizeof(m.nword) + np * (sizeof(PairIJ) + sizeof(double) + sizeof(uint64_t));
+  for (const auto& seg : hdr) val_off += seg.second.size();
+  report.bytes_total = val_off + m.nword * 8 + sizeof(std::uint64_t);
+  FileWriter f(path, report);
+  std::uint64_t h = kSeed;
+  auto w = [&](const void* data, size_t len) {
+    h = mix(h, data, len);
+    f.write(data, len);
+  };
+  // shortcut: checksum and write are single-threaded (~GB/s); fine for the small systems this is for
+  for (const auto& seg : hdr) w(seg.second.data(), seg.second.size());  // same pieces as load() hashes
+  w(&np, sizeof(np));
+  w(&m.nword, sizeof(m.nword));
+  w(m.pairs.data(), m.pairs.size() * sizeof(PairIJ));
+  w(m.q.data(), m.q.size() * sizeof(double));
+  w(m.nq.data(), m.nq.size() * sizeof(uint64_t));
+  values(w);  // pieces of whole 8-byte words: the checksum does not depend on how the values are split
+  f.write(&h, sizeof(h));
+  f.commit();
   return val_off;
 }
 
@@ -444,7 +605,17 @@ std::optional<StoredJK> StoredJK::create(const Basis& orb, const ExecOptions& op
 
 std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& path, const Basis& orb,
                                                    const ExecOptions& opt, size_t buffer_bytes, std::string* reason) {
+  StreamWrite no_limit;
+  return create_streaming(path, orb, opt, buffer_bytes, no_limit, reason);
+}
+
+std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& path, const Basis& orb,
+                                                   const ExecOptions& opt, size_t buffer_bytes, StreamWrite& write,
+                                                   std::string* reason) {
   drv::check_exec(opt, "bite::StoredJK::create_streaming");
+  if (!(write.max_seconds >= 0.0))
+    throw std::invalid_argument("bite::StoredJK::create_streaming: StreamWrite::max_seconds must be >= 0");
+  write = StreamWrite{write.max_seconds};
   auto m = std::make_unique<Impl>(orb);
   set_options(*m, opt);
   const Shells O(m->basis);
@@ -457,7 +628,9 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
   const auto buf = alloc_values(cap);
   std::vector<std::pair<size_t, size_t>> blocks;
   std::vector<size_t> runs;
-  m->val_off = write_file(path, c, [&](const auto& w) {
+  const long fault = g_streaming_fault.exchange(-1, std::memory_order_relaxed);
+  size_t ntask = 0;  // of the windows before
+  const auto values = [&](const auto& w) {
     size_t p = 0, q = 0;
     while (p < c.pairs.size()) {
       blocks.clear();
@@ -469,9 +642,12 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
         if (runs.empty() || blocks[i].first != blocks[runs.back()].first || i - runs.back() == kTile) runs.push_back(i);
       runs.push_back(blocks.size());
       parallel_tasks(runs.size() - 1, opt.nthreads, [&](size_t t, ThreadState& st) {
+        if (fault >= 0 && ntask + t == static_cast<size_t>(fault))
+          throw std::runtime_error("bite::StoredJK::create_streaming: test fault");
         const auto [bp, bq] = blocks[runs[t]];
         compute_row(c, *tab, orig, bp, bq, bq + (runs[t + 1] - runs[t]), st, buf.get(), s.lo);
       });
+      ntask += runs.size() - 1;
       // a last word that the next float block of the row shares goes out with the next window
       const auto [lp, lq] = blocks.back();
       const bool shared = lq + 1 < c.nq[lp] && c.byte_off(lp, lq + 1) % 8 != 0;
@@ -479,7 +655,13 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
       w(buf.get(), n * 8);
       if (shared) std::memmove(buf.get(), buf.get() + n * 8, 8);
     }
-  });
+  };
+  try {
+    m->val_off = write_file(path, c, write, values);
+  } catch (const WriteLimitExceeded& e) {
+    write.limit_exceeded = true;
+    return fail(reason, e.why);
+  }
   m->file = path;
   m->buffer_bytes = buffer_bytes;
   return StoredJK(std::move(m));
@@ -1574,6 +1756,19 @@ BITE_ISA_END
 }  // namespace drv::sjk
 
 #if !defined(BITE_ISA_AVX2_TU)
+std::ptrdiff_t drv::sjk::write_some(int fd, const void* data, size_t len) {
+  for (;;) {
+#if defined(_WIN32)
+    const std::ptrdiff_t n = _write(fd, data, static_cast<unsigned>(len));
+#else
+    const std::ptrdiff_t n = ::write(fd, data, len);
+#endif
+    if (n >= 0 || errno != EINTR) return n;
+  }
+}
+void drv::sjk::set_write_hook(WriteHook hook) { g_write_hook.store(hook); }
+void drv::sjk::set_streaming_fault(long task) { g_streaming_fault.store(task); }
+
 void StoredJK::contract(size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt) const {
   drv::check_screening(opt.screening, "bite::StoredJK::contract");
   drv::sjk::contract(*p_, ndens, D, J, K, opt);
@@ -1581,12 +1776,13 @@ void StoredJK::contract(size_t ndens, const double* D, double* J, double* K, con
 
 void StoredJK::save(const std::filesystem::path& path) const {
   const Impl& m = *p_;
+  StreamWrite no_limit;
   if (!m.file.empty()) {  // streaming: copy the values through a buffer of the object's size
     std::ifstream in(m.file, std::ios::binary);
     if (!in || !in.seekg(static_cast<std::streamoff>(m.val_off)))
       throw std::runtime_error("bite::StoredJK::save: cannot read " + m.file.string());
     std::vector<std::byte> buf(static_cast<size_t>(std::min<uint64_t>(m.buffer_bytes / 8, m.nword)) * 8);
-    write_file(path, m, [&](const auto& w) {
+    write_file(path, m, no_limit, [&](const auto& w) {
       for (uint64_t done = 0; done < m.nword;) {
         const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size() / 8, m.nword - done));
         if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n * 8)))
@@ -1597,7 +1793,7 @@ void StoredJK::save(const std::filesystem::path& path) const {
     });
     return;
   }
-  write_file(path, m, [&](const auto& w) { w(m.val.get(), static_cast<size_t>(m.nword) * 8); });
+  write_file(path, m, no_limit, [&](const auto& w) { w(m.val.get(), static_cast<size_t>(m.nword) * 8); });
 }
 
 std::optional<StoredJK> StoredJK::load(const std::filesystem::path& path, const Basis& orb, const ExecOptions& opt,

@@ -62,8 +62,11 @@
 // row has float blocks) up to a multiple of 8 bytes. A Mixed file is smaller than a Full one by the same factor as the
 // object in memory. Version 1 (before Mixed existed) has no precision field and doubles only: read if Full is asked for.
 // load() accepts a file only if every header field equals what the given basis and options give (a file of the other
-// precision is rejected with that reason) and the checksum and length match. save() writes "<path>.tmp" and renames
-// it, so an interrupted save never leaves a complete-looking file under <path>.
+// precision is rejected with that reason) and the checksum and length match. save() writes
+// "<path>.<pid>-<n>.tmp", a new file of its own, and renames it, so an interrupted save never leaves a complete-looking
+// file under <path>. A write that fails (disk full, exception) removes its temporary file; only a killed process leaves
+// one behind. Several writers of one <path>, also in different processes, do not disturb each other: the last one to
+// finish gives the file. A streaming object reads whatever is at <path>, so they must have the same basis and options.
 //
 // STREAMING (open_streaming / create_streaming). For a tensor larger than the memory budget the values stay
 // in the file and each contract() reads them back, in windows of whole shell-quartet blocks in file order
@@ -84,6 +87,18 @@
 
 namespace bite {
 
+/// Time limit for the file written by StoredJK::create_streaming (max_seconds, set by the caller), and what came of it
+/// (the other members, set by the call).
+struct StreamWrite {
+  /// Longest time to spend writing, in seconds: the write calls and the flushes to the disk, not the computation of the
+  /// integrals. 0 (default) or infinity: no limit. Negative or NaN: std::invalid_argument.
+  double max_seconds = 0.0;
+  bool limit_exceeded = false;      ///< writing was given up because of max_seconds: no object, no file
+  double seconds = 0.0;             ///< time spent writing
+  std::uint64_t bytes_written = 0;  ///< of bytes_total
+  std::uint64_t bytes_total = 0;    ///< size of the complete file; 0 if the call ended before the file was planned
+};
+
 class StoredJK {
  public:
   /// Exact bytes the object will hold (stored integrals + index; what bytes() returns after create /
@@ -101,7 +116,7 @@ class StoredJK {
   /// doubles, overwritten). See the header comment for the semantics and the screening.
   void contract(std::size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt = {}) const;
 
-  /// Writes the object to `path` (via "<path>.tmp" and a rename). Throws std::runtime_error on I/O failure.
+  /// Writes the object to `path` (via a temporary file and a rename). Throws std::runtime_error on I/O failure.
   void save(const std::filesystem::path& path) const;
 
   /// Reads a file written by save(). Returns std::nullopt with *reason (if given) if the file is missing,
@@ -125,11 +140,25 @@ class StoredJK {
   static std::size_t min_stream_buffer_bytes(const Basis& orb, const ExecOptions& opt = {});
 
   /// create() + save() + open_streaming() without ever holding the tensor: computes the quartets in windows
-  /// of at most buffer_bytes and writes them to `path` (via "<path>.tmp" and a rename; the file equals
+  /// of at most buffer_bytes and writes them to `path` (via a temporary file and a rename; the file equals
   /// save()'s byte for byte), so a tensor larger than RAM can be built. std::nullopt with *reason if
   /// buffer_bytes is smaller than the largest shell-quartet block; throws std::runtime_error on I/O failure.
   static std::optional<StoredJK> create_streaming(const std::filesystem::path& path, const Basis& orb,
                                                   const ExecOptions& opt, std::size_t buffer_bytes,
+                                                  std::string* reason = nullptr);
+
+  /// The same with a limit on the time spent writing, for disks that may be too slow for the file to pay off. Writing
+  /// ends early as soon as the limit is reached or, once a tenth of it is used, the measured rate (of at least 1 % of
+  /// the file or 16 MiB, after the first piece) says that the whole file would take longer. Then the temporary file is
+  /// removed (a file already at `path` stays as it was), all memory of the
+  /// attempt is freed, and the result is std::nullopt with write.limit_exceeded = true and *reason naming the rate; go
+  /// on with build_jk, whose J and K agree as described at the top of this header. nullopt with limit_exceeded = false
+  /// is the buffer_bytes case above. With a limit the data are flushed to the disk every 1 to 16 MiB, since the page
+  /// cache would hide the speed of the disk until the file is closed; the file is the same byte for byte. The check
+  /// comes after each of these pieces: a call into a file system that does not answer at all cannot be interrupted.
+  /// Without a limit this is the call above.
+  static std::optional<StoredJK> create_streaming(const std::filesystem::path& path, const Basis& orb,
+                                                  const ExecOptions& opt, std::size_t buffer_bytes, StreamWrite& write,
                                                   std::string* reason = nullptr);
 
   /// Bytes held in RAM: stored integrals + index; for a streaming object the index only (each contract()

@@ -937,6 +937,13 @@ BITE_API int bite_stored_jk_open_streaming(bite_stored_jk** out, const char* pat
                                           int64_t buffer_bytes, const bite_exec_options* opts);
 BITE_API int bite_stored_jk_create_streaming(bite_stored_jk** out, const char* path, const bite_basis* orb,
                                             int64_t buffer_bytes, const bite_exec_options* opts);
+/* create_streaming with a limit on the time spent writing the file (bite::StreamWrite; seconds, 0: none, negative or
+ * NaN: BITE_ERR_INVALID_ARGUMENT). If the measured write rate shows that the file would take longer, or the limit is
+ * reached, the partial file is removed, *out is NULL and the call returns BITE_ERR_IO with *limit_exceeded = 1 (0 in
+ * every other case; may be NULL) and the rate in bite_last_error(). Go on with bite_build_jk then. */
+BITE_API int bite_stored_jk_create_streaming_limited(bite_stored_jk** out, const char* path, const bite_basis* orb,
+                                                    int64_t buffer_bytes, double max_write_seconds,
+                                                    int* limit_exceeded, const bite_exec_options* opts);
 
 #ifdef __cplusplus
 }

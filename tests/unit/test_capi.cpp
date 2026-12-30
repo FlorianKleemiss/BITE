@@ -390,6 +390,36 @@ TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit")
   }
 }
 
+TEST_CASE("capi: stored JK streaming with a write limit") {
+  const Basis basis = small_basis();
+  CBasis cb;
+  REQUIRE(create_basis(cb, basis) == BITE_OK);
+  const auto blk = static_cast<int64_t>(StoredJK::min_stream_buffer_bytes(basis));
+  const auto file = std::filesystem::temp_directory_path() / "bite_capi_limit.jk";
+  const std::string path = file.string();
+  std::filesystem::remove(file);
+  bite_stored_jk* raw = nullptr;
+  int hit = -1;
+  // no disk writes a file within 1e-12 s
+  CHECK(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk, 1e-12, &hit, nullptr) == BITE_ERR_IO);
+  CHECK(raw == nullptr);
+  CHECK(hit == 1);
+  CHECK(std::string(bite_last_error()).find("limit") != std::string::npos);
+  CHECK_FALSE(std::filesystem::exists(file));
+  CHECK_FALSE(std::filesystem::exists(path + ".tmp"));
+  CHECK(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk, -1.0, &hit, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(hit == 0);
+  CHECK(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk - 1, 1.0, &hit, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(hit == 0);
+  for (const double limit : {0.0, 1e5}) {
+    REQUIRE(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk, limit, nullptr, nullptr) == BITE_OK);
+    CHECK(raw != nullptr);
+    CHECK(bite_stored_jk_destroy(raw) == BITE_OK);
+    CHECK(std::filesystem::exists(file));
+    std::filesystem::remove(file);
+  }
+}
+
 TEST_CASE("capi: stored JK precision is a per-thread setting of the build calls") {
   const Basis basis = small_basis();
   CBasis cb;

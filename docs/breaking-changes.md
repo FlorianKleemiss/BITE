@@ -23,6 +23,20 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 **Everything from here down to the line "GitHub main e19d112" is newer than that commit.** If you built against it: recompile
 all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code needs no change.
 
+## W53 Q52 (time limit for the file of `StoredJK::create_streaming`, branch claude/w53-q52)
+
+- Additions: `bite::StreamWrite` and an overload of `StoredJK::create_streaming` that takes it; C
+  `bite_stored_jk_create_streaming_limited`. No limit is set by default; results and files are unchanged.
+- `save` and `create_streaming` now throw at the first failed write (disk full) instead of after computing all integrals,
+  name the reason of the system, and remove their temporary file after every failure, also when an exception ends the
+  computation or the final rename fails.
+- The temporary file is a new one for every call, `<path>.<pid>-<n>.tmp` (before: `<path>.tmp`, which two writers of one
+  path shared). A file named `<path>.tmp` is no longer touched. A killed process leaves its temporary file behind, and the
+  next run does not overwrite it.
+- **On your side:** nothing.
+
+---
+
 ## W53 M2 (`RiExchange`, branch claude/w53-m2-fixes)
 
 - Additions only: header `bite/ri_exchange.hpp` (included by `bite/bite.hpp`) with `RiExchange`, `RiExchangeOptions` and
