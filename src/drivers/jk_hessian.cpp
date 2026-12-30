@@ -366,7 +366,7 @@ void hessian_impl(const Basis& orb, size_t nterm, const double* Da, const double
     const double deg = degen(p, r);
     const int at[4] = {O.v[I].atom, O.v[Jn].atom, O.v[Kn].atom, O.v[Ln].atom};
     // image-averaged weights W[ab][cd] (the loop of coulomb_4c_gradient)
-    st.w.assign(nel, 0.0);
+    st.fit_zero(st.w, nel);
     double* W = st.w.data();
     for (size_t t = 0; t < nterm; ++t) {
       const double cJ = hj[t], cK = hk[t];
