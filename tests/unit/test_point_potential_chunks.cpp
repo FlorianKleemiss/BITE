@@ -174,6 +174,64 @@ TEST_CASE("point potential: contraction with pairs in single precision, against 
   CHECK(bit_equal(Gt, G));
 }
 
+TEST_CASE("point potential: potentials kept between calls") {
+  const Basis b = load_basis(water(), "def2-tzvp");
+  const std::size_t n = b.nbf(), np = 700;  // the last block and its last group are not full
+  std::mt19937 rng(9);
+  std::uniform_real_distribution<double> u(-6.0, 6.0);
+  std::vector<double> r(3 * np), F(np * n), F2(np * n), G(np * n), Gs(np * n);
+  for (double& v : r) v = u(rng);
+  for (double& v : F) v = u(rng);
+  for (std::size_t i = 0; i < F.size(); ++i) F2[i] = 1e-3 * F[(i * 7) % F.size()];
+  const PointPotentialPlan plan(b);
+  ExecOptions o;
+  o.screening.threshold = 1e-11;
+  o.single_below = std::numeric_limits<double>::infinity();
+  const auto plain = [&](const std::vector<double>& f) {
+    ExecOptions p = o;
+    p.pp_store = nullptr;
+    contract_point_potential(plan, np, r.data(), f.data(), G.data(), p);
+  };
+  std::size_t full = 0;
+  for (double part : {1e9, 0.4, 0.1, 0.0}) {  // everything, some pairs, too little to be worth it
+    const std::size_t budget = part > 1 ? std::size_t{1} << 30 : static_cast<std::size_t>(part * static_cast<double>(full));
+    PointPotentialStore store(budget);
+    o.pp_store = &store;
+    contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+    plain(F);
+    CHECK(bit_equal(Gs, G));  // before begin() nothing changes
+    CHECK(store.memory_bytes() == 0);
+    store.begin();
+    for (int call = 0; call < 3; ++call) {  // stores, reads, reads
+      const std::vector<double>& f = call == 1 ? F2 : F;
+      contract_point_potential(plan, np, r.data(), f.data(), Gs.data(), o);
+      plain(f);
+      CHECK(max_rel(Gs, G) < 3e-5);
+    }
+    if (part > 1) full = store.memory_bytes();
+    CHECK(store.memory_bytes() <= budget);
+    CHECK((store.memory_bytes() > 0) == (part > 0.25));
+    for (double& v : F2) v *= 1e5;  // far beyond what the pairs were kept for: stored again
+    contract_point_potential(plan, np, r.data(), F2.data(), Gs.data(), o);
+    plain(F2);
+    CHECK(max_rel(Gs, G) < 3e-5);
+    for (double& v : F2) v *= 1e-5;
+    o.nthreads = 3;  // the same bits with any number of threads
+    std::vector<double> Gt(np * n);
+    contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+    o.nthreads = 1;
+    contract_point_potential(plan, np, r.data(), F.data(), Gt.data(), o);
+    CHECK(bit_equal(Gs, Gt));
+    o.nthreads = 0;
+  }
+  // a store made for other points is refused where it is used
+  PointPotentialStore store(std::size_t{1} << 30);
+  o.pp_store = &store;
+  store.begin();
+  contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+  if (store.memory_bytes() > 0) CHECK_THROWS_AS(contract_point_potential(plan, 100, r.data(), F.data(), Gs.data(), o), std::invalid_argument);
+}
+
 #if BITE_HERMITE_FLOAT
 TEST_CASE("point potential: Hermite integrals in single precision against double, near and far") {
   constexpr int n = 8;

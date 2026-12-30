@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -890,6 +891,41 @@ inline double prim_bound(int L, double p, double d, const double* w) {
   return 2.0 * kPi / p * sum;
 }
 
+#if BITE_HERMITE_FLOAT
+using Store = PointPotentialStore::Impl;
+typedef std::int16_t vs8 __attribute__((vector_size(16)));
+typedef std::int32_t vi8 __attribute__((vector_size(32)));
+// 8 potentials as 16-bit integers; returns the scale
+BITE_SIMD_INLINE float store_row(const float* a, std::int16_t* out) {
+  const vi8 sign = vi8{} + std::numeric_limits<std::int32_t>::min();
+  const vf v = vload(a);
+  const vi8 vb = std::bit_cast<vi8>(v);
+  const vf av = std::bit_cast<vf>(vb & ~sign);
+  float m = 0;
+  for (int i = 0; i < 8; ++i) m = av[i] > m ? av[i] : m;
+  const float f = m > 1e-30f ? 32767.0f / m : 0.0f;
+  const vf half = std::bit_cast<vf>((vb & sign) | std::bit_cast<vi8>(vf{} + 0.5f));  // 0.5 with the sign of v
+  const vs8 q = __builtin_convertvector(__builtin_convertvector(v * f + half, vi8), vs8);
+  std::memcpy(out, &q, sizeof q);
+  return m > 1e-30f ? m / 32767.0f : 0.0f;
+}
+// digest() of one stored pair at one group: F and G are [function][8 points]
+template <bool diag>
+BITE_SIMD_INLINE void digest_row(size_t da, size_t db, const std::int16_t* a, const float* sc, const vf* Fa, const vf* Fb, vf* Ga, vf* Gb) {
+  for (size_t x = 0; x < da; ++x, a += 8 * db, sc += db) {
+    vf gx = Ga[x];
+    const vf fx = Fa[x];
+    for (size_t y = 0; y < db; ++y) {
+      vs8 q;
+      std::memcpy(&q, a + 8 * y, sizeof q);
+      const vf v = __builtin_convertvector(q, vf) * sc[y];
+      gx = Vec<float>::fma(v, Fb[y], gx);
+      if constexpr (!diag) Gb[y] = Vec<float>::fma(v, fx, Gb[y]);
+    }
+    Ga[x] = gx;
+  }
+}
+#endif
 // A pair with work in a block: its groups as bits, sp: in single precision
 struct Kept {
   std::uint32_t q;
@@ -926,7 +962,106 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
     for (size_t k = g0; k < g1; ++k) fm = std::max(fm, std::fabs(F[k]));
     fblk[b] = fm;
   });
-  const double fglob = *std::max_element(fblk.begin(), fblk.end());
+  double fglob = *std::max_element(fblk.begin(), fblk.end());
+  bool stored = false;  // with a store all pairs in one chunk (their data are in the plan)
+#if BITE_HERMITE_FLOAT
+  // only when every pair is a candidate for the store (all in single precision) and no pair data are rebuilt per call
+  Store* store = opt.pp_store && plan && plan->pd.size() == plan->npairs && std::isinf(opt.single_below) && !opt.pp_store->impl->off ? opt.pp_store->impl.get() : nullptr;
+  if (store && store->blk.empty()) store->blk.resize(nblk);
+  const bool collect = store && store->collect;
+  stored = store != nullptr;
+  // which blocks store in this call: all in the first one, later those with an F beyond what their pairs cover
+  std::vector<std::uint8_t> fillb(nblk, 0);
+  if (store && store->blk.size() != nblk) throw std::invalid_argument("bite::contract_point_potential: pp_store of other points");
+  if (store) {
+    drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
+      Store::Block& sb = store->blk[b];
+      const size_t g0 = b * kBlock * n, g1 = std::min(npts, (b + 1) * kBlock) * n;
+      std::vector<float> m(ns, 0.0f);
+      for (size_t p = g0; p < g1; p += n)
+        for (size_t s = 0; s < ns; ++s) {
+          double x = 0;
+          for (size_t f = 0; f < S.dim[s]; ++f) x = std::max(x, std::fabs(F[p + S.v[s].offset + f]));
+          m[s] = std::max(m[s], static_cast<float>(x * (1 + 1e-6)));
+        }
+      if (sb.cap.empty()) sb.cap.assign(ns, 0.0f);
+      if (collect || sb.e0.empty()) {
+        for (size_t s = 0; s < ns; ++s) sb.cap[s] = std::max(sb.cap[s], m[s]);
+        fillb[b] = !collect;
+      } else {
+        // a shell whose F was negligible may grow as long as it stays so against the block's largest
+        const float big = *std::max_element(sb.cap.begin(), sb.cap.end());
+        for (size_t s = 0; s < ns; ++s) fillb[b] |= m[s] > 5 * sb.cap[s] && m[s] > 1e-6f * big;  // a pair not stored is then below 5 tau
+        if (fillb[b])
+          for (size_t s = 0; s < ns; ++s) sb.cap[s] = std::max(sb.cap[s], m[s]);
+      }
+      if (fillb[b]) {
+        for (float& c : sb.cap) c *= 1.5f;
+        sb.e0.clear(), sb.r0.clear(), sb.e.reset(), sb.a.reset(), sb.scale.reset(), sb.all = false, sb.rows_max = 0;
+      }
+    });
+  }
+  bool any_fill = false, any_use = false;
+  for (size_t b = 0; b < nblk; ++b) any_fill |= fillb[b] != 0, any_use |= store && !collect && !fillb[b];
+  if (any_use) {
+    drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) {
+      if (fillb[b]) return;
+      Store::Block& sb = store->blk[b];
+      if (sb.e0.empty() || sb.e0.back() == 0) return;
+      const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0;
+      Workspace::Scope scope(st.ws);
+      vf* Fg = static_cast<vf*>(static_cast<void*>(st.ws.alloc(8 * n + 8)));  // F, then G of a group; aligned below
+      Fg = reinterpret_cast<vf*>((reinterpret_cast<std::uintptr_t>(Fg) + 31) & ~std::uintptr_t{31});
+      vf* Gg = Fg + n;
+      float* fs = static_cast<float*>(static_cast<void*>(st.ws.alloc(ns / 2 + 1)));
+      for (size_t g = 0; g + 1 < sb.e0.size(); ++g) {
+        if (sb.e0[g] == sb.e0[g + 1]) continue;
+        const size_t p0 = g0 + g * kGroup, m = std::min(kGroup, g0 + nb - p0);
+        // in units of the largest |F| of the group (tiny values 0: no denormals)
+        double fm = 0;
+        for (size_t k = 0; k < m * n; ++k) fm = std::max(fm, std::fabs(F[p0 * n + k]));
+        if (fm == 0) continue;
+        const double fi = 1 / fm;
+        std::memset(static_cast<void*>(Fg), 0, 2 * n * sizeof(vf));
+        float* ff = reinterpret_cast<float*>(Fg);
+        for (size_t i = 0; i < m; ++i) {
+          const double* f = F + (p0 + i) * n;
+          for (size_t u = 0; u < n; ++u) {
+            const float v = static_cast<float>(f[u] * fi);
+            ff[8 * u + i] = std::fabs(v) < 1e-20f ? 0.0f : v;
+          }
+        }
+        for (size_t s = 0; s < ns; ++s) {
+          float x = 0;
+          const float* f = ff + 8 * S.v[s].offset;
+          for (size_t k = 0; k < 8 * S.dim[s]; ++k) x = std::max(x, std::fabs(f[k]));
+          fs[s] = x;
+        }
+        const float t = static_cast<float>(tau * fi);
+        const std::int16_t* a = sb.a.get() + 8 * size_t{sb.r0[g]};
+        const float* sc = sb.scale.get() + sb.r0[g];
+        for (size_t e = sb.e0[g]; e < sb.e0[g + 1]; ++e) {
+          const Store::Entry& en = sb.e[e];
+          if (en.bound * std::max(fs[en.i], fs[en.j]) >= t) {
+            const size_t oa = S.v[en.i].offset, ob = S.v[en.j].offset;
+            en.i == en.j ? digest_row<true>(S.dim[en.i], S.dim[en.j], a, sc, Fg + oa, Fg + ob, Gg + oa, Gg + ob)
+                         : digest_row<false>(S.dim[en.i], S.dim[en.j], a, sc, Fg + oa, Fg + ob, Gg + oa, Gg + ob);
+          }
+          a += 8 * size_t{en.rows}, sc += en.rows;
+        }
+        const float* gg = reinterpret_cast<const float*>(Gg);
+        for (size_t i = 0; i < m; ++i)
+          for (size_t u = 0; u < n; ++u) out[(p0 + i) * n + u] += fm * gg[8 * u + i];
+      }
+    });
+  }
+  bool rest = !store || collect || any_fill;
+  if (!rest)
+    for (const Store::Block& sb : store->blk) rest |= !sb.all;
+  if (!rest) return;
+  for (size_t b = 0; b < nblk; ++b)
+    if (fillb[b]) fglob = std::max(fglob, static_cast<double>(*std::max_element(store->blk[b].cap.begin(), store->blk[b].cap.end())));
+#endif
 
   // the shell pairs that matter anywhere, in natural order (listed by row in parallel), in chunks of bounded pair data
   std::vector<drv::Envelope> env(plan ? 0 : ns);
@@ -947,7 +1082,7 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
     for (const PairInfo& p : row) {
       pairs.push_back(p);
       acc += sz(S.v[p.i].nprim * S.v[p.j].nprim * md::nherm(S.v[p.i].l + S.v[p.j].l)) * (S.dim[p.i] * S.dim[p.j] + 4);
-      if (acc >= chunk_cap) chunk.push_back(pairs.size()), acc = 0;
+      if (acc >= chunk_cap && !stored) chunk.push_back(pairs.size()), acc = 0;
     }
   if (chunk.back() != pairs.size()) chunk.push_back(pairs.size());
 
@@ -993,7 +1128,13 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
     });
 
     std::vector<std::vector<Kept>> kept_t(static_cast<size_t>(drv::resolve_threads(opt.nthreads)));
-    drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) {
+    // count: only what the block would store (Block::need)
+    const auto block = [&](size_t b, ThreadState& st, [[maybe_unused]] bool count) {
+#if BITE_HERMITE_FLOAT
+      Store::Block* sb_ = store && !collect ? &store->blk[b] : nullptr;
+      const bool fill = fillb[b] != 0;
+      if ((sb_ && sb_->all && !fill) || (count && !fill)) return;
+#endif
       Workspace& ws = st.ws;
       Workspace::Scope scope(ws);
       const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0;
@@ -1012,6 +1153,11 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
         }
         for (size_t i = 0; i < nbp; ++i) fmx[s] = std::max(fmx[s], m[i]);
       }
+#if BITE_HERMITE_FLOAT
+      // what is stored must be complete for every F up to cap
+      if (fill)
+        for (size_t s = 0; s < ns; ++s) fmx[s] = sb_->cap[s], std::fill_n(fsh + s * nbp, nbp, static_cast<double>(sb_->cap[s]));
+#endif
       for (size_t k = 0; k < 3; ++k) {
         double lo = std::numeric_limits<double>::infinity(), hi = -lo;
         for (size_t i = 0; i < nbp; ++i) {
@@ -1047,6 +1193,9 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
         // the rule of run(): S fmax cap < tau or (S fmax)^2 < tau^2 r^2, first for the block (largest F, smallest
         // distance), then per point; a group stays when one of its points does
         const PairInfo& pi = pairs[c0 + q];
+#if BITE_HERMITE_FLOAT
+        if (sb_ && !fill && S.dim[pi.i] * S.dim[pi.j] <= sb_->rows_max && pd[q]->L <= kPrimL) continue;
+#endif
         const double cap = 2.0 * std::sqrt(pi.env.p / kPi), sb = pi.env.S * std::max(fmx[pi.i], fmx[pi.j]);
         const double cx = pi.env.P[0] - ctr[0], cy = pi.env.P[1] - ctr[1], cz = pi.env.P[2] - ctr[2];
         const double dm = std::max(0.0, std::sqrt(cx * cx + cy * cy + cz * cz) * (1.0 - 1e-12) - rad);
@@ -1067,6 +1216,38 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
         }
         if (bits) kept.push_back({static_cast<std::uint32_t>(q), static_cast<std::uint16_t>(bits), sb * std::min(cap, 1.0 / dm) < opt.single_below});
       }
+#if BITE_HERMITE_FLOAT
+      if (count) {
+        sb_->need.assign(1, 0), sb_->other = false;
+        for (const Kept& k : kept) {
+          const PairInfo& pi = pairs[c0 + k.q];
+          const size_t r = S.dim[pi.i] * S.dim[pi.j];
+          if (!k.sp || pd[k.q]->L > kPrimL) {
+            sb_->other = true;
+            continue;
+          }
+          if (sb_->need.size() <= r) sb_->need.resize(r + 1, 0);
+          sb_->need[r] += static_cast<size_t>(std::popcount(k.groups)) * (20 * r + sizeof(Store::Entry));
+        }
+        return;
+      }
+      // the layout of the store: where in the groups the pairs of up to rows_max rows go
+      std::uint32_t epos[kBlock / kGroup], rpos[kBlock / kGroup];
+      if (fill) {
+        const size_t rmax = sb_->rows_max, ngr = nbp / kGroup;
+        sb_->all = !sb_->other && rmax + 1 >= sb_->need.size();
+        sb_->e0.assign(ngr + 1, 0), sb_->r0.assign(ngr + 1, 0);
+        for (const Kept& k : kept) {
+          const PairInfo& pi = pairs[c0 + k.q];
+          const size_t r = S.dim[pi.i] * S.dim[pi.j];
+          if (r > rmax || !k.sp || pd[k.q]->L > kPrimL) continue;
+          for (unsigned m = k.groups; m; m &= m - 1) ++sb_->e0[size_t(std::countr_zero(m)) + 1], sb_->r0[size_t(std::countr_zero(m)) + 1] += static_cast<std::uint32_t>(r);
+        }
+        for (size_t g = 0; g < ngr; ++g) sb_->e0[g + 1] += sb_->e0[g], sb_->r0[g + 1] += sb_->r0[g], epos[g] = sb_->e0[g], rpos[g] = sb_->r0[g];
+        sb_->e.reset(new Store::Entry[sb_->e0.back()]);
+        sb_->a.reset(new std::int16_t[8 * size_t{sb_->r0.back()}]), sb_->scale.reset(new float[sb_->r0.back()]);
+      }
+#endif
       for (size_t e = 0; e < kept.size(); ++e) {
         if (e + 12 < kept.size()) prefetch(pd[kept[e + 12].q], sizeof(kernel::ShellPairData));
         if (e + 4 < kept.size()) {
@@ -1097,6 +1278,15 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
           dist[nk] = std::max(0.0, std::sqrt(cx * cx + cy * cy + cz * cz) * (1.0 - 1e-12) - rad);
           if (L > kPrimL || prim_bound(L, d.p[k], dist[nk], ew.data() + ew0[q] + sz(k * (L + 1))) * fb >= ptau) ks[nk++] = k;
         }
+#if BITE_HERMITE_FLOAT
+        const size_t srows = S.dim[pi.i] * S.dim[pi.j];
+        const bool keep = fill && srows <= sb_->rows_max && kept[e].sp && L <= kPrimL;
+        if (keep && nk == 0)
+          for (size_t g = 0; g < ng; ++g) {
+            const size_t h = grp[g] / kGroup;
+            sb_->e[epos[h]++] = {pi.i, pi.j, 0.0f, static_cast<std::uint32_t>(srows)}, rpos[h] += static_cast<std::uint32_t>(srows);
+          }
+#endif
         if (nk == 0) continue;
         const size_t oa = S.v[pi.i].offset, ob = S.v[pi.j].offset, da = S.dim[pi.i], db = S.dim[pi.j];
 #if BITE_HERMITE_FLOAT
@@ -1116,6 +1306,19 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
               }
           }
           et_v(nrows, m, nk * nh, Ef, nrows, V, m, A);
+          if (keep) {
+            const double cap = 2.0 * std::sqrt(pi.env.p / kPi);
+            for (size_t g = 0; g < ng; ++g) {
+              const size_t h = grp[g] / kGroup;
+              double d2 = std::numeric_limits<double>::infinity();
+              for (size_t i = 0; i < kGroup; ++i) {
+                const double x = pi.env.P[0] - px[grp[g] + i], y = pi.env.P[1] - px[nbp + grp[g] + i], z = pi.env.P[2] - px[2 * nbp + grp[g] + i];
+                d2 = std::min(d2, x * x + y * y + z * z);
+              }
+              sb_->e[epos[h]++] = {pi.i, pi.j, static_cast<float>(pi.env.S * std::min(cap, 1.0 / std::sqrt(d2)) * (1 + 1e-6)), static_cast<std::uint32_t>(srows)};
+              for (size_t r = 0; r < nrows; ++r, ++rpos[h]) sb_->scale[rpos[h]] = store_row(A + r * m + g * kGroup, sb_->a.get() + 8 * size_t{rpos[h]});
+            }
+          }
           digest(da, db, pi.i == pi.j, grp, ng, A, m, Ff + oa * nbp, Ff + ob * nbp, Gf + oa * nbp, Gf + ob * nbp, nbp);
           continue;
         }
@@ -1144,7 +1347,36 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
 #endif
           out[(g0 + i) * n + f] += g;  // += (out was zeroed): every pair chunk adds its pairs
         }
-    });
+    };
+#if BITE_HERMITE_FLOAT
+    if (any_fill) {
+      // the memory goes to the pairs with the fewest rows of all blocks (they cost the most per element), what is left for
+      // the next size to the first blocks
+      drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) { block(b, st, true); });
+      std::vector<size_t> need;
+      size_t held = 0, total = 0, have = 0, r = 0;
+      for (size_t b = 0; b < nblk; ++b) {
+        Store::Block& sb = store->blk[b];
+        if (!fillb[b]) {
+          held += sb.bytes();
+          continue;
+        }
+        if (need.size() < sb.need.size()) need.resize(sb.need.size(), 0);
+        for (size_t k = 0; k < sb.need.size(); ++k) need[k] += sb.need[k], total += sb.need[k];
+      }
+      const size_t room = store->max_bytes > held ? store->max_bytes - held : 0;
+      while (r + 1 < need.size() && have + need[r + 1] <= room) have += need[++r];
+      for (size_t b = 0; b < nblk; ++b) {
+        Store::Block& sb = store->blk[b];
+        if (!fillb[b]) continue;
+        sb.rows_max = r;
+        if (r + 1 < sb.need.size() && have + sb.need[r + 1] <= room) have += sb.need[r + 1], sb.rows_max = r + 1;
+      }
+      // with less than a quarter the time to store is not won back
+      if (held == 0 && have < total / 4) store->off = true, store->blk.clear(), store->blk.resize(nblk), std::fill(fillb.begin(), fillb.end(), std::uint8_t{0});
+    }
+#endif
+    drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) { block(b, st, false); });
   }
 }
 
@@ -1878,6 +2110,14 @@ PointPotentialPlan::PointPotentialPlan(const Basis& basis, bool with_gradient, c
                                        std::size_t budget_bytes)
     : impl_(std::make_unique<const Impl>(basis, with_gradient, opt, budget_bytes)) {}
 PointPotentialPlan::~PointPotentialPlan() = default;
+PointPotentialStore::PointPotentialStore(std::size_t max_bytes) : impl(std::make_unique<Impl>()) { impl->max_bytes = max_bytes; }
+PointPotentialStore::~PointPotentialStore() = default;
+void PointPotentialStore::begin() { impl->collect = false; }
+std::size_t PointPotentialStore::memory_bytes() const noexcept {
+  std::size_t b = 0;
+  for (const auto& k : impl->blk) b += k.bytes();
+  return b;
+}
 PointPotentialPlan::PointPotentialPlan(PointPotentialPlan&&) noexcept = default;
 PointPotentialPlan& PointPotentialPlan::operator=(PointPotentialPlan&&) noexcept = default;
 

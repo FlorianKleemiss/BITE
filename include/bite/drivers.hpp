@@ -169,6 +169,8 @@ struct ExecOptions {
   /// leaves out primitive pairs below 0.3 x the screening threshold. For K on a grid (COSX) this takes a third to a half
   /// of the time. Default 0: everything in double precision, results as documented at contract_point_potential.
   double single_below = 0.0;
+  /// contract_point_potential with single_below: potentials kept between calls for the SAME points (null: none kept).
+  class PointPotentialStore* pp_store = nullptr;
 };
 
 /// A driver's per-thread scratch does not fit ExecOptions::workspace_bytes_max (C ABI: BITE_ERR_OUT_OF_MEMORY with
