@@ -17,6 +17,31 @@
 
 namespace bite {
 
+struct PointPotentialStore::Impl {
+  // The pairs of one group of 8 points: a runs over [pair][row][point], one scale per row
+  struct Entry {
+    std::uint32_t i, j;  // shells
+    float bound;         // of |A| at the group; 0: no potentials (every primitive pair negligible)
+    std::uint32_t rows;
+  };
+  struct Block {
+    std::vector<std::uint32_t> e0, r0;  // per group: first entry, first row (groups + 1)
+    std::unique_ptr<Entry[]> e;
+    std::unique_ptr<std::int16_t[]> a;
+    std::unique_ptr<float[]> scale;
+    std::vector<float> cap;    // per shell the largest |F| of the block for which the stored pairs are complete
+    std::size_t rows_max = 0;  // pairs of up to this many rows are stored, the others computed in every call
+    bool all = false;          // nothing else to compute
+    std::vector<std::size_t> need;  // bytes of the pairs of each number of rows
+    bool other = false;             // pairs that are never stored
+    std::size_t bytes() const { return e0.empty() ? 0 : sizeof(Entry) * e0.back() + 20 * std::size_t{r0.back()}; }
+  };
+  std::vector<Block> blk;
+  std::size_t max_bytes = 0;
+  bool collect = true;  // only the largest |F| are taken, nothing is stored yet
+  bool off = false;     // too little memory: not used
+};
+
 struct PointPotentialPlan::Impl {
   Basis basis;
   drv::ctr::Shells S;  // views into basis (Impl is never moved: it lives behind a unique_ptr)
