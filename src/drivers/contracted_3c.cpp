@@ -138,6 +138,9 @@ struct Contract3 {
     // screening of whole pairs: keep[p] if some auxiliary shell survives
     std::vector<double> qall(all.size(), 0.0);
     std::vector<unsigned char> keep(all.size(), 1);
+    const bool masked = mode == Mode::J && !opt.pair_mask.empty();
+    if (masked && opt.pair_mask.size() != all.size())
+      throw std::invalid_argument("bite::contract_3c_coefficients: pair_mask needs one entry per shell pair");
     if (scr) {
       // per auxiliary shell: largest bound factor (Coulomb: Q_P, times min(1, w_P) for J)
       double xmax = 0.0, xmin = X.size() ? 1e300 : 0.0;
@@ -177,7 +180,7 @@ struct Contract3 {
     // kept pairs, largest first (stable: deterministic)
     std::vector<size_t> idx;
     for (size_t p = 0; p < all.size(); ++p)
-      if (keep[p]) idx.push_back(p);
+      if (keep[p] && !(masked && !opt.pair_mask[p])) idx.push_back(p);
     auto pcost = [&](size_t p) { return O.cost(all[p].i) * O.cost(all[p].j); };
     std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return pcost(a) > pcost(b); });
     pairs.reserve(idx.size());
