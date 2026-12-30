@@ -106,4 +106,5 @@ ignore __SHSTK__      CET, enabled per process by the OS, not an instruction the
 ignore __UINTR__      intrinsic only, OS dependent
 ignore __ABM__        GCC alias for LZCNT + POPCNT on AMD -march values, both listed above
 ignore __EVEX256__,__EVEX512__  vector lengths clang 18+ allows for AVX-512, not CPUID features (AVX512F / AVX512VL are listed above)
+ignore __AVX10_1__,__AVX10_1_512__  the AVX-512 extensions of Granite Rapids under one version number, no instructions of its own (all listed above)
 ignore __LWP__        AMD Lightweight Profiling, needs OS enabling (XCR0 bit 62), intrinsic only
