@@ -1204,7 +1204,7 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
         // in units of the largest |F| of the group (tiny values 0: no denormals)
         double fm = 0;
         for (size_t k = 0; k < m * n; ++k) fm = std::max(fm, std::fabs(F[p0 * n + k]));
-        if (fm == 0) continue;
+        if (fm < std::numeric_limits<double>::min()) continue;  // 1 / fm overflows for subnormal values
         const double fi = 1 / fm;
         std::memset(static_cast<void*>(Fg), 0, 2 * n * sizeof(vf));
         float* ff = reinterpret_cast<float*>(Fg);
