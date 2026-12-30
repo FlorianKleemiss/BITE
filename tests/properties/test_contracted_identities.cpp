@@ -334,3 +334,36 @@ TEST_CASE("DensityFitter: B tensor reproduces the fitted integrals, RI-J, pair b
   ov.metric = FitMetric::Overlap;
   CHECK_THROWS_AS(DensityFitter(aux, ov).b_tensor_packed(orb), std::invalid_argument);
 }
+
+TEST_CASE("contract_3c_coefficients with a pair mask: J of the masked-in pairs, zero elsewhere") {
+  const auto at = water();
+  const Basis orb = load_basis(at, "def2-tzvp"), aux = load_basis(at, "def2-universal-jkfit");
+  const std::size_t n = orb.nbf(), m = aux.nbf(), ns = orb.nshell();
+  Vec c(m);
+  for (std::size_t P = 0; P < m; ++P) c[P] = std::sin(1.3 * static_cast<double>(P));
+  std::vector<unsigned char> mask(ns * (ns + 1) / 2);
+  for (std::size_t p = 0; p < mask.size(); ++p) mask[p] = p % 3 == 0;
+  for (FitMetric met : {FitMetric::Coulomb, FitMetric::Overlap})
+    for (int threads : {1, 4}) {
+      ExecOptions o;
+      o.nthreads = threads;
+      const Vec J = contract_3c_coefficients(orb, aux, met, c, o);
+      o.pair_mask = mask;
+      const Vec Jm = contract_3c_coefficients(orb, aux, met, c, o);
+      std::size_t bad = 0;
+      for (std::size_t i = 0; i < ns; ++i)
+        for (std::size_t j = 0; j < ns; ++j) {
+          const ShellView a = orb.shell(i), b = orb.shell(j);
+          const std::size_t hi = std::max(i, j), lo = std::min(i, j);
+          for (std::size_t x = 0; x < static_cast<std::size_t>(a.nfunc); ++x)
+            for (std::size_t y = 0; y < static_cast<std::size_t>(b.nfunc); ++y) {
+              const std::size_t k = (a.offset + x) * n + b.offset + y;
+              bad += mask[hi * (hi + 1) / 2 + lo] ? Jm[k] != J[k] : Jm[k] != 0.0;
+            }
+        }
+      CHECK(bad == 0);
+    }
+  ExecOptions o;
+  o.pair_mask = std::span<const unsigned char>(mask).first(mask.size() - 1);
+  CHECK_THROWS_AS(contract_3c_coefficients(orb, aux, FitMetric::Coulomb, c, o), std::invalid_argument);
+}
