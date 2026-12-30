@@ -899,12 +899,12 @@ typedef std::int32_t vi8 __attribute__((vector_size(32)));
 BITE_SIMD_INLINE float store_row(const float* a, std::int16_t* out) {
   const vi8 sign = vi8{} + std::numeric_limits<std::int32_t>::min();
   const vf v = vload(a);
-  const vi8 vb = std::bit_cast<vi8>(v);
-  const vf av = std::bit_cast<vf>(vb & ~sign);
+  const vi8 vb = (vi8)v;  // the same bits; a call that returns a vector does not compile without AVX (System V ABI)
+  const vf av = (vf)(vb & ~sign);
   float m = 0;
   for (int i = 0; i < 8; ++i) m = av[i] > m ? av[i] : m;
   const float f = m > 1e-30f ? 32767.0f / m : 0.0f;
-  const vf half = std::bit_cast<vf>((vb & sign) | std::bit_cast<vi8>(vf{} + 0.5f));  // 0.5 with the sign of v
+  const vf half = (vf)((vb & sign) | (vi8)(vf{} + 0.5f));  // 0.5 with the sign of v
   const vs8 q = __builtin_convertvector(__builtin_convertvector(v * f + half, vi8), vs8);
   std::memcpy(out, &q, sizeof q);
   return m > 1e-30f ? m / 32767.0f : 0.0f;
