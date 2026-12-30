@@ -232,7 +232,31 @@ TEST_CASE("point potential: potentials kept between calls") {
   o.pp_store = &store;
   store.begin();
   contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
-  if (store.memory_bytes() > 0) CHECK_THROWS_AS(contract_point_potential(plan, 100, r.data(), F.data(), Gs.data(), o), std::invalid_argument);
+  if (store.memory_bytes() > 0) {
+    CHECK_THROWS_AS(contract_point_potential(plan, 100, r.data(), F.data(), Gs.data(), o), std::invalid_argument);
+    std::vector<double> r2(r);  // as many points, one moved
+    r2[3 * 650] += 0.5;
+    CHECK_THROWS_AS(contract_point_potential(plan, np, r2.data(), F.data(), Gs.data(), o), std::invalid_argument);
+    auto moved = water();
+    moved[1].position[0] += 0.1;
+    const PointPotentialPlan plan2(load_basis(moved, "def2-tzvp"));  // as many functions
+    CHECK_THROWS_AS(contract_point_potential(plan2, np, r.data(), F.data(), Gs.data(), o), std::invalid_argument);
+    contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);  // still of use for its own points
+    plain(F);
+    CHECK(max_rel(Gs, G) < 3e-5);
+  }
+  // filled at a loose threshold, read at a tight one: stored again
+  PointPotentialStore loose(std::size_t{1} << 30);
+  o.pp_store = &loose;
+  loose.begin();
+  o.screening.threshold = 1e-1;
+  contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+  contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+  o.screening.threshold = 1e-11;
+  plain(F);
+  CHECK(max_rel(Gs, G) > 3e-5);  // the loose result is not good enough for this check
+  contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+  CHECK(max_rel(Gs, G) < 3e-5);
 }
 
 #if BITE_HERMITE_FLOAT

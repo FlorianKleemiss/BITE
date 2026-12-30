@@ -171,6 +171,7 @@ struct ExecOptions {
   /// |A| |F| in a block of points is below it (relative error about 1e-7 of their part of G; infinity: all pairs), and
   /// leaves out primitive pairs below 0.3 x the screening threshold. For K on a grid (COSX) this takes a third to a half
   /// of the time. Default 0: everything in double precision, results as documented at contract_point_potential.
+  /// With workspace_bytes_max it is ignored, and so is pp_store.
   double single_below = 0.0;
   /// contract_point_potential with single_below: potentials kept between calls for the SAME points (null: none kept).
   class PointPotentialStore* pp_store = nullptr;

@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -36,9 +37,12 @@ struct PointPotentialStore::Impl {
     bool all = false;          // nothing else to compute
     std::vector<std::size_t> need;  // bytes of the pairs of each number of rows
     bool other = false;             // pairs that are never stored
+    double tau = 0.0;               // screening threshold the stored pairs are complete for
+    void clear() { e0.clear(), r0.clear(), e.reset(), a.reset(), scale.reset(), all = false, rows_max = 0; }
     std::size_t bytes() const { return e0.empty() ? 0 : sizeof(Entry) * e0.back() + 20 * std::size_t{r0.back()}; }
   };
   std::vector<Block> blk;
+  std::uint64_t key = 0;  // hash of the points and shells of the first call
   std::size_t max_bytes = 0;
   bool collect = true;  // only the largest |F| are taken, nothing is stored yet
   bool off = false;     // too little memory: not used

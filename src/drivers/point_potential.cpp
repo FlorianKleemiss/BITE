@@ -1151,12 +1151,28 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
 #if BITE_HERMITE_FLOAT
   // only when every pair is a candidate for the store (all in single precision) and no pair data are rebuilt per call
   Store* store = opt.pp_store && plan && plan->pd.size() == plan->npairs && std::isinf(opt.single_below) && !opt.pp_store->impl->off ? opt.pp_store->impl.get() : nullptr;
-  if (store && store->blk.empty()) store->blk.resize(nblk);
+  if (store) {
+    std::uint64_t key = 14695981039346656037u;
+    const auto add = [&key](std::uint64_t v) { key = (key ^ v) * 1099511628211u, key ^= key >> 32; };
+    const auto add3 = [&](const double* x) { for (int k = 0; k < 3; ++k) add(std::bit_cast<std::uint64_t>(x[k] + 0.0)); };  // -0 as 0
+    add(npts), add(ns);
+    for (size_t s = 0; s < ns; ++s) add(S.dim[s]), add(sz(S.v[s].nprim)), add(std::bit_cast<std::uint64_t>(S.v[s].exps[0])), add3(S.v[s].center);
+    for (size_t p = 0; p < npts; ++p) add3(pts + 3 * p);
+    if (store->blk.empty()) store->blk.resize(nblk), store->key = key;
+    if (store->key != key) throw std::invalid_argument("bite::contract_point_potential: pp_store of other points or another basis");
+  }
   const bool collect = store && store->collect;
   stored = store != nullptr;
-  // which blocks store in this call: all in the first one, later those with an F beyond what their pairs cover
+  // which blocks store in this call: all in the first one, later those with an F or a threshold beyond what their pairs cover
   std::vector<std::uint8_t> fillb(nblk, 0);
-  if (store && store->blk.size() != nblk) throw std::invalid_argument("bite::contract_point_potential: pp_store of other points");
+  struct Unfinished {  // a call that throws while it stores leaves its blocks empty, not half written
+    Store* store;
+    const std::vector<std::uint8_t>& fillb;
+    ~Unfinished() {
+      for (size_t b = 0; store && b < fillb.size(); ++b)
+        if (fillb[b]) store->blk[b].clear();
+    }
+  } unfinished{store, fillb};
   if (store) {
     drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
       Store::Block& sb = store->blk[b];
@@ -1176,12 +1192,13 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
         // a shell whose F was negligible may grow as long as it stays so against the block's largest
         const float big = *std::max_element(sb.cap.begin(), sb.cap.end());
         for (size_t s = 0; s < ns; ++s) fillb[b] |= m[s] > 5 * sb.cap[s] && m[s] > 1e-6f * big;  // a pair not stored is then below 5 tau
+        fillb[b] |= tau < sb.tau;
         if (fillb[b])
           for (size_t s = 0; s < ns; ++s) sb.cap[s] = std::max(sb.cap[s], m[s]);
       }
       if (fillb[b]) {
         for (float& c : sb.cap) c *= 1.5f;
-        sb.e0.clear(), sb.r0.clear(), sb.e.reset(), sb.a.reset(), sb.scale.reset(), sb.all = false, sb.rows_max = 0;
+        sb.clear(), sb.tau = tau;
       }
     });
   }
@@ -1562,6 +1579,9 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
 #endif
     drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) { block(b, st, false); });
   }
+#if BITE_HERMITE_FLOAT
+  unfinished.store = nullptr;
+#endif
 }
 
 #if !defined(BITE_ISA_AVX2_TU)

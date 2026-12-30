@@ -13,9 +13,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <new>
 #include <string>
 #include <vector>
@@ -362,4 +364,40 @@ TEST_CASE("allocation failure: ECP tables in a 4 MiB block that is emptied and r
   }
   CHECK(none.ang_doubles == 0);
   CHECK(run(none) == ref);
+}
+
+TEST_CASE("allocation failure: a store of point potentials is of use after a call that failed while it stored") {
+  const Basis orb = testing::load_basis(testing::water(), "def2-svp");
+  const std::size_t n = orb.nbf(), np = 300;
+  std::vector<double> r(3 * np), F(np * n), G(np * n), ref(np * n);
+  for (std::size_t i = 0; i < r.size(); ++i) r[i] = 3.0 * std::sin(1.7 * static_cast<double>(i));
+  for (std::size_t i = 0; i < F.size(); ++i) F[i] = std::cos(0.9 * static_cast<double>(i));
+  const PointPotentialPlan plan(orb);
+  ExecOptions o;
+  o.nthreads = 2;
+  o.screening.threshold = 1e-11;
+  o.single_below = std::numeric_limits<double>::infinity();
+  contract_point_potential(plan, np, r.data(), F.data(), ref.data(), o);
+  long failed = 0, bad = 0;
+  const auto store_and_read = [&](long k) {
+    PointPotentialStore store(std::size_t{1} << 30);
+    o.pp_store = &store;
+    store.begin();
+    release_memory();
+    g_countdown.store(k);
+    try {
+      contract_point_potential(plan, np, r.data(), F.data(), G.data(), o);
+    } catch (const std::bad_alloc&) {
+      ++failed;
+    }
+    g_countdown.store(-1);
+    for (int call = 0; call < 2; ++call) {
+      contract_point_potential(plan, np, r.data(), F.data(), G.data(), o);
+      for (std::size_t i = 0; i < G.size(); ++i) bad += !(std::fabs(G[i] - ref[i]) < 1e-3);
+    }
+  };
+  const long ncall = allocs_per_call([&] { store_and_read(-1); });
+  for (long k = 0; k <= ncall; ++k) store_and_read(k);
+  CHECK(bad == 0);
+  MESSAGE(failed << " injected failures gave std::bad_alloc");
 }
