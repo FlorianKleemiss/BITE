@@ -171,6 +171,9 @@ struct ExecOptions {
   double single_below = 0.0;
   /// contract_point_potential with single_below: potentials kept between calls for the SAME points (null: none kept).
   class PointPotentialStore* pp_store = nullptr;
+  /// contract_3c_coefficients: one byte per orbital shell pair i >= j (index i (i + 1) / 2 + j), the pairs with 0 are left
+  /// out (their J is zero). Empty: all pairs. (contract_3c_density leaves out a pair whose density is zero by itself.)
+  std::span<const unsigned char> pair_mask{};
 };
 
 /// A driver's per-thread scratch does not fit ExecOptions::workspace_bytes_max (C ABI: BITE_ERR_OUT_OF_MEMORY with
