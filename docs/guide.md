@@ -911,6 +911,7 @@ counted once in the estimate and taken off the cap before the threads, the rest 
 | `coulomb_4c_deriv_jk` (#49) | `Coulomb4cDerivJK` (`ndens`, `natoms`) | probe on four centres | reduction buffer + one accumulation slot (`2 x 2 ndens natoms 3 nbf^2` doubles) + the shell-pair data of all pairs (measured per shell class, decane/def2-SVP about 215 MB) | fewer threads; the accumulation window shrinks to what is left (bit-identical: chunks are folded in order); error |
 | `coulomb_3c_hessian_general` / `_lowrank`, `coulomb_2c_hessian_general` (#50) | `HessianGeneral` (`aux`, `ndens` = rank, `natoms` = natom; no `aux`: the 2c form on `orb`) | probe over every route | chunk accumulators (`<= 128` upper triangles of `3 natom`, at most 128 MiB), transposed c, rank-1 density | fewer threads; error (the chunk plan is fixed: results are bit-identical, so it cannot shrink) |
 | `RiExchange::exchange` | none: `RiExchange::thread_bytes(R)` | `nbf^2` + `O(nbf (R + 512))` doubles, `R` = columns of all densities | 0 (not counted: `buffer_bytes`, `3 ndens nbf^2` doubles, 2.25 copies of `C`) | fewer threads, error |
+| `RiExchange::exchange_response` | none: `RiExchange::response_thread_bytes(R)` | the larger of `nbf (max(R, 512) + 512)` and `nbf R` doubles | 0 (not counted: the shared buffer `response_buffer_bytes`) | fewer threads, error |
 | `multipole_hessian` | `MultipoleHessian` (`order`, `natoms` = natom) | probe | the larger of the slot array (`<= 32 MiB`) and the chunk accumulators | fewer threads; error |
 
 ```cpp
@@ -1108,7 +1109,7 @@ describe layouts, signs, screening and limits.
 | `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM. Small blocks are kept as float (section 11.3) |
 | `density_fitting.hpp` | `DensityFitter::b_tensor_packed`, `b_tensor_pairs` | `B = X (ab\|P)` with `X` the inverse square root of the metric, for RI-MP2 / RI-K style codes |
 | `derivatives.hpp` | `coulomb_4c_gradient` | gradient of `J`- and `K`-type four-centre energies from density pairs, without the derivative tensor |
-| `ri_exchange.hpp` | `RiExchange` (C: `bite_ri_exchange_*`) | the RI exchange matrix `K` of several densities from a stored B tensor, with rigorous per-orbital screening (below) |
+| `ri_exchange.hpp` | `RiExchange` (C: `bite_ri_exchange_*`) | the RI exchange matrix `K` of several densities from a stored B tensor, with rigorous per-orbital screening; the exchange of response densities for many perturbations at once (below) |
 | `density_fitting.hpp` | `ri_jk_gradient` | the same for RI-J/K energies of a `DensityFitter` (any omega), without the derivative tensor |
 | `drivers.hpp` | `mo_eri` (C++) | four-centre MO integrals in `out[p][q][r][s]`, from up to four different `[AO][MO]` coefficient matrices, without a dense AO tensor. Pack a subset of columns in a coefficient matrix to compute a slice of the output. |
 | `drivers.hpp` | `mo_eri_half` (C++) | the out-of-core form of `mo_eri`: one integral pass that hands a callback, per bra shell in order, the block transformed over the second, third and fourth indices (`a_size * nmo2 * nmo3 * nmo4` doubles, buffer reused after the call). Write the blocks to disk and finish with `out = C1^T * blocks` in row batches; `mo_eri` gives the same result to round-off but uses the bra pair symmetry, which the shell-ordered stream cannot, so it computes each integral quartet about half as often (unless nmo1 is much larger than nmo2, see the header). The header gives the working memory as a formula in the largest shell size, `nbf`, the MO dimensions and the thread count. |
@@ -1128,6 +1129,13 @@ std::vector<double> K(n * n), Kab(2 * n * n);
 rik.exchange(1, &nocc, Cocc.data(), K.data());      // K of Cocc Cocc^T, no factor 1/2
 const std::size_t no[2] = {na, nb};
 rik.exchange(2, no, Cab.data(), Kab.data());        // UHF: columns [Calpha Cbeta], K alpha then K beta
+
+const std::size_t np = 6;  // response: V[p] = K[Cocc Y[p]^T + Y[p] Cocc^T] Cocc (nbf x nocc) for np perturbations
+std::vector<double> Y(np * n * nocc, 0.1), V(np * n * nocc);
+std::vector<const double*> y;
+std::vector<double*> v;
+for (std::size_t p = 0; p < np; ++p) y.push_back(&Y[p * n * nocc]), v.push_back(&V[p * n * nocc]);
+rik.exchange_response(1, &nocc, Cocc.data(), np, y.data(), v.data());
 ```
 
 The columns may carry weights of any sign, so the eigenvectors and eigenvalues of a symmetric difference density work
@@ -1143,6 +1151,19 @@ calls; `release_buffers()` frees them. The scratch per thread is about `nbf^2` d
 total by `RiExchangeOptions::workspace_bytes_max` (fewer threads, then `workspace_limit_error`); in C the cap is the
 one of `bite_set_workspace_bytes_max`. A NaN or infinity in the columns, weights or `B` switches the screening off for
 the call and propagates.
+
+**Response densities.** Coupled-perturbed equations (CPHF, Hessians) need the exchange of `D[p] = C Y[p]^T + Y[p] C^T`, with
+the fixed occupied orbitals `C` and first-order orbitals `Y[p]`, for many perturbations at once, and of it only
+`V[p] = K[D[p]] C`: `exchange_response`, end of the example. The virtual-occupied block is `Cvirt^T V[p]`. Several
+densities (UHF) work as in `exchange()`; the output pointers are then ordered `V[p * ndens + d]`. The call never screens,
+whatever the threshold is: a response has no natural scale, and an iterative solver needs products that are linear in `Y`.
+`C` is half-transformed once per call and each row of `B` is gathered once for several perturbations: pass all perturbations
+of an iteration together. With few columns (occupied orbitals) `K` itself is never formed; with more than about `nbf / 3`
+per density (minimal basis sets) the call takes the way through `K`, which is then cheaper. The blocks of `V` must not
+overlap each other, `C` or `Y` (`std::invalid_argument`). The result is bit-identical for every thread count. Shared memory: `response_buffer_bytes(R,
+npert)`, at most `buffer_bytes` (or `16 (nbf + R) R` doubles if that is more), however large `npert` is; per thread
+`response_thread_bytes(R)`, under the same cap as `exchange()` (both without the packing buffers of the matrix products). C: `bite_ri_exchange_response`,
+`bite_ri_exchange_response_bytes`.
 
 ### Fourth derivatives of the basis functions (Laplacian meta-GGA Hessians)
 

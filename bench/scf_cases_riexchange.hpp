@@ -2,6 +2,7 @@
 // the significant pairs, built outside the timed run) with orbital-like columns that decay with the distance from a
 // chain of centres, screened at the default threshold against the unscreened path of the same object type. tetracontane
 // (extended: the screened path runs) and sucrose (compact: both take the unscreened path), def2-SVP + jkfit.
+// Response: exchange_response() of 12 perturbations with the same columns.
 // Run: bite_bench --suite scf --filter "ri_exchange"
 void scf_cases_riexchange(Ctx& c) {
   for (const auto& [label, atoms] : {std::pair<const char*, std::vector<Atom>>{"tetracontane", testing::alkane(40)},
@@ -36,5 +37,24 @@ void scf_cases_riexchange(Ctx& c) {
       };
     };
     scf_case(c, name, n * n, static_cast<double>(n * n), "elem", {1, 16}, run(1e-10), {{"unscreened", run(0.0), 1e-7}});
+
+    // response densities of 12 perturbations: one call for all against one call each
+    const std::size_t np = 12;
+    std::vector<double> Y(np * n * o);
+    for (std::size_t i = 0; i < Y.size(); ++i) Y[i] = 0.1 * std::sin(0.7 * static_cast<double>(i));
+    auto response = [&](std::size_t per) {
+      return [&, per](int nt, double* out) {
+        RiExchangeOptions op;
+        op.nthreads = nt;
+        op.threshold = 0.0;
+        RiExchange x(b, fit, pairs, B.data(), op);
+        std::vector<const double*> y;
+        std::vector<double*> v;
+        for (std::size_t p = 0; p < np; ++p) y.push_back(&Y[p * n * o]), v.push_back(out + p * n * o);
+        for (std::size_t p = 0; p < np; p += per) x.exchange_response(1, &o, C.data(), per, &y[p], &v[p]);
+      };
+    };
+    scf_case(c, name + " response", np * n * o, static_cast<double>(np * n * o),
+             "elem", {1, 16}, response(np), {{"one by one", response(1), 1e-7}});
   }
 }

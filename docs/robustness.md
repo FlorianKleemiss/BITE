@@ -63,7 +63,7 @@ the libFuzzer harness `tests/fuzz/fuzz_capi.cpp` (`-DBITE_BUILD_FUZZ=ON`, sectio
   does not exist, so the whole gradient is NaN (no error, the same in every build; it threw a backend-dependent
   exception before W52 q29).
 * **NaN or inf in the columns, weights or B tensor of `RiExchange`**: the call runs unscreened and the value propagates
-  into the `K` of its density, no error.
+  into the `K` of its density, no error. In `exchange_response` a value in `Y[p]` reaches the result of `p` only.
 * **NaN or inf in a basis** (centres, coefficients, exponents) is an error at construction, so that no integral class
   sees it (section 2). A hand-built `ShellView` given to an `Engine` is checked as described in `engine.hpp`.
 * **Duplicate shells** in an orbital basis: accepted, the overlap is singular, the integrals are correct. In an

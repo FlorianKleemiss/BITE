@@ -34,6 +34,16 @@ all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code
 
 ---
 
+## W53 M6 (`RiExchange::exchange_response`, branch claude/w53-m6)
+
+- Additions only: `RiExchange::exchange_response`, `response_thread_bytes`, `response_buffer_bytes`: exchange of the response densities
+  `C Y^T + Y C^T` of many perturbations, times `C` (`docs/guide.md`). C: `bite_ri_exchange_response`,
+  `bite_ri_exchange_response_bytes`. `exchange()` is unchanged.
+- `V` that overlaps `C`, `Y` or itself is refused with `std::invalid_argument` (first version of the branch: zeros without an error).
+- **On your side:** nothing.
+
+---
+
 ## W53 Q52 (time limit for the file of `StoredJK::create_streaming`, branch claude/w53-q52)
 
 - Additions: `bite::StreamWrite` and an overload of `StoredJK::create_streaming` that takes it; C

@@ -332,6 +332,49 @@ TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit")
           BITE_ERR_INVALID_ARGUMENT);
     CHECK(bite_ri_exchange_thread_bytes(cr.get(), 3, &tb) == BITE_OK);
     CHECK(tb == static_cast<int64_t>(rik.thread_bytes(3)));
+
+    Vec Y(2 * 3 * n), Ve(2 * 3 * n), Va(2 * 3 * n);  // response of two perturbations
+    for (std::size_t i = 0; i < Y.size(); ++i) Y[i] = 0.2 * static_cast<double>(i % 7) - 0.5;
+    const double* y[2] = {Y.data(), Y.data() + 3 * n};
+    double* v[4] = {Ve.data(), Ve.data() + 2 * n, Ve.data() + 3 * n, Ve.data() + 5 * n};
+    rik.exchange_response(2, nc, C.data(), 2, y, v);
+    const auto response = [&](const int64_t* c, int64_t nC, int64_t np, int64_t nY, int64_t nV) {
+      return bite_ri_exchange_response(cr.get(), 2, c, C.data(), nC, np, Y.data(), nY, Va.data(), nV);
+    };
+    REQUIRE(response(cnc, len(C), 2, len(Y), len(Va)) == BITE_OK);
+    CHECK(Va[0] != 0.0);
+    CHECK(same(Ve, Va));
+    CHECK(response(bad, len(C), 2, len(Y), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C) - 1, 2, len(Y), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C), 2, len(Y) - 1, len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C), -1, len(Y), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C), 2, len(Y), len(Va) - 1) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_ri_exchange_response(cr.get(), 2, cnc, C.data(), len(C), 0, nullptr, 0, nullptr, 0) == BITE_OK);
+    CHECK(bite_ri_exchange_response(nullptr, 2, cnc, C.data(), len(C), 2, Y.data(), len(Y), Va.data(), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    {  // V must not overlap Y or C, not even in one element; blocks that touch are fine
+      const Vec keep = Y;
+      const auto into = [&](const double* c, const double* yy, double* vv) {
+        return bite_ri_exchange_response(cr.get(), 2, cnc, c, len(C), 2, yy, len(Y), vv, len(Va));
+      };
+      CHECK(into(C.data(), Y.data(), Y.data()) == BITE_ERR_INVALID_ARGUMENT);
+      CHECK(std::string(bite_last_error()).find("overlap") != std::string::npos);
+      CHECK(same(Y, keep));
+      for (const Vec* in : {&C, &Y}) {
+        Vec m = *in;
+        m.resize(in->size() + Va.size(), 7.0);
+        const Vec before = m;
+        const double *c = in == &C ? m.data() : C.data(), *yy = in == &Y ? m.data() : Y.data();
+        CHECK(into(c, yy, m.data() + in->size() - 1) == BITE_ERR_INVALID_ARGUMENT);
+        CHECK(same(m, before));
+        CHECK(into(c, yy, m.data() + in->size()) == BITE_OK);
+        CHECK(same(Vec(m.begin() + static_cast<std::ptrdiff_t>(in->size()), m.end()), Ve));
+      }
+    }
+    int64_t bb = 0;
+    CHECK(bite_ri_exchange_response_bytes(cr.get(), 3, 2, &tb, &bb) == BITE_OK);
+    CHECK(tb == static_cast<int64_t>(rik.response_thread_bytes(3)));
+    CHECK(bb == static_cast<int64_t>(rik.response_buffer_bytes(3, 2)));
+    CHECK(bite_ri_exchange_response_bytes(cr.get(), 3, 2, nullptr, nullptr) == BITE_OK);
   }
 
   int64_t bytes = 0;

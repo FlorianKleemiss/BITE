@@ -6,6 +6,7 @@
 // waits only for tasks with smaller numbers, which are finished or running, so there is no deadlock and no barrier.
 // Every product goes to a private n x n block and is added to one of kLanes partial sums of K in task order
 // (add_in_turn): the same sum for every thread count without a private K per thread and density.
+// exchange_response() has its own, simpler layout (Impl::response).
 #include "bite/ri_exchange.hpp"
 
 #include <algorithm>
@@ -49,6 +50,15 @@ constexpr size_t kLanes = 4;
 constexpr size_t kMinHalf = 64;       // two buffers only if each holds this many Q
 constexpr size_t kMinProducts = 200; // product tasks per pass, at least, if the tiles are not smaller than
 constexpr size_t kMinTile = 64;       // this many functions
+// exchange_response(): Q per pass (fewer only if buffer_bytes asks for it), columns of one half-transform product, columns
+// (k, Q) of one product C^T Z (fewer, down to an eighth, if that gives less than kRespPieces of them), and result tiles per
+// pass, at least, while a tile keeps kRespTile rows.
+constexpr size_t kRespQMin = 128;
+constexpr size_t kRespColumns = 512;
+constexpr size_t kRespPiece = 1024;
+constexpr size_t kRespPieces = 64;
+constexpr size_t kRespProducts = 200;
+constexpr size_t kRespTile = 32;
 constexpr double kMinWork = 1e9;  // n^2 R naux below this (about 10 ms on 16 threads): the bounds cost more than they save
 constexpr double kPays = 0.7;     // screened path only if its estimated work is below this fraction of the full work
 constexpr double kDense = 0.5;    // fraction of function pairs in the list above which no orbital can be local
@@ -142,6 +152,17 @@ void linked_tasks(size_t n, int nt, std::atomic<bool>& stop, F&& f) {
   }
 }
 
+/// parallel_tasks with the thread number and the fault hook, for tasks that do not wait for each other.
+template <class F>
+void plain_tasks(size_t n, int nt, F&& f) {
+  drv::parallel_tasks(n, nt, [&](size_t t, drv::ThreadState& st) {
+    if (long k = static_cast<long>(t);
+        g_fault.load(std::memory_order_relaxed) == k && g_fault.compare_exchange_strong(k, -1))
+      throw std::runtime_error("bite::RiExchange: injected fault");
+    f(t, static_cast<size_t>(st.tid));
+  });
+}
+
 struct alignas(64) Counter {
   std::atomic<size_t> v{0};
 };
@@ -216,6 +237,14 @@ struct RiExchange::Impl {
     return (l == 0 ? K : lanes.data() + (l - 1) * nd * n * n) + d * n * n;
   }
 
+  void ready_scratch(size_t need, int nt, bool capped) {
+    if (capped)
+      for (Work& t : scratch)
+        if (t.buf.capacity() > need) t.buf.release();
+    if (scratch.size() < static_cast<size_t>(nt) || capped) scratch.resize(static_cast<size_t>(nt));
+    for (Work& t : scratch) t.buf.get(need);
+  }
+
   size_t thread_doubles(size_t R) const {
     const size_t q = std::min(kQGather, up8(nq));
     const size_t half = kmax * (up8(R) + q) + 16;
@@ -263,6 +292,27 @@ struct RiExchange::Impl {
 
   void localize(const std::vector<Segment>& seg, size_t R, int nt);
   void dense(const std::vector<Segment>& seg, size_t R, double* K, int nt);
+  /// response(), density with no columns, q auxiliary functions per pass: S = Zy Zo^T instead of C^T Z? By the operation
+  /// counts of a pass; S must fit in the place of My.
+  bool through_k(size_t no, size_t q) const { return n * (q + 2) < 3 * no * q && n <= no * no * q / n; }
+  /// Doubles one thread holds in response(): a block of factor rows and one of B rows, or a tile of V.
+  size_t response_doubles(size_t R) const {
+    return std::max(kmax * (up8(std::max(R, kRespColumns)) + std::min(kQGather, up8(nq))), n * up8(R)) + 16;
+  }
+  struct Plan {
+    size_t q, group;  // auxiliary functions and perturbations per pass
+  };
+  Plan response_plan(size_t R, size_t npert) const {
+    // a set (C or one Y[p]) takes (n + R) R doubles per auxiliary function: Z and C^T Z
+    const size_t fit = opt.buffer_bytes / detail::result_size({n + R, R, sizeof(double)});
+    size_t q = std::min(std::clamp(fit / (npert + 1), kRespQMin, kQGather), up8(nq));
+    if (fit / q < 2) q = std::min(q, std::max<size_t>(8, fit / 2));
+    q = q / 8 * 8;
+    const size_t group = std::min(std::max<size_t>(fit / q, 2) - 1, npert), passes = (npert + group - 1) / group;
+    return {q, (npert + passes - 1) / passes};  // equal groups
+  }
+  void response(size_t ndens, const size_t* ncol, size_t R, const double* C, size_t npert, const double* const* Y,
+                double* const* V, int nt);
   /// start(): clears K and readies the buffers, called once it is decided that this path runs
   bool screened(const std::vector<Segment>& seg, size_t R, double* K, int nt, const std::function<void()>& start);
   bool run(size_t ndens, const size_t* ncol, const double* C, double* K, const double* w, bool only_screened);
@@ -524,6 +574,113 @@ void RiExchange::Impl::dense(const std::vector<Segment>& seg, size_t R, double* 
     done.store(turn / kLanes + 1, std::memory_order_release);
   });
   stats = {false, 1.0, 1.0, np};
+}
+
+// With Zo = B C, Zy = B Y (per density): V = (Zo Zy^T + Zy Zo^T) C = Zo My^T + Zy Mo^T,
+// M[j][k Q] = sum_nu C[nu j] Z[nu k Q]: 6 n ncol operations per (k, Q). With many columns S = Zy Zo^T is cheaper, 2 n^2 per
+// (k, Q), and V = S C + S^T C, 4 n^2 ncol once per pass (through_k()). S takes the place of My.
+// A pass is a block of Q and a group of perturbations: the half transforms, one task per target function mu, which gathers
+// its B rows once for the whole group (and for C, in the first group of the block); then M; then V in tiles of rows. A tile
+// has one task per pass and the passes follow each other: its contributions arrive in a fixed order for any team.
+void RiExchange::Impl::response(size_t ndens, const size_t* ncol, size_t R, const double* C, size_t npert,
+                                const double* const* Y, double* const* V, int nt) {
+  const auto [q, group] = response_plan(R, npert);
+  la::blas_int(detail::result_size({group, R}), q, "bite::RiExchange: columns x auxiliary functions of a pass");
+  double* const Zo = z.get(detail::result_size({n + R, R, q, group + 1}));  // Zo[mu][k Q], Zy[mu][p][k Q], M[set][j][k Q]
+  double *const Zy = Zo + n * R * q, *const M = Zy + group * n * R * q;     // set 0: of Zo, 1 + p: of Zy
+  const size_t sets = std::max<size_t>(1, kRespColumns / R);  // perturbations per half-transform product
+  const size_t slot = R * q;                                  // doubles per row j of M, also in a last pass of fewer Q
+  std::vector<size_t> first(ndens, 0);
+  for (size_t d = 1; d < ndens; ++d) first[d] = first[d - 1] + ncol[d - 1];
+  struct Piece {
+    size_t d, a, e;  // columns [a, e) of (k, Q) of density d
+  };
+  std::vector<Piece> piece;
+  const bool any_k = std::any_of(ncol, ncol + ndens, [&](size_t no) { return no != 0 && through_k(no, q); });
+  size_t passes = 0;
+  for (size_t qa = 0; qa < nq; qa += q) {
+    const size_t m = std::min(q, nq - qa), lz = up8(m), ldo = R * lz;
+    const size_t width = std::clamp(group * ldo / kRespPieces / 8 * 8, kRespPiece / 8, kRespPiece);
+    piece.clear();
+    for (size_t d = 0; d < ndens; ++d)
+      if (!through_k(ncol[d], q))
+        for (size_t a = 0, len = ncol[d] * lz; a < len; a += width) piece.push_back({d, a, std::min(len, a + width)});
+    for (size_t g0 = 0; g0 < npert; g0 += group, ++passes) {
+      const size_t ng = std::min(group, npert - g0), ldy = ng * ldo;
+      plain_tasks(n, nt, [&](size_t mu, size_t tid) {
+        const size_t p0 = ptr[mu], k = ptr[mu + 1] - p0;
+        double *Bt = scratch[tid].buf.data(), *Wt = Bt + k * lz, *zo = Zo + mu * ldo, *zy = Zy + mu * ldy;
+        if (k == 0) {
+          if (g0 == 0) std::fill_n(zo, ldo, 0.0);
+          std::fill_n(zy, ldy, 0.0);
+          return;
+        }
+        for (size_t j = 0; j < k; ++j) {
+          const double* s = B + row[p0 + j] * na + q0 + qa;
+#if defined(__GNUC__)
+          if (j + 2 < k) {  // as in half()
+            const double* f = B + row[p0 + j + 2] * na + q0 + qa;
+            for (size_t e = 0; e < m; e += 8) __builtin_prefetch(f + e);
+          }
+#endif
+          std::memcpy(Bt + j * lz, s, m * sizeof(double));
+          std::fill(Bt + j * lz + m, Bt + (j + 1) * lz, 0.0);
+        }
+        const auto transform = [&](const double* const* F, size_t nset, double* out) {
+          const size_t lw = nset * R;
+          for (size_t j = 0; j < k; ++j)
+            for (size_t p = 0; p < nset; ++p)
+              std::copy_n(F[p] + static_cast<size_t>(src[p0 + j]) * R, R, Wt + j * lw + p * R);
+          la::gemm(true, false, static_cast<int>(lw), static_cast<int>(lz), static_cast<int>(k), 1.0, Wt, static_cast<int>(lw),
+                   Bt, static_cast<int>(lz), 0.0, out, static_cast<int>(lz), 1);
+        };
+        if (g0 == 0) transform(&C, 1, zo);
+        for (size_t p = 0; p < ng; p += sets) transform(Y + g0 + p, std::min(sets, ng - p), zy + p * ldo);
+      });
+      const size_t tiles =
+          std::clamp<size_t>((kRespProducts + ng * ndens - 1) / (ng * ndens), 1, std::max<size_t>(1, n / kRespTile));
+      const size_t s0 = g0 == 0 ? 0 : 1, nm = (ng + 1 - s0) * piece.size();
+      plain_tasks(nm + (any_k ? ng * ndens * tiles : 0), nt, [&](size_t t, size_t) {
+        if (t >= nm) {  // rows of S
+          t -= nm;
+          const size_t p = t / tiles / ndens, d = t / tiles % ndens, I = t % tiles, r0 = n * I / tiles, c0 = first[d];
+          if (!through_k(ncol[d], q)) return;
+          la::gemm(false, true, static_cast<int>(n * (I + 1) / tiles - r0), static_cast<int>(n), static_cast<int>(ncol[d] * lz), 1.0,
+                   Zy + r0 * ldy + p * ldo + c0 * lz, static_cast<int>(ldy), Zo + c0 * lz, static_cast<int>(ldo), 0.0,
+                   M + ((p + 1) * R + c0) * slot + r0 * n, static_cast<int>(n), 1);
+          return;
+        }
+        const size_t set = t / piece.size() + s0;
+        const Piece& x = piece[t % piece.size()];
+        const size_t c0 = first[x.d], at = c0 * lz + x.a;
+        la::gemm(true, false, static_cast<int>(ncol[x.d]), static_cast<int>(x.e - x.a), static_cast<int>(n), 1.0, C + c0,
+                 static_cast<int>(R), (set == 0 ? Zo : Zy + (set - 1) * ldo) + at, static_cast<int>(set == 0 ? ldo : ldy), 0.0,
+                 M + (set * R + c0) * slot + x.a, static_cast<int>(ldo), 1);
+      });
+      plain_tasks(ng * ndens * tiles, nt, [&](size_t t, size_t tid) {
+        const size_t p = t / tiles / ndens, d = t / tiles % ndens, I = t % tiles, no = ncol[d], c0 = first[d];
+        if (no == 0) return;
+        const size_t r0 = n * I / tiles, nr = n * (I + 1) / tiles - r0, ln = up8(no);
+        const int ir = static_cast<int>(nr), io = static_cast<int>(no), ik = static_cast<int>(no * lz);
+        double* w = scratch[tid].buf.data();
+        const double* My = M + ((p + 1) * R + c0) * slot;
+        if (through_k(no, q)) {
+          const int in = static_cast<int>(n);
+          la::gemm(false, false, ir, io, in, 1.0, My + r0 * n, in, C + c0, static_cast<int>(R), 0.0, w, static_cast<int>(ln), 1);
+          la::gemm(true, false, ir, io, in, 1.0, My + r0, in, C + c0, static_cast<int>(R), 1.0, w, static_cast<int>(ln), 1);
+        } else {
+          la::gemm(false, true, ir, io, ik, 1.0, Zo + r0 * ldo + c0 * lz, static_cast<int>(ldo), My, static_cast<int>(ldo), 0.0,
+                   w, static_cast<int>(ln), 1);
+          la::gemm(false, true, ir, io, ik, 1.0, Zy + r0 * ldy + p * ldo + c0 * lz, static_cast<int>(ldy), M + c0 * slot,
+                   static_cast<int>(ldo), 1.0, w, static_cast<int>(ln), 1);
+        }
+        double* v = V[(g0 + p) * ndens + d] + r0 * no;
+        for (size_t i = 0; i < nr; ++i)
+          for (size_t j = 0; j < no; ++j) v[i * no + j] += w[i * ln + j];
+      });
+    }
+  }
+  stats = {false, 1.0, 1.0, passes};
 }
 
 // The screened path, block by block of kQBlock auxiliary functions. Returns false (K untouched) if it would not pay.
@@ -821,11 +978,7 @@ bool RiExchange::Impl::run(size_t ndens, const size_t* ncol, const double* C, do
     drv::parallel_for(n, nt, [&](size_t m, drv::ThreadState&) {
       for (size_t d = 0; d < ndens * (kLanes - 1); ++d) std::fill_n(p.lanes.data() + (d * n + m) * n, n, 0.0);
     });
-    if (budget.active())
-      for (Work& t : p.scratch)
-        if (t.buf.capacity() > need) t.buf.release();
-    if (p.scratch.size() < static_cast<size_t>(nt) || budget.active()) p.scratch.resize(static_cast<size_t>(nt));
-    for (Work& t : p.scratch) t.buf.get(need);
+    p.ready_scratch(need, nt, budget.active());
   };
   p.Lf.resize(detail::result_size({n, R}));
   auto load = [&] {
@@ -862,6 +1015,66 @@ bool RiExchange::Impl::run(size_t ndens, const size_t* ncol, const double* C, do
         for (size_t j = b, je = std::min(i, b + kT); j < je; ++j) k[i * n + j] = k[j * n + i] = k[i * n + j] + k[j * n + i];
   });
   return true;
+}
+
+void RiExchange::exchange_response(size_t ndens, const size_t* ncol, const double* C, size_t npert, const double* const* Y,
+                                   double* const* V) {
+  Impl& p = *p_;
+  const size_t n = p.n;
+  if (ndens != 0 && ncol == nullptr) fail("ncol is null");
+  size_t R = 0;
+  for (size_t d = 0; d < ndens; ++d) {
+    if (ncol[d] > std::numeric_limits<size_t>::max() - R) throw std::length_error("bite::RiExchange: too many columns");
+    R += ncol[d];
+  }
+  if (detail::result_size({npert, n, R}) == 0) return;
+  if (C == nullptr || Y == nullptr || V == nullptr) fail("C, Y or V is null");
+  for (size_t k = 0; k < npert; ++k) {
+    if (Y[k] == nullptr) fail("a pointer in Y is null");
+    for (size_t d = 0; d < ndens; ++d)
+      if (ncol[d] != 0 && V[k * ndens + d] == nullptr) fail("a pointer in V is null");
+  }
+  {  // V is cleared before Y and C are read
+    using Range = std::pair<std::uintptr_t, std::uintptr_t>;
+    const auto range = [](const double* x, size_t len) {
+      return Range{reinterpret_cast<std::uintptr_t>(x), reinterpret_cast<std::uintptr_t>(x + len)};
+    };
+    std::vector<Range> v;
+    for (size_t k = 0; k < npert * ndens; ++k)
+      if (ncol[k % ndens] != 0) v.push_back(range(V[k], n * ncol[k % ndens]));
+    std::sort(v.begin(), v.end());
+    for (size_t k = 1; k < v.size(); ++k)
+      if (v[k].first < v[k - 1].second) fail("the blocks of V overlap each other");
+    for (size_t k = 0; k <= npert; ++k) {
+      const Range x = range(k == npert ? C : Y[k], n * R);
+      const auto at = std::lower_bound(v.begin(), v.end(), Range{x.second, 0});  // the first block that starts behind x
+      if (at != v.begin() && std::prev(at)->second > x.first) fail(k == npert ? "V overlaps C" : "V overlaps Y");
+    }
+  }
+  la::blas_int(n, up8(R), "bite::RiExchange: nbf x columns");
+  la::blas_int(std::max(R, kRespColumns), kQGather, "bite::RiExchange: columns x 512");
+  ExecOptions ex;
+  ex.nthreads = p.opt.nthreads;
+  ex.workspace_bytes_max = p.opt.workspace_bytes_max;
+  const size_t need = p.response_doubles(R);
+  const drv::WorkspaceBudget budget(ex, "bite::RiExchange", [&] {
+    drv::ThreadNeed t;
+    t.total = need;
+    return t;
+  });
+  const int nt = drv::resolve_threads(p.opt.nthreads);
+  p.stats = {};
+  drv::parallel_tasks(npert * ndens, nt, [&](size_t k, drv::ThreadState&) { std::fill_n(V[k], n * ncol[k % ndens], 0.0); });
+  if (p.nq == 0) return;
+  p.ready_scratch(need, nt, budget.active());
+  p.response(ndens, ncol, R, C, npert, Y, V, nt);
+}
+
+size_t RiExchange::response_thread_bytes(size_t R) const noexcept { return p_->response_doubles(R) * sizeof(double); }
+size_t RiExchange::response_buffer_bytes(size_t R, size_t npert) const {
+  if (R == 0 || npert == 0 || p_->n == 0 || p_->nq == 0) return 0;
+  const Impl::Plan pl = p_->response_plan(R, npert);
+  return detail::result_size({p_->n + R, R, pl.q, pl.group + 1, sizeof(double)});
 }
 
 size_t RiExchange::nbf() const noexcept { return p_->n; }

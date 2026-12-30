@@ -905,6 +905,17 @@ BITE_API int bite_ri_exchange_compute(bite_ri_exchange* rik, int64_t ndens, cons
 BITE_API int bite_ri_exchange_compute_if_screened(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol,
                                                   const double* C, int64_t nC, const double* w, int64_t nw, double* K,
                                                   int64_t nK, int* done);
+/* Exchange of response densities, npert perturbations at once: V[p][d] = K[C_d Y[p]_d^T + Y[p]_d C_d^T] C_d, unscreened.
+ * C: the fixed (occupied) orbitals, nbf x R row-major as above; Y: npert blocks of the same shape (nY = npert * nbf * R).
+ * V: overwritten, nV = npert * nbf * R: for each p the matrices V[p][d], nbf x ncol[d] row-major, one after the other.
+ * The virtual-occupied block of coupled-perturbed equations is Cvirt^T V. Bit-identical for every thread count. V must not
+ * overlap C or Y (BITE_ERR_INVALID_ARGUMENT). */
+BITE_API int bite_ri_exchange_response(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol, const double* C,
+                                       int64_t nC, int64_t npert, const double* Y, int64_t nY, double* V, int64_t nV);
+/* Upper bounds for that call: scratch of one thread (what the workspace cap counts; without the packing buffers of the
+ * matrix products) and the shared buffer (NULL: not wanted). */
+BITE_API int bite_ri_exchange_response_bytes(const bite_ri_exchange* rik, int64_t ncol_total, int64_t npert,
+                                             int64_t* thread_bytes, int64_t* buffer_bytes);
 /* Scratch of one thread for ncol_total columns (what the workspace cap counts). */
 BITE_API int bite_ri_exchange_thread_bytes(const bite_ri_exchange* rik, int64_t ncol_total, int64_t* bytes);
 /* The last call: 1 if the screened path ran, and its work relative to the unscreened one (NULL: not wanted). */

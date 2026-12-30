@@ -13,6 +13,7 @@
 //   rik.exchange(1, &nocc, Cocc, K);                           // RHF: K of the spin density Cocc Cocc^T
 //   const std::size_t no[2] = {na, nb};                        // UHF: C = [Calpha Cbeta], row-major nbf x (na + nb)
 //   rik.exchange(2, no, Cab, Kab);                             // K alpha, K beta
+//   rik.exchange_response(1, &nocc, Cocc, npert, Y, V);        // response: K of Cocc Y[p]^T + Y[p] Cocc^T, times Cocc
 //
 // SCREENING (RiExchangeOptions::threshold = tau). The columns of every density (separately for positive and negative
 // weights) are rotated among themselves into a pivoted Cholesky factor of D: exact, not iterative, K unchanged, and
@@ -98,9 +99,28 @@ class RiExchange {
   bool exchange_if_screened(std::size_t ndens, const std::size_t* ncol, const double* C, double* K,
                             const double* w = nullptr);
 
+  /// Exchange of response densities, for many perturbations p = 0 .. npert - 1 at once, projected on the fixed orbitals:
+  ///   V[p * ndens + d] = K[D_pd] C_d  (nbf x ncol[d], overwritten),   D_pd = C_d Y[p]_d^T + Y[p]_d C_d^T
+  /// with the exchange matrix K of the header comment, now of two different sets of columns. C: the fixed (occupied)
+  /// orbitals of all densities, nbf x R row-major as in exchange(); Y[p]: the same shape, any values (first-order
+  /// orbitals). That is what coupled-perturbed equations need: the virtual-occupied block is Cvirt^T V.
+  /// No screening, whatever the threshold: the scale of a response is arbitrary, and an iteration needs products that are
+  /// linear in Y. C is half-transformed once per call and the B rows are gathered once for several p: pass all
+  /// perturbations of an iteration together. Bit-identical for every number of threads; npert may change the last bits.
+  /// The blocks V[k] must not overlap each other, C or any Y[p] (std::invalid_argument).
+  void exchange_response(std::size_t ndens, const std::size_t* ncol, const double* C, std::size_t npert,
+                         const double* const* Y, double* const* V);
+  /// Upper bound of the bytes one thread holds during exchange_response() (counted by workspace_bytes_max), without the
+  /// packing buffers of the matrix products (BITE_BLAS=NONE: up to 256 x 2048 doubles and a small block more, usually far less; an external BLAS has its own).
+  std::size_t response_thread_bytes(std::size_t R) const noexcept;
+  /// Bytes of the shared buffer of exchange_response() (kept between calls, as the one of exchange()): at most
+  /// buffer_bytes, or 16 (nbf + R) R doubles if that is more. Apart from it and the threads nothing grows with npert.
+  std::size_t response_buffer_bytes(std::size_t R, std::size_t npert) const;
+
   std::size_t nbf() const noexcept;
   const RiExchangeStats& stats() const noexcept;
-  /// Bytes one thread holds during exchange() with R columns in total (counted by workspace_bytes_max).
+  /// Bytes one thread holds during exchange() with R columns in total (counted by workspace_bytes_max), without the packing
+  /// buffers of the matrix products.
   std::size_t thread_bytes(std::size_t R) const noexcept;
   /// Bytes the object holds now (tables and kept buffers; not B).
   std::size_t bytes() const noexcept;

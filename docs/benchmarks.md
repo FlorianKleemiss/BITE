@@ -3965,3 +3965,42 @@ the same call again, for which the old code still had its tables.
 RbH / def2-SVP at 8 threads (3 to 9 ms per call, n = 3): first call 0.96 to 1.02, repeated call 1.03 to 1.12, since the tables are built again.
 Results bit-identical (also iodobenzene and two W(CO)6 at 10 A). DUSK, W(CO)6 PBE0/def2-TZVP energy with `memory_mb=3000`:
 peak 3170 / 3165 -> 2828 / 2816 MB at 16 threads, 2865 -> 2683 MB at 8 threads.
+
+## AKL003G (shared), 2026-12-30: RI exchange of response densities, `RiExchange::exchange_response` (W53 M6, backlog row 53)
+
+16 threads, def2-SVP / def2-universal-jkfit, synthetic orbitals, B random at the size and pair density of the molecule; other jobs on the
+node; trend only (one sitting, best of 3 for glycine-3, one run for sucrose; the full K was timed in an earlier sitting). ms per perturbation:
+
+| buffer | glycine-3 (nbf 237, naux 1187, nocc 50, 72 pert.) | sucrose (nbf 432, naux 2143, nocc 91, 60 pert.) |
+|---|---|---|
+| 16 MB | 33.1 | - |
+| 32 MB | - | 285 |
+| 64 MB | 21.9 | - |
+| 128 MB | 20.5 | 223 |
+| 256 MB | 18.0 | 196 |
+| 512 MB | 19.5 | - |
+| 256 MB, prototype that forms the full K | 22.6 | 269 |
+
+In DUSK (analytic Hessian, B3LYP, block solver for the CPHF): wall time glycine-3 57.3 -> 44.5 s (0.78, 3 / 2 runs), sucrose 625.7 -> 486.6 s (0.78, 2 runs each). The
+Hessian changes by at most 2.7e-14 hartree/bohr^2. Part of that gain is DUSK's: before, each trial density was diagonalised and both
+halves transformed; with DUSK's own loops and the shared half transform the ratios are 0.865 (glycine-3) and 0.87 (sucrose, one run).
+
+Bench case, sucrose, 12 perturbations in one call against one call each (AKL006, shared, --quick): 0.64 at 1 thread, 0.65 at 16 threads.
+
+**Many columns** (2026-12-30, AKL002G, shared, 8 threads, best of 1 to 20). Time of the way through K relative to the one without it, 256 MB:
+
+| case | columns / nbf | through K / without |
+|---|---|---|
+| alanine def2-TZVP | 24 / 228 | 1.44 |
+| alanine def2-SVP | 24 / 119 | 1.07 |
+| glycine-3 def2-SVP | 40, 60, 70 / 237 | 1.34, 1.17, 1.07 |
+| glycine-3 def2-SVP | **79** / 237 | 1.02 (32 MB: 1.00) |
+| glycine-3 def2-SVP | 90, 110, 140 / 237 | 0.91, 0.82, 0.70 |
+| sucrose def2-SVP | 91, **144**, 200 / 432 | 1.31, 0.98, 0.88 |
+| decane STO-3G | 24, 32, 41 / 72 | 0.76, 0.67, 0.54 |
+| alanine STO-3G, 39 and 200 perturbations | 24 / 37 | 0.50, 0.51 |
+
+The operation counts put the limit at nbf / 3, and so do the times. The call decides for each density.
+
+Tried and dropped: forming the full K for few columns (above); `C^T Z` per whole orbital block instead of pieces of up to 1024 columns (sucrose 256 against
+196 ms). Bench case: `bench/scf_cases_riexchange.hpp` (`--suite scf --filter ri_exchange`).

@@ -69,6 +69,44 @@ int bite_ri_exchange_compute_if_screened(bite_ri_exchange* rik, int64_t ndens, c
   return compute(rik, ndens, ncol, C, nC, w, nw, K, nK, done);
 }
 
+int bite_ri_exchange_response(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol, const double* C, int64_t nC,
+                              int64_t npert, const double* Y, int64_t nY, double* V, int64_t nV) {
+  return guard([&] {
+    require(rik != nullptr, "RI exchange handle is NULL");
+    const std::size_t nd = count(ndens, "ndens"), np = count(npert, "npert"), n = rik->rik.nbf();
+    require(nd == 0 || ncol != nullptr, "ncol is NULL");
+    std::vector<std::size_t> nc;
+    std::size_t R = 0;
+    for (std::size_t d = 0; d < nd; ++d) {
+      nc.push_back(count(ncol[d], "ncol"));
+      require(nc.back() <= std::numeric_limits<std::size_t>::max() - R, "too many columns");
+      R += nc.back();
+    }
+    const std::size_t one = mul(n, R), all = mul(np, one);
+    check_in(C, nC, one, "C");
+    check_in(Y, nY, all, "Y");
+    check_out(V, nV, all, "V buffer");
+    if (all == 0) return;
+    std::vector<const double*> y;
+    std::vector<double*> v;
+    for (std::size_t p = 0; p < np; ++p) {
+      y.push_back(Y + p * one);
+      for (std::size_t d = 0, c = 0; d < nd; c += nc[d++]) v.push_back(V + p * one + n * c);
+    }
+    rik->rik.exchange_response(nd, nc.data(), C, np, y.data(), v.data());
+  });
+}
+
+int bite_ri_exchange_response_bytes(const bite_ri_exchange* rik, int64_t ncol_total, int64_t npert, int64_t* thread_bytes,
+                                    int64_t* buffer_bytes) {
+  return guard([&] {
+    require(rik != nullptr, "RI exchange handle is NULL");
+    const std::size_t R = count(ncol_total, "ncol_total"), np = count(npert, "npert");
+    if (thread_bytes) *thread_bytes = static_cast<int64_t>(rik->rik.response_thread_bytes(R));
+    if (buffer_bytes) *buffer_bytes = static_cast<int64_t>(rik->rik.response_buffer_bytes(R, np));
+  });
+}
+
 int bite_ri_exchange_thread_bytes(const bite_ri_exchange* rik, int64_t ncol_total, int64_t* bytes) {
   return guard([&] {
     require(rik != nullptr && bytes != nullptr, "NULL argument");
