@@ -883,6 +883,34 @@ BITE_API int bite_build_jk(const bite_basis* orb, int64_t ndens, const double* D
                                int64_t nJ, double* K, int64_t nK, const bite_exec_options* opts);
 /* ===== end of contracted drivers ============================================================== */
 
+/* ---- RI exchange from a stored B tensor, with LK screening (bite/ri_exchange.hpp) -------------- */
+typedef struct bite_ri_exchange bite_ri_exchange; /* opaque */
+/* B: the output of bite_fitter_b_tensor_pairs for the same orb, pairs and fitter (nB = bite_pair_blocks_size).
+ * It is NOT copied: keep it alive and unchanged until bite_ri_exchange_destroy (basis and fitter may go).
+ * threshold: every element of K is within threshold * ncol of the unscreened K (up to rounding); <= 0: no
+ * screening; 1e-10 is the C++ default. buffer_bytes: memory for half-transformed integrals, 0 = 256 MiB.
+ * nthreads <= 0: OpenMP default. The cap of bite_set_workspace_bytes_max is taken at creation. */
+BITE_API int bite_ri_exchange_create(bite_ri_exchange** out, const bite_basis* orb, const bite_fitter* fitter,
+                                     const int64_t* pairs, int64_t npair, const double* B, int64_t nB, int nthreads,
+                                     double threshold, int64_t buffer_bytes);
+BITE_API int bite_ri_exchange_destroy(bite_ri_exchange* rik);
+/* K[d][m][n] = sum_i w_i sum_Q Z[m][i][Q] Z[n][i][Q], i over the ncol[d] columns of density d, Z = C^T B. C: nbf x R
+ * row-major, R = sum of ncol, columns of density 0 first (nC = nbf * R). w: R weights of any sign, or NULL with
+ * nw = 0 (all 1). K: ndens * nbf^2, overwritten. Bit-identical for every thread count; one call at a time per
+ * handle. */
+BITE_API int bite_ri_exchange_compute(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol, const double* C,
+                                      int64_t nC, const double* w, int64_t nw, double* K, int64_t nK);
+/* The same, but only if the screened path runs: *done = 1 and K, or *done = 0 and K untouched (nothing to screen: the
+ * caller's own K builder may be the better choice). */
+BITE_API int bite_ri_exchange_compute_if_screened(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol,
+                                                  const double* C, int64_t nC, const double* w, int64_t nw, double* K,
+                                                  int64_t nK, int* done);
+/* Scratch of one thread for ncol_total columns (what the workspace cap counts). */
+BITE_API int bite_ri_exchange_thread_bytes(const bite_ri_exchange* rik, int64_t ncol_total, int64_t* bytes);
+/* The last call: 1 if the screened path ran, and its work relative to the unscreened one (NULL: not wanted). */
+BITE_API int bite_ri_exchange_screened(const bite_ri_exchange* rik, int* screened, double* half_fraction,
+                                       double* product_fraction);
+
 /* ---- stored four-centre integrals for repeated J/K builds ------------------------------------ */
 typedef struct bite_stored_jk bite_stored_jk;
 BITE_API int bite_stored_jk_bytes_needed(const bite_basis* orb, int64_t* bytes, const bite_exec_options* opts);

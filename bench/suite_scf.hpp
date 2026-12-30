@@ -614,6 +614,7 @@ void suite_scf_jk_scaling(Ctx& c) {
 #include "scf_cases_jengine.hpp"
 #include "scf_cases_moeri.hpp"
 #include "scf_cases_storedjk.hpp"
+#include "scf_cases_riexchange.hpp"
 #include "scf_cases_night.hpp"
 #include "scf_cases_rigrad.hpp"
 #include "scf_cases_hess3c.hpp"
@@ -639,6 +640,7 @@ void suite_scf(Ctx& c) {
   scf_cases_btensor(c);
   scf_cases_ecp(c);
   scf_cases_storedjk(c);
+  scf_cases_riexchange(c);
   scf_cases_moeri(c);
   scf_cases_pointpot(c);
   scf_cases_cosxgrid(c);

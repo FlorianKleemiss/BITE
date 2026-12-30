@@ -62,6 +62,8 @@ the libFuzzer harness `tests/fuzz/fuzz_capi.cpp` (`-DBITE_BUILD_FUZZ=ON`, sectio
   `ri_jk_gradient` with a NaN or inf in a density of a term with `ck != 0`: the exchange factorisation of that density
   does not exist, so the whole gradient is NaN (no error, the same in every build; it threw a backend-dependent
   exception before W52 q29).
+* **NaN or inf in the columns, weights or B tensor of `RiExchange`**: the call runs unscreened and the value propagates
+  into the `K` of its density, no error.
 * **NaN or inf in a basis** (centres, coefficients, exponents) is an error at construction, so that no integral class
   sees it (section 2). A hand-built `ShellView` given to an `Engine` is checked as described in `engine.hpp`.
 * **Duplicate shells** in an orbital basis: accepted, the overlap is singular, the integrals are correct. In an
@@ -79,7 +81,8 @@ the libFuzzer harness `tests/fuzz/fuzz_capi.cpp` (`-DBITE_BUILD_FUZZ=ON`, sectio
    caller; the `std::span` / `std::vector` overloads check lengths.
 3. **`Basis::shell(i)`, `Basis::offset(i)` with `i >= nshell()`**: unchecked in the kernels' hot path (assert only in
    debug builds). The C accessors (`bite_basis_shell_*`) check the index and return `INVALID_ARGUMENT`.
-4. **Lifetime in C++.** `PointPotentialPlan`, `DensityFitter` and `StoredJK` keep their own copy of the basis: they are
+4. **Lifetime in C++.** `RiExchange` (C `bite_ri_exchange`) keeps a pointer to the caller's B tensor, which must stay
+   alive and unchanged; it needs neither the basis nor the fitter after its construction. `PointPotentialPlan`, `DensityFitter` and `StoredJK` keep their own copy of the basis: they are
    usable after the `Basis` they were built from is destroyed (tested). In C the same holds for `bite_point_potential_plan`,
    `bite_fitter` and `bite_stored_jk` (tested under ASan). `PointPotentialGrid` (C `bite_point_potential_grid`) shares
    its plan's state: it stays usable after the plan is destroyed or moved (tested, also under ASan). A `ShellView`, the span returned by `Engine`, and an

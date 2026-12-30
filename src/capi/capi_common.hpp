@@ -1,5 +1,5 @@
 // Shared internals of the C API translation units (capi.cpp, capi_deriv.cpp, capi_contracted.cpp, capi_ecp.cpp,
-// capi_grid.cpp, capi_stored_jk.cpp):
+// capi_grid.cpp, capi_stored_jk.cpp, capi_ri_exchange.cpp):
 // handle definitions, the single thread-local error message returned by bite_last_error(), the status-code
 // guard and the argument-checking helpers. Internal header, not installed.
 #pragma once

@@ -296,6 +296,44 @@ TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit")
   CHECK(same(expected, actual));
   CHECK(bite_fitter_b_tensor_pairs_range(cf.get(), cb.h, cpairs, 2, 2, 1, nullptr, 0) == BITE_ERR_INVALID_ARGUMENT);
 
+  {  // RI exchange from that B tensor, two densities, one with weights
+    REQUIRE(bite_fitter_b_tensor_pairs(cf.get(), cb.h, cpairs, 2, nullptr, 0) == BITE_ERR_BUFFER_TOO_SMALL);
+    Vec T(nvalues);
+    fitter.b_tensor_pairs(basis, pairs, T.data());
+    const std::size_t n = basis.nbf(), nc[2] = {2, 1};
+    const int64_t cnc[2] = {2, 1}, bad[2] = {2, -1};
+    Vec C(3 * n), w = {1.0, -0.5, 2.0}, Ke(2 * n * n), Ka(2 * n * n);
+    for (std::size_t i = 0; i < C.size(); ++i) C[i] = 0.3 * static_cast<double>(i % 5) - 0.4;
+    RiExchangeOptions op;
+    op.nthreads = 2;
+    RiExchange rik(basis, fitter, pairs, T.data(), op);
+    rik.exchange(2, nc, C.data(), Ke.data(), w.data());
+    bite_ri_exchange* raw = nullptr;
+    CHECK(bite_ri_exchange_create(&raw, cb.h, cf.get(), cpairs, 2, T.data(), len(T) - 1, 2, 1e-10, 0) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_ri_exchange_create(&raw, cb.h, nullptr, cpairs, 2, T.data(), len(T), 2, 1e-10, 0) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(raw == nullptr);
+    REQUIRE(bite_ri_exchange_create(&raw, cb.h, cf.get(), cpairs, 2, T.data(), len(T), 2, 1e-10, 0) == BITE_OK);
+    const std::unique_ptr<bite_ri_exchange, decltype(&bite_ri_exchange_destroy)> cr(raw, bite_ri_exchange_destroy);
+    REQUIRE(bite_ri_exchange_compute(cr.get(), 2, cnc, C.data(), len(C), w.data(), 3, Ka.data(), len(Ka)) == BITE_OK);
+    CHECK(same(Ke, Ka));
+    CHECK(bite_ri_exchange_compute(cr.get(), 2, bad, C.data(), len(C), nullptr, 0, Ka.data(), len(Ka)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_ri_exchange_compute(cr.get(), 2, cnc, C.data(), len(C), nullptr, 0, Ka.data(), len(Ka) - 1) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_ri_exchange_compute(cr.get(), 2, cnc, C.data(), len(C) - 1, nullptr, 0, Ka.data(), len(Ka)) == BITE_ERR_INVALID_ARGUMENT);
+    int scr = -1;
+    int64_t tb = 0;
+    CHECK(bite_ri_exchange_screened(cr.get(), &scr, nullptr, nullptr) == BITE_OK);
+    CHECK(scr == 0);
+    int done = 7;
+    Ka[0] = -3.0;
+    CHECK(bite_ri_exchange_compute_if_screened(cr.get(), 2, cnc, C.data(), len(C), w.data(), 3, Ka.data(), len(Ka), &done) == BITE_OK);
+    CHECK(done == 0);  // compact: K untouched
+    CHECK(Ka[0] == -3.0);
+    CHECK(bite_ri_exchange_compute_if_screened(cr.get(), 2, cnc, C.data(), len(C), w.data(), 3, Ka.data(), len(Ka), nullptr) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_ri_exchange_thread_bytes(cr.get(), 3, &tb) == BITE_OK);
+    CHECK(tb == static_cast<int64_t>(rik.thread_bytes(3)));
+  }
+
   int64_t bytes = 0;
   REQUIRE(bite_stored_jk_bytes_needed(cb.h, &bytes, nullptr) == BITE_OK);
   CHECK(bytes == static_cast<int64_t>(StoredJK::bytes_needed(basis)));

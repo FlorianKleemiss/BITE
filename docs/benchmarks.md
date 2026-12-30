@@ -3865,3 +3865,84 @@ build (alanine def2-SVP / def2-TZVP, decane def2-SVP; 1e-12, 1e-10, 1e-8): at mo
 at most 4.7e-4 of the documented bound.
 Compile time, clang, best of 3: `coulomb_4c_tile` 5.1 s, `coulomb_4c_tile_grad` 3.9 s, `coulomb_4c_tile_l3` 2.6 s, `jk_gradient` 4.1 -> 4.6 s,
 `stored_jk` 46.8 -> 46.1 s (before the float blocks of M5).
+
+## AKL006 (shared), 2026-12-29: RI exchange with LK screening, `RiExchange` (W53 M2, backlog row 51)
+
+New builder `RiExchange` on a stored B tensor (`b_tensor_pairs`) against the K loop of DUSK 8ea8a18 (`RIBuilder::exchange`:
+B rows gathered per function, sequential dgemm, dsyrk per column slice into a private K per thread; no screening). Converged
+occupied orbitals, 16 threads, Xeon 8160, MKL, one process, builders in turn, best of 5 (`scratch/w53-m2/k6.sh`).
+"Work" = floating-point work of the half transform / of the products relative to the unscreened path; "error" = largest
+element of |K - K(tau = 0)|, "bound" = tau x occupied orbitals.
+
+| system (def2 basis + universal-jkfit) | nbf / nocc | tau | old -> new, s | ratio | work | error | bound |
+|---|---|---|---|---|---|---|---|
+| glycine-15 SVP | 1089 / 230 | 0 | 3.40 -> 3.22 | 0.946 | 1 / 1 | 1e-14 (to the old loop) | - |
+| | | 4e-12 | 3.40 -> 2.20 | 0.646 | 0.65 / 0.33 | 1.4e-12 | 9.2e-10 |
+| | | 1e-10 (default) | 3.40 -> 1.75 | 0.513 | 0.54 / 0.24 | 3.8e-11 | 2.3e-8 |
+| | | 4e-10 | 3.40 -> 1.56 | 0.460 | 0.49 / 0.20 | 1.4e-10 | 9.2e-8 |
+| tetracontane C40 SVP | 970 / 161 | 1e-10 | 1.68 -> 1.28 | 0.765 | 0.70 / 0.40 | 3.1e-11 | 1.6e-8 |
+| glycine-6 SVP (unscreened path chosen) | 450 / 95 | 1e-10 | 0.184 -> 0.150 | 0.817 | 1 / 1 | 0 | - |
+| C24 alkane SVP (same) | 586 / 97 | 1e-10 | 0.350 -> 0.284 | 0.813 | 1 / 1 | 0 | - |
+| sucrose SVP (same) | 432 / 91 | 1e-10 | 0.214 -> 0.171 | 0.797 | 1 / 1 | 0 | - |
+| sucrose TZVP (same) | 845 / 91 | 1e-10 | 0.758 -> 0.629 | 0.830 | 1 / 1 | 0 | - |
+| alanine SVP (same) | 119 / 24 | 1e-10 | 2.1 -> 2.0 ms | 0.967 | 1 / 1 | 0 | - |
+
+Single runs of a shared node, no intervals; the end-to-end runs below have them. Where the unscreened path is chosen,
+tau = 0 and tau > 0 differ by less than 2 % (sucrose). The norms cost 0.065 s once per geometry (glycine-15), 0.01 s or less for
+sucrose. memcmp of K at 1 / 3 / 16 / 48 threads: no difference (glycine-15, sucrose SVP and TZVP, all four tau).
+
+End to end, B3LYP RI-JK SCF in DUSK 8ea8a18 with and without a proposed patch that calls `RiExchange` (both built with this
+BITE), 16 threads, alternating order, ratio of the total wall time with 95 % interval:
+
+| system | tau | n | old -> new, s | ratio | ri_k ratio | max. energy difference, Eh |
+|---|---|---|---|---|---|---|
+| glycine-15 SVP | 1e-10 | 8 | 76.7 -> 51.0 | 0.665 [0.660, 0.669] | 0.582 | 7.6e-10 |
+| glycine-15 SVP | 3e-11 (the patch) | 6 | 87.5 -> 63.2 | 0.712 [0.687, 0.738] | 0.642 | 2.2e-10 |
+| sucrose TZVP | 1e-10 | 8 | 24.1 -> 22.5 | 0.932 [0.925, 0.939] | 0.880 | 2.3e-11 |
+| sucrose SVP | 1e-10 | 8 | 7.07 -> 6.43 | 0.907 [0.898, 0.916] | 0.813 | 5.9e-12 |
+| alanine SVP | 1e-10 | 8 | 0.391 -> 0.370 | 0.949 [0.941, 0.956] | 0.729 | 6e-14 |
+
+Same iteration counts in every run; peak working set 0.966 to 0.997 of the old one. Sucrose and alanine take the unscreened path,
+where tau has no effect.
+
+**Unscreened path with small passes, 2026-12-30.** The review found the unscreened path slower than DUSK's loops for many functions
+and a small buffer (whole SCF: 8 benzenes HF/def2-SVPD 1.51 at 16 threads, sucrose HF/def2-TZVP 1.085 at 48). Cause: DUSK gave the
+builder what its memory plan had left, 98 MB for the benzenes. Two half buffers then hold 24 Q each, so a pass had two product tasks
+for the whole team and gemm ran on 24 columns; DUSK's loop has one buffer and four tasks per thread. Now a pass is cut into at least
+200 products by dividing K into tiles (not below 64 functions), and two buffers are used only if each holds 64 Q. K build alone,
+ratio to DUSK's loop in the same process, best of 3 (benzenes, waters) or 5, shared nodes, no intervals (`scratch/w53-m2/n1.sh`, `n2.sh`):
+
+| case | buffer | threads | before | with tiles (96 products) | tiles, one buffer |
+|---|---|---|---|---|---|
+| 8 benzenes SVPD | 98 MB | 16 | 1.69 | 1.12 | 0.97 |
+| 8 benzenes SVPD | 98 MB | 48 | 2.88 | 0.93 | 0.90 |
+| sucrose TZVP | 190 MB | 48 | 1.13 | 0.86 | - |
+
+| case, 256 MB | threads | before | tiles, 96 products of 96 | tiles, 200 products of 64 (chosen) |
+|---|---|---|---|---|
+| 8 benzenes SVPD | 16 / 48 | 0.89 / 0.76 | 0.91 / 0.60 | 0.88 / 0.55 |
+| sucrose TZVP | 16 / 48 | 0.80 / 0.74 | 0.81 / 0.72 | 0.78 / 0.69 |
+| 27 waters SVPD | 16 / 48 | 0.93 / 0.80 | 0.90 / 0.74 | 0.89 / 0.71 |
+
+**When to screen.** Screened path forced, tau 1e-11, estimated work -> ratio to DUSK's loop at 16 / 48 threads: glycine-15 SVP 0.59 ->
+0.58 / 0.41; C40 SVP 0.85 -> 0.89 / 0.56; C40 TZVP 0.91 -> 1.16 / 0.58; C24 SVP 0.93 -> 0.95 / 1.21; 27 waters SVP 0.94 -> 1.09 / 0.75; two
+distant waters 0.50 -> 3.9 / 7.2 (0.1 ms). The limit is therefore 0.7 (was 0.8), and systems with nbf^2 R naux < 1e9 are never
+screened.
+
+End to end with the revised DUSK patch (screening only in the SCF's Fock builds, tau 1e-11, DUSK's own loops when it does not pay).
+AKL003G without other jobs, base / patch / patch with `RiExchange` also for the unscreened builds in turn, wall time, 95 % interval:
+
+| case | threads | n | base, s | patch | with unscreened `RiExchange` |
+|---|---|---|---|---|---|
+| glycine-15 B3LYP/SVP | 16 | 3 | 78.2 | 0.737 [0.685, 0.793] | - |
+| glycine-15 HF/SVP | 16 | 3 | 73.3 | 0.695 [0.652, 0.742] | - |
+| sucrose B3LYP/TZVP | 16 | 4 | 25.3 | 1.000 [0.992, 1.009] | 0.893 [0.887, 0.900] |
+| sucrose B3LYP/SVP | 16 | 4 | 7.38 | 0.998 [0.990, 1.006] | 0.901 [0.890, 0.911] |
+| alanine B3LYP/SVP | 16 | 4 | 0.393 | 1.001 [0.989, 1.013] | 0.961 [0.945, 0.978] |
+| 8 benzenes HF/SVPD | 16 | 3 | 106 | 1.017 [0.971, 1.066] | 1.012 [0.970, 1.056] |
+| sucrose HF/TZVP | 48 | 4 | 14.7 | 0.997 [0.992, 1.002] | 0.795 [0.785, 0.805] |
+
+Energy differences: patch 5.3e-11 Eh (B3LYP) and 2.6e-10 Eh (HF) for glycine-15, 0 where nothing is screened.
+
+Tried and dropped (unscreened path, sucrose, `scratch/w53-m2/k7.sh`, 3 runs): one Z buffer instead of two half-size ones (slower
+in all three cases), three (no clear difference). Bench case: `bench/scf_cases_riexchange.hpp` (`--suite scf --filter ri_exchange`).

@@ -392,6 +392,11 @@ void force_4c_fallback(bool on);
 /// default (256 MiB). Small values force many chunks on small bases. GLOBAL, process-wide setting read at the
 /// start of every point-potential call (affects calls on all threads): test-only, not for production use.
 void set_point_potential_chunk_doubles(std::size_t doubles);
+/// Test hook (ri_exchange.cpp): RiExchange objects made while it is on always take the screened path (threshold > 0 and
+/// finite input). GLOBAL, test-only.
+void set_ri_exchange_always_screen(bool on);
+/// Test hook: the next RiExchange task number `task` throws std::runtime_error (once); < 0: off. GLOBAL, test-only.
+void set_ri_exchange_fault(long task);
 /// Test hook (point_potential.cpp): the paths of issue #47 in point_potential / contract_point_potential (block
 /// tests of the screening, gathered contraction of partly kept blocks) on (default) or off. Off runs the per-point
 /// rule alone and the indexed contraction; the results are bit-identical either way. GLOBAL, process-wide, test-only.

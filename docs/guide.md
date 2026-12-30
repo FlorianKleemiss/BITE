@@ -907,6 +907,7 @@ counted once in the estimate and taken off the cap before the threads, the rest 
 | `coulomb_3c_deriv_atoms_mo` / `_half` (i51b) | `CoulombDerivAtomsMo` (`aux`, `natoms`, `nmo` = {nmo1, nmo2}, nmo1 = 0 for `_half`) | probe | one auxiliary shell of work blocks R, T1, T2, Y, W | fewer threads; blocks and phases take what is left (like a smaller `buffer_bytes`: rounding-level deviation about 1e-14), sized from the cap and the problem only (see below), so the same cap gives the same bytes at any `nthreads`, `OMP_NUM_THREADS` or core count; error |
 | `coulomb_4c_deriv_jk` (#49) | `Coulomb4cDerivJK` (`ndens`, `natoms`) | probe on four centres | reduction buffer + one accumulation slot (`2 x 2 ndens natoms 3 nbf^2` doubles) + the shell-pair data of all pairs (measured per shell class, decane/def2-SVP about 215 MB) | fewer threads; the accumulation window shrinks to what is left (bit-identical: chunks are folded in order); error |
 | `coulomb_3c_hessian_general` / `_lowrank`, `coulomb_2c_hessian_general` (#50) | `HessianGeneral` (`aux`, `ndens` = rank, `natoms` = natom; no `aux`: the 2c form on `orb`) | probe over every route | chunk accumulators (`<= 128` upper triangles of `3 natom`, at most 128 MiB), transposed c, rank-1 density | fewer threads; error (the chunk plan is fixed: results are bit-identical, so it cannot shrink) |
+| `RiExchange::exchange` | none: `RiExchange::thread_bytes(R)` | `nbf^2` + `O(nbf (R + 512))` doubles, `R` = columns of all densities | 0 (not counted: `buffer_bytes`, `3 ndens nbf^2` doubles, 2.25 copies of `C`) | fewer threads, error |
 | `multipole_hessian` | `MultipoleHessian` (`order`, `natoms` = natom) | probe | the larger of the slot array (`<= 32 MiB`) and the chunk accumulators | fewer threads; error |
 
 ```cpp
@@ -1104,10 +1105,41 @@ describe layouts, signs, screening and limits.
 | `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM. Small blocks are kept as float (section 11.3) |
 | `density_fitting.hpp` | `DensityFitter::b_tensor_packed`, `b_tensor_pairs` | `B = X (ab\|P)` with `X` the inverse square root of the metric, for RI-MP2 / RI-K style codes |
 | `derivatives.hpp` | `coulomb_4c_gradient` | gradient of `J`- and `K`-type four-centre energies from density pairs, without the derivative tensor |
+| `ri_exchange.hpp` | `RiExchange` (C: `bite_ri_exchange_*`) | the RI exchange matrix `K` of several densities from a stored B tensor, with rigorous per-orbital screening (below) |
 | `density_fitting.hpp` | `ri_jk_gradient` | the same for RI-J/K energies of a `DensityFitter` (any omega), without the derivative tensor |
 | `drivers.hpp` | `mo_eri` (C++) | four-centre MO integrals in `out[p][q][r][s]`, from up to four different `[AO][MO]` coefficient matrices, without a dense AO tensor. Pack a subset of columns in a coefficient matrix to compute a slice of the output. |
 | `drivers.hpp` | `mo_eri_half` (C++) | the out-of-core form of `mo_eri`: one integral pass that hands a callback, per bra shell in order, the block transformed over the second, third and fourth indices (`a_size * nmo2 * nmo3 * nmo4` doubles, buffer reused after the call). Write the blocks to disk and finish with `out = C1^T * blocks` in row batches; `mo_eri` gives the same result to round-off but uses the bra pair symmetry, which the shell-ordered stream cannot, so it computes each integral quartet about half as often (unless nmo1 is much larger than nmo2, see the header). The header gives the working memory as a formula in the largest shell size, `nbf`, the MO dimensions and the thread count. |
 | `fourier.hpp` | `fourier_overlap`, `contract_fourier_overlap`, `contract_fourier_overlap_adjoint` (C++) | products of real AOs integrated against `exp(+i k·r)`, as complex shell blocks or contracted structure factors. Pass wave vectors in inverse bohr, including any crystallographic factor of `2π`. The real adjoint maps complex weights back to a real symmetric AO matrix. |
+
+### RI exchange from the B tensor (`RiExchange`)
+
+```cpp
+const std::size_t n = basis.nbf(), nocc = 5, na = 5, nb = 4;
+std::vector<double> Cocc(n * nocc, 0.1), Cab(n * (na + nb), 0.1);  // orbitals, row-major nbf x columns
+const bite::DensityFitter fit(aux);
+const auto pairs = bite::coulomb_3c_significant_pairs(basis, aux, {});
+std::vector<double> B(bite::pair_blocks_size(basis, aux, pairs));
+fit.b_tensor_pairs(basis, pairs, B.data());
+bite::RiExchange rik(basis, fit, pairs, B.data());  // once per geometry; B must stay alive and unchanged
+std::vector<double> K(n * n), Kab(2 * n * n);
+rik.exchange(1, &nocc, Cocc.data(), K.data());      // K of Cocc Cocc^T, no factor 1/2
+const std::size_t no[2] = {na, nb};
+rik.exchange(2, no, Cab.data(), Kab.data());        // UHF: columns [Calpha Cbeta], K alpha then K beta
+```
+
+The columns may carry weights of any sign, so the eigenvectors and eigenvalues of a symmetric difference density work
+as well. `RiExchangeOptions::threshold` (tau, default 1e-10) bounds the error of **every** element of `K[d]` against
+the unscreened result by `tau * ncol[d]`; the measured errors are far smaller (`docs/benchmarks.md`). 0 switches the
+screening off. The columns are localized internally (pivoted Cholesky factor of the density), so canonical orbitals can
+be passed as they are. A compact molecule has nothing to screen: the unscreened path is then chosen automatically, and
+`stats()` tells which one ran and how much work was left. A program with a K builder of its own for that case calls
+`exchange_if_screened()` (C: `bite_ri_exchange_compute_if_screened`) instead: it returns `false` and leaves `K` untouched
+when there is nothing to screen. Results are bit-identical for every thread count and exactly
+symmetric. `buffer_bytes` (default 256 MiB, may change the last bits) holds the half-transformed integrals between
+calls; `release_buffers()` frees them. The scratch per thread is about `nbf^2` doubles (`thread_bytes(R)`), capped in
+total by `RiExchangeOptions::workspace_bytes_max` (fewer threads, then `workspace_limit_error`); in C the cap is the
+one of `bite_set_workspace_bytes_max`. A NaN or infinity in the columns, weights or `B` switches the screening off for
+the call and propagates.
 
 ### Fourth derivatives of the basis functions (Laplacian meta-GGA Hessians)
 

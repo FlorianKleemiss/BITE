@@ -15,6 +15,7 @@
 #include "bite/grid.hpp"
 #include "bite/point_potential.hpp"
 #include "bite/relativistic.hpp"
+#include "bite/ri_exchange.hpp"
 #include "bite/stored_jk.hpp"
 
 namespace bite {
