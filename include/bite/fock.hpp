@@ -44,9 +44,24 @@
 // 0.071 of the time of 69 single calls; docs/benchmarks.md 2026-12-24). The weights are block maxima over all
 // densities, so each density's J, K differ from its single call at the rounding / screening level only; the chunk
 // buffers grow with nd (buffer_bytes caps how many exist).
+//
+// SYMMETRY (optional ShellSymmetry argument of build_jk and StoredJK). The operations of a point group (or any
+// group) permute the shells. Only symmetry-unique shell quartets are then computed: the shell pairs are ordered so
+// that the orbit of each pair is contiguous, and of the quartets (P|Q), Q <= P, only the bra rows P that are the last
+// pair of their orbit O(P) run, with the degeneracy factor above times |O(P)|, or |O(P)| / 2 for Q in O(P), Q != P.
+// The J and K returned are then SKELETON matrices, not J and K: the caller has to average each of them over the
+// group, (1 / order) sum_g T_g^T X T_g with T_g the transformation of the basis functions, which gives the J and K
+// of the call without symmetry. THE CALLER'S DUTY: the densities must be invariant under the group (T_g D T_g^T = D);
+// this is not checked, and a density that is not gives wrong numbers. BITE needs the permutation of the shells
+// only, no rotation matrices. Checked (std::invalid_argument): images in range and permutations, the identity among
+// them, mapped shells equal in l, ncontr, exponents and coefficients, the operations a group with every permutation equally often, the
+// geometry (equal Schwarz factors of the pairs of two s shells within an orbit, 1e-8 relative; centres that carry
+// no s shell are not checked), and no ExecOptions::nonsymmetric_k together with a symmetry. A null pointer or
+// order <= 1 means no symmetry (the same bits as without the argument).
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <vector>
 
@@ -55,15 +70,23 @@
 
 namespace bite {
 
+/// The shell permutations of a symmetry group (see SYMMETRY above). order = number of operations, the identity
+/// included; image[g * nshell + s] = the shell that operation g maps shell s onto. The array is not owned.
+struct ShellSymmetry {
+  std::size_t order = 0;
+  const std::uint32_t* image = nullptr;
+};
+
 /// J and/or K for ndens densities (D: ndens * nbf^2 doubles). J or K may be null (not computed); each
 /// non-null output receives ndens * nbf^2 doubles (overwritten).
-void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt = {});
+void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt = {},
+              const ShellSymmetry* sym = nullptr);
 
 struct JKResult {
   std::vector<double> J, K;  ///< empty if not requested
 };
 /// ndens = D.size() / nbf^2 (must divide exactly).
 JKResult build_jk(const Basis& orb, std::span<const double> D, bool want_j = true, bool want_k = true,
-                  const ExecOptions& opt = {});
+                  const ExecOptions& opt = {}, const ShellSymmetry* sym = nullptr);
 
 }  // namespace bite

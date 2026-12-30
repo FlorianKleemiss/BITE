@@ -21,6 +21,7 @@ namespace bite {
 struct StoredJK::Impl {
   Basis basis;
   double omega = 0.0, tau_b = 0.0;
+  std::vector<std::uint32_t> image;     // symmetry: ShellSymmetry::image (order * nshell), empty without
   std::vector<drv::ctr::PairIJ> pairs;  // kept shell pairs, decreasing Q
   std::vector<double> q;                // their Schwarz factors
   std::vector<std::uint64_t> nq;        // stored kets of bra row p: 0 .. nq[p]-1
