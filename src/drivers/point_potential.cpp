@@ -776,6 +776,378 @@ void run(const Basis& basis, size_t npts, const double* pts, const double* F, do
   }
 }
 
+// ---- contracted potentials of one density with ExecOptions::single_below > 0 ----------------------------------------
+constexpr size_t kGroup = 8;  // points kept or dropped together (a divisor of kBlock)
+
+// Vector of T for the products below: BITE's for double, 8 floats
+template <class T>
+struct Vec {
+  using type = simd::vd;
+  static constexpr int n = simd::width;
+  static BITE_SIMD_INLINE type set1(double x) { return simd::set1(x); }
+  static BITE_SIMD_INLINE type fma(type a, type b, type c) { return simd::fmadd(a, b, c); }
+};
+#if BITE_HERMITE_FLOAT
+typedef float vf __attribute__((vector_size(32)));
+template <>
+struct Vec<float> {
+  using type = vf;
+  static constexpr int n = 8;
+  static BITE_SIMD_INLINE type set1(float x) { return vf{} + x; }
+  static BITE_SIMD_INLINE type fma(type a, type b, type c) {
+#if BITE_SIMD_HW_FMA && BITE_SIMD_HAS_BUILTIN(__builtin_elementwise_fma)
+    return __builtin_elementwise_fma(a, b, c);
+#else
+    return a * b + c;
+#endif
+  }
+};
+#endif
+template <class T>
+BITE_SIMD_INLINE typename Vec<T>::type vload(const T* p) {
+  typename Vec<T>::type r;
+  std::memcpy(&r, p, sizeof r);
+  return r;
+}
+template <class T>
+BITE_SIMD_INLINE void vstore(T* p, typename Vec<T>::type v) {
+  std::memcpy(p, &v, sizeof v);
+}
+
+// A[row][point] = sum_k E[k][row] V[k][point] over a tile of NR rows and NG groups of points
+template <int NR, int NG, class T>
+inline void tile(size_t nk, const T* E, size_t ldE, const T* V, size_t ldv, T* A) {
+  constexpr int W = Vec<T>::n, NV = NG * static_cast<int>(kGroup) / W;
+  typename Vec<T>::type acc[NR][NV];
+  BITE_UNROLL_FULL
+  for (int r = 0; r < NR; ++r)
+    BITE_UNROLL_FULL
+    for (int v = 0; v < NV; ++v) acc[r][v] = Vec<T>::set1(0);
+  for (size_t k = 0; k < nk; ++k, E += ldE, V += ldv)
+    BITE_UNROLL_FULL
+    for (int r = 0; r < NR; ++r) {
+      const auto e = Vec<T>::set1(E[r]);
+      BITE_UNROLL_FULL
+      for (int v = 0; v < NV; ++v) acc[r][v] = Vec<T>::fma(e, vload(V + v * W), acc[r][v]);
+    }
+  for (int r = 0; r < NR; ++r)
+    for (int v = 0; v < NV; ++v) vstore(A + static_cast<size_t>(r) * ldv + v * W, acc[r][v]);
+}
+
+// A = E^T V for the few rows of a shell pair, np a multiple of kGroup. A BLAS call per (pair, block) spent most of its
+// time outside the arithmetic (8 GFlop/s per core for def2-SVP).
+template <class T>
+inline void et_v(size_t nrows, size_t np, size_t nk, const T* E, size_t ldE, const T* V, size_t ldv, T* A) {
+  constexpr size_t G2 = 2 * kGroup;
+  for (size_t r = 0; r < nrows;) {
+    const size_t left = nrows - r, nr = left >= 4 ? 4 : left;
+    auto go = [&]<int NR>() {
+      size_t p = 0;
+      if constexpr (NR == 1)
+        for (; p + 2 * G2 <= np; p += 2 * G2) tile<NR, 4>(nk, E + r, ldE, V + p, ldv, A + r * ldv + p);
+      if constexpr (sizeof(T) == 4)
+        for (; p + G2 <= np; p += G2) tile<NR, 2>(nk, E + r, ldE, V + p, ldv, A + r * ldv + p);
+      for (; p < np; p += kGroup) tile<NR, 1>(nk, E + r, ldE, V + p, ldv, A + r * ldv + p);
+    };
+    nr == 4 ? go.template operator()<4>() : nr == 3 ? go.template operator()<3>() : nr == 2 ? go.template operator()<2>() : go.template operator()<1>();
+    r += nr;
+  }
+}
+
+// G_x += sum_y A_xy F_y and, unless the pair is diagonal, G_y += sum_x A_xy F_x at the points of the groups kept
+template <class T>
+inline void digest(size_t da, size_t db, bool diag, const std::uint32_t* grp, size_t ng, const T* A, size_t lda,
+                   const T* Fa, const T* Fb, T* Ga, T* Gb, size_t ld) {
+  constexpr size_t W = Vec<T>::n;
+  for (size_t g = 0; g < ng; ++g)
+    for (size_t l = 0; l < kGroup; l += W) {
+      const size_t o = grp[g] + l;
+      const T* a = A + g * kGroup + l;
+      for (size_t x = 0; x < da; ++x) {
+        auto gx = vload(Ga + x * ld + o);
+        const auto fx = vload(Fa + x * ld + o);
+        for (size_t y = 0; y < db; ++y) {
+          const auto v = vload(a + (x * db + y) * lda);
+          gx = Vec<T>::fma(v, vload(Fb + y * ld + o), gx);
+          if (!diag) vstore(Gb + y * ld + o, Vec<T>::fma(v, fx, vload(Gb + y * ld + o)));
+        }
+        vstore(Ga + x * ld + o, gx);
+      }
+    }
+}
+
+// Bound of the Hermite potentials (2 pi / p) R_tuv(p, r) of order n = t + u + v at distances >= d, n <= kPrimL:
+//   (2 pi / p) min(near_n (2 p)^(n/2), sqrt(pi / p) / 2 far_n n! / d^(n+1)),
+// near_n and far_n the suprema over r and the components, computed numerically and rounded up
+constexpr int kPrimL = 8;
+constexpr double kPrimFrac = 0.3;
+constexpr double kNear[kPrimL + 1] = {1.0, 0.269, 0.334, 0.330, 0.601, 0.942, 2.144, 4.39, 11.7};
+constexpr double kFar[kPrimL + 1] = {1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 1.25 * 5040.0, 1.7 * 40320.0};  // far_n n!
+inline double prim_bound(int L, double p, double d, const double* w) {
+  const double s2p = std::sqrt(2.0 * p), hf = 0.5 * std::sqrt(kPi / p), id = d > 0.0 ? 1.0 / d : std::numeric_limits<double>::infinity();
+  double sum = 0.0, nf = 1.0, ff = hf * id;
+  for (int n = 0; n <= L; ++n, nf *= s2p, ff *= id) sum += w[n] * std::min(kNear[n] * nf, kFar[n] * ff);
+  return 2.0 * kPi / p * sum;
+}
+
+// A pair with work in a block: its groups as bits, sp: in single precision
+struct Kept {
+  std::uint32_t q;
+  std::uint16_t groups;
+  bool sp;
+};
+static_assert(kBlock / kGroup == 16, "Kept::groups");
+inline void prefetch(const void* p, size_t bytes) {
+#if defined(__clang__) || defined(__GNUC__)
+  for (size_t o = 0; o < bytes; o += 64) __builtin_prefetch(static_cast<const char*>(p) + o);
+#else
+  (void)p, (void)bytes;
+#endif
+}
+
+
+// G = contract_point_potential of one density, omega = 0, screening on and F finite (the caller checks): run() with
+//   - points kept in groups of kGroup, so that the digestion runs over whole vectors,
+//   - primitive pairs left out whose bound in the block is below kPrimFrac tau,
+//   - the point-charge formula for the primitive pairs far from the whole block,
+//   - single precision for the pairs whose bound in the block is below opt.single_below.
+// The screening of (pair, block) and (pair, point) is that of run(), rounded towards keeping. Every block is one task
+// summed in pair order: the result does not depend on the thread count.
+void run_mixed(const Basis& basis, size_t npts, const double* pts, const double* F, double* out, const ExecOptions& opt,
+               const Plan* plan, double tau) {
+  std::optional<Shells> own_shells;
+  const Shells& S = plan ? plan->S : own_shells.emplace(basis);
+  const size_t n = S.nbf, ns = S.size(), nblk = (npts + kBlock - 1) / kBlock;
+  std::vector<double> fblk(nblk, 0.0);
+  drv::parallel_for(nblk, opt.nthreads, [&](size_t b, ThreadState&) {
+    const size_t g0 = b * kBlock * n, g1 = std::min(npts, (b + 1) * kBlock) * n;
+    std::fill(out + g0, out + g1, 0.0);
+    double fm = 0.0;
+    for (size_t k = g0; k < g1; ++k) fm = std::max(fm, std::fabs(F[k]));
+    fblk[b] = fm;
+  });
+  const double fglob = *std::max_element(fblk.begin(), fblk.end());
+
+  // the shell pairs that matter anywhere, in natural order (listed by row in parallel), in chunks of bounded pair data
+  std::vector<drv::Envelope> env(plan ? 0 : ns);
+  for (size_t s = 0; s < env.size(); ++s) env[s] = drv::shell_envelope(S.v[s], S.ang);
+  std::vector<std::vector<PairInfo>> rows(ns);
+  drv::parallel_for(ns, opt.nthreads, [&](size_t i, ThreadState&) {
+    for (size_t j = 0; j <= i; ++j) {
+      const drv::PairEnvelope pe = plan ? plan->env[packed(i, j)] : drv::pair_envelope(env[i], env[j]);
+      if (pe.S * 2.0 * std::sqrt(pe.p / kPi) * fglob < tau) continue;
+      rows[i].push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j), pe});
+    }
+  });
+  std::vector<PairInfo> pairs;
+  const size_t chunk_cap = g_chunk_doubles.load(std::memory_order_relaxed);
+  std::vector<size_t> chunk{0};
+  size_t acc = 0;
+  for (const auto& row : rows)
+    for (const PairInfo& p : row) {
+      pairs.push_back(p);
+      acc += sz(S.v[p.i].nprim * S.v[p.j].nprim * md::nherm(S.v[p.i].l + S.v[p.j].l)) * (S.dim[p.i] * S.dim[p.j] + 4);
+      if (acc >= chunk_cap) chunk.push_back(pairs.size()), acc = 0;
+    }
+  if (chunk.back() != pairs.size()) chunk.push_back(pairs.size());
+
+  const double ptau = kPrimFrac * tau;
+  for (size_t c = 0; c + 1 < chunk.size(); ++c) {
+    const size_t c0 = chunk[c], np = chunk[c + 1] - c0;
+    std::vector<const kernel::ShellPairData*> pd(np, nullptr);
+    size_t nmiss = np;
+    if (plan) {
+      nmiss = 0;
+      for (size_t q = 0; q < np; ++q)
+        if (!(pd[q] = plan->pd_at(packed(pairs[c0 + q].i, pairs[c0 + q].j)))) ++nmiss;
+    }
+    std::vector<drv::PooledArena> arena(nmiss ? static_cast<size_t>(drv::resolve_threads(opt.nthreads)) : 0);
+    std::vector<kernel::ShellPairData> own(nmiss ? np : 0);
+    if (nmiss) drv::parallel_for(np, opt.nthreads, [&](size_t q, ThreadState& st) {
+      if (pd[q]) return;
+      const PairInfo& p = pairs[c0 + q];
+      own[q] = kernel::make_shell_pair_data(S.v[p.i], S.v[p.j], S.ang, *arena[static_cast<size_t>(st.tid)]);
+      pd[q] = &own[q];
+    });
+
+    // per primitive pair and Hermite order the largest sum of |E| of a row, for prim_bound.
+    // kPrimFrac: C40H56O4 def2-TZVP, tau 1e-11: max |dK| 2.6e-9, where the screening of whole pairs leaves 4.5e-8, for
+    // 7 % (full K) to 20 % (coarse grid) less time.
+    std::vector<size_t> ew0(np + 1, 0);
+    for (size_t q = 0; q < np; ++q) ew0[q + 1] = ew0[q] + (pd[q]->L <= kPrimL ? sz(pd[q]->nprim * (pd[q]->L + 1)) : 0);
+    std::vector<double> ew(ew0.back(), 0.0);
+    drv::parallel_for(np, opt.nthreads, [&](size_t q, ThreadState&) {
+      const auto& d = *pd[q];
+      if (ew0[q + 1] == ew0[q]) return;
+      for (int k = 0; k < d.nprim; ++k)
+        for (int r = 0; r < d.nrows; ++r) {
+          double sum[kPrimL + 1] = {};
+          int h = 0;
+          for (int t = 0; t <= d.L; ++t)
+            for (int u = 0; u <= d.L - t; ++u)
+              for (int v = 0; v <= d.L - t - u; ++v, ++h)
+                sum[t + u + v] += std::fabs(d.E[(sz(k) * sz(d.nherm) + sz(h)) * sz(d.nrows_pad) + sz(r)]);
+          double* w = ew.data() + ew0[q] + sz(k * (d.L + 1));
+          for (int m = 0; m <= d.L; ++m) w[m] = std::max(w[m], sum[m]);
+        }
+    });
+
+    std::vector<std::vector<Kept>> kept_t(static_cast<size_t>(drv::resolve_threads(opt.nthreads)));
+    drv::parallel_tasks(nblk, opt.nthreads, [&](size_t b, ThreadState& st) {
+      Workspace& ws = st.ws;
+      Workspace::Scope scope(ws);
+      const size_t g0 = b * kBlock, nb = std::min(npts, g0 + kBlock) - g0;
+      const size_t nbp = (nb + kGroup - 1) / kGroup * kGroup;  // the block in whole groups (padding: last point, F = 0)
+      // F and G of the block transposed to [function][point]: the per-pair products run along the points
+      double *Ft = ws.alloc_zero(n * nbp), *Gt = ws.alloc_zero(n * nbp);
+      for (size_t i = 0; i < nb; ++i)
+        for (size_t f = 0; f < n; ++f) Ft[f * nbp + i] = F[(g0 + i) * n + f];
+      // screening: max |F| per shell and point, its maximum over the block, the points and a sphere around them
+      double *fsh = ws.alloc_zero(ns * nbp), *fmx = ws.alloc_zero(ns), *px = ws.alloc(3 * nbp), ctr[3], rad = 0.0;
+      for (size_t s = 0; s < ns; ++s) {
+        double* m = fsh + s * nbp;
+        for (size_t x = 0; x < S.dim[s]; ++x) {
+          const double* f = Ft + (S.v[s].offset + x) * nbp;
+          for (size_t i = 0; i < nbp; ++i) m[i] = std::max(m[i], std::fabs(f[i]));
+        }
+        for (size_t i = 0; i < nbp; ++i) fmx[s] = std::max(fmx[s], m[i]);
+      }
+      for (size_t k = 0; k < 3; ++k) {
+        double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+        for (size_t i = 0; i < nbp; ++i) {
+          const double v = px[k * nbp + i] = pts[3 * (g0 + std::min(i, nb - 1)) + k];
+          lo = std::min(lo, v), hi = std::max(hi, v);
+        }
+        ctr[k] = 0.5 * (lo + hi);
+      }
+      for (size_t i = 0; i < nbp; ++i) {
+        const double x = px[i] - ctr[0], y = px[nbp + i] - ctr[1], z = px[2 * nbp + i] - ctr[2];
+        rad = std::max(rad, std::sqrt(x * x + y * y + z * z));
+      }
+      rad *= 1.0 + 1e-12;
+      auto floats = [&](size_t k) { return static_cast<float*>(static_cast<void*>(ws.alloc((k + 1) / 2))); };
+      // fsh / fscale and the points from the centre of the sphere in single precision
+      float *fsf = floats(ns * nbp), *pxf = floats(3 * nbp);
+      const double fscale = std::max(*std::max_element(fmx, fmx + ns), std::numeric_limits<double>::min());
+      for (size_t i = 0; i < ns * nbp; ++i) fsf[i] = static_cast<float>(fsh[i] / fscale);
+      for (size_t i = 0; i < 3 * nbp; ++i) pxf[i] = static_cast<float>(px[i] - ctr[i / nbp]);
+#if BITE_HERMITE_FLOAT
+      // F / fscale (tiny values 0: no denormals) and its G
+      float *Ff = floats(n * nbp), *Gf = floats(n * nbp);
+      for (size_t i = 0; i < n * nbp; ++i) {
+        const double f = Ft[i] / fscale;
+        Ff[i] = std::fabs(f) < 1e-20 ? 0.0f : static_cast<float>(f), Gf[i] = 0.0f;
+      }
+#endif
+      // The pairs with work first, then the integrals with the data of the next pairs on their way: the pair data of a
+      // large molecule (7 GB for 476 atoms) lie scattered in memory.
+      std::vector<Kept>& kept = kept_t[static_cast<size_t>(st.tid)];
+      kept.clear();
+      for (size_t q = 0; q < np; ++q) {
+        // the rule of run(): S fmax cap < tau or (S fmax)^2 < tau^2 r^2, first for the block (largest F, smallest
+        // distance), then per point; a group stays when one of its points does
+        const PairInfo& pi = pairs[c0 + q];
+        const double cap = 2.0 * std::sqrt(pi.env.p / kPi), sb = pi.env.S * std::max(fmx[pi.i], fmx[pi.j]);
+        const double cx = pi.env.P[0] - ctr[0], cy = pi.env.P[1] - ctr[1], cz = pi.env.P[2] - ctr[2];
+        const double dm = std::max(0.0, std::sqrt(cx * cx + cy * cy + cz * cz) * (1.0 - 1e-12) - rad);
+        if (sb * cap < tau || sb < tau * dm) continue;
+        // in single precision with F in units of fscale; the factor on S keeps what rounding could lose
+        const float *fi = fsf + pi.i * nbp, *fj = fsf + pi.j * nbp;
+        const float s = static_cast<float>(pi.env.S / tau * fscale * (1.0 + 1e-5)), sc = static_cast<float>(cap);
+        const float x = static_cast<float>(cx), y = static_cast<float>(cy), z = static_cast<float>(cz);
+        unsigned bits = 0;
+        for (size_t g = 0; g < nbp; g += kGroup) {
+          int any = 0;
+          for (size_t i = g; i < g + kGroup; ++i) {
+            const float dx = x - pxf[i], dy = y - pxf[nbp + i], dz = z - pxf[2 * nbp + i];
+            const float sf = s * (fi[i] > fj[i] ? fi[i] : fj[i]);
+            any |= static_cast<int>(sf * sc >= 1.0f) & static_cast<int>(sf * sf >= dx * dx + dy * dy + dz * dz);
+          }
+          bits |= static_cast<unsigned>(any) << (g / kGroup);
+        }
+        if (bits) kept.push_back({static_cast<std::uint32_t>(q), static_cast<std::uint16_t>(bits), sb * std::min(cap, 1.0 / dm) < opt.single_below});
+      }
+      for (size_t e = 0; e < kept.size(); ++e) {
+        if (e + 12 < kept.size()) prefetch(pd[kept[e + 12].q], sizeof(kernel::ShellPairData));
+        if (e + 4 < kept.size()) {
+          const kernel::ShellPairData& nx = *pd[kept[e + 4].q];
+          const size_t bytes = sz(nx.nprim) * sizeof(double);
+          prefetch(nx.E, bytes * sz(nx.nherm) * sz(nx.nrows_pad));
+          prefetch(nx.p, bytes), prefetch(nx.Px, bytes), prefetch(nx.Py, bytes), prefetch(nx.Pz, bytes);
+        }
+        const size_t q = kept[e].q;
+        const PairInfo& pi = pairs[c0 + q];
+        const kernel::ShellPairData& d = *pd[q];
+        if (d.nprim == 0) continue;
+        std::uint32_t grp[kBlock / kGroup];  // first points of the groups kept
+        size_t ng = 0;
+        for (size_t g = 0; g < kBlock / kGroup; ++g)
+          if (kept[e].groups >> g & 1) grp[ng++] = static_cast<std::uint32_t>(g * kGroup);
+
+        Workspace::Scope s2(ws);
+        const int L = d.L;
+        const size_t nh = sz(d.nherm), nrows = sz(d.nrows), pad = sz(d.nrows_pad), m = ng * kGroup;
+        // the primitive pairs that matter in this block, and their distance from it
+        int* ks = static_cast<int*>(static_cast<void*>(ws.alloc(sz(d.nprim))));
+        double* dist = ws.alloc(sz(d.nprim));
+        const double fb = std::max(fmx[pi.i], fmx[pi.j]);
+        size_t nk = 0;
+        for (int k = 0; k < d.nprim; ++k) {
+          const double cx = d.Px[k] - ctr[0], cy = d.Py[k] - ctr[1], cz = d.Pz[k] - ctr[2];
+          dist[nk] = std::max(0.0, std::sqrt(cx * cx + cy * cy + cz * cz) * (1.0 - 1e-12) - rad);
+          if (L > kPrimL || prim_bound(L, d.p[k], dist[nk], ew.data() + ew0[q] + sz(k * (L + 1))) * fb >= ptau) ks[nk++] = k;
+        }
+        if (nk == 0) continue;
+        const size_t oa = S.v[pi.i].offset, ob = S.v[pi.j].offset, da = S.dim[pi.i], db = S.dim[pi.j];
+#if BITE_HERMITE_FLOAT
+        if (kept[e].sp && L <= kPrimL) {
+          float *rf = floats(3 * m), *V = floats(nk * nh * m), *Ef = floats(nk * nh * nrows), *A = floats(nrows * m);
+          for (size_t g = 0; g < ng; ++g)
+            for (size_t x = 0; x < 3; ++x) std::copy_n(pxf + x * nbp + grp[g], kGroup, rf + x * m + g * kGroup);
+          for (size_t j = 0; j < nk; ++j) {
+            const int k = ks[j];
+            const float C[3] = {static_cast<float>(d.Px[k] - ctr[0]), static_cast<float>(d.Py[k] - ctr[1]), static_cast<float>(d.Pz[k] - ctr[2])};
+            md::hermite_r_point_box(L, m, d.p[k], 2.0 * kPi / d.p[k], C, rf, rf + m, rf + 2 * m, V + j * nh * m, m);
+            const double* Ek = d.E + sz(k) * nh * pad;
+            for (size_t h = 0; h < nh; ++h)
+              for (size_t r = 0; r < nrows; ++r) {
+                const double v = Ek[h * pad + r];
+                Ef[(j * nh + h) * nrows + r] = std::fabs(v) < 1e-25 ? 0.0f : static_cast<float>(v);
+              }
+          }
+          et_v(nrows, m, nk * nh, Ef, nrows, V, m, A);
+          digest(da, db, pi.i == pi.j, grp, ng, A, m, Ff + oa * nbp, Ff + ob * nbp, Gf + oa * nbp, Gf + ob * nbp, nbp);
+          continue;
+        }
+#endif
+        double *r3 = ws.alloc(3 * m), *V = ws.alloc(nk * nh * m), *A = ws.alloc(nrows * m), *Ek = ws.alloc(nk * nh * pad);
+        double* scr = ws.alloc(md::hermite_r_point_box_scratch(L, m));
+        for (size_t g = 0; g < ng; ++g)
+          for (size_t x = 0; x < 3; ++x) std::copy_n(px + x * nbp + grp[g], kGroup, r3 + x * m + g * kGroup);
+        for (size_t j = 0; j < nk; ++j) {
+          const int k = ks[j];
+          const double P[3] = {d.Px[k], d.Py[k], d.Pz[k]};
+          if (L <= kPrimL && d.p[k] * dist[j] * dist[j] >= md::kHermiteFarT)
+            md::hermite_r_point_box_far(L, m, d.p[k], 2.0 * kPi / d.p[k], P, r3, r3 + m, r3 + 2 * m, V + j * nh * m, m, scr);
+          else
+            md::hermite_r_point_box(L, m, d.p[k], 2.0 * kPi / d.p[k], 0.0, P, r3, r3 + m, r3 + 2 * m, V + j * nh * m, m, scr);
+          std::copy_n(d.E + sz(k) * nh * pad, nh * pad, Ek + j * nh * pad);
+        }
+        et_v(nrows, m, nk * nh, Ek, pad, V, m, A);
+        digest(da, db, pi.i == pi.j, grp, ng, A, m, Ft + oa * nbp, Ft + ob * nbp, Gt + oa * nbp, Gt + ob * nbp, nbp);
+      }
+      for (size_t i = 0; i < nb; ++i)
+        for (size_t f = 0; f < n; ++f) {
+          double g = Gt[f * nbp + i];
+#if BITE_HERMITE_FLOAT
+          g += fscale * Gf[f * nbp + i];
+#endif
+          out[(g0 + i) * n + f] += g;  // += (out was zeroed): every pair chunk adds its pairs
+        }
+    });
+  }
+}
+
 #if !defined(BITE_ISA_AVX2_TU)
 size_t npoints(std::span<const double> points) {
   if (points.size() % 3 != 0) throw std::invalid_argument("bite::point_potential: points.size() must be a multiple of 3");
@@ -805,6 +1177,23 @@ BITE_ISA_BEGIN
 void potential(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
                const ExecOptions& opt, const Plan* plan) {
   BITE_ISA_TRY_AVX2(potential(basis, npts, points, F, out, opt, plan));
+  // a scratch cap (workspace_bytes_max) or a non-finite F: the general path
+  if (F && opt.single_below > 0.0 && opt.omega == 0.0 && opt.workspace_bytes_max == 0) {
+    drv::check_exec(opt, "bite::contract_point_potential");
+    drv::ctr::require_ptr(points, npts, "points");
+    drv::ctr::require_ptr(out, npts * basis.nbf(), "output");
+    const double tau = drv::ctr::screen_threshold(opt);
+    std::atomic<bool> finite{true};
+    if (tau > 0.0)
+      drv::parallel_for((npts + kBlock - 1) / kBlock, opt.nthreads, [&](size_t b, ThreadState&) {
+        const size_t g0 = b * kBlock, g1 = std::min(npts, g0 + kBlock), n = basis.nbf();
+        bool ok = true;
+        for (size_t k = 3 * g0; k < 3 * g1; ++k) ok &= std::fabs(points[k]) <= std::numeric_limits<double>::max();
+        for (size_t k = g0 * n; k < g1 * n; ++k) ok &= std::fabs(F[k]) <= std::numeric_limits<double>::max();
+        if (!ok) finite.store(false, std::memory_order_relaxed);
+      });
+    if (tau > 0.0 && finite.load()) return run_mixed(basis, npts, points, F, out, opt, plan, tau);
+  }
   run(basis, npts, points, F, out, opt, plan);
 }
 void potential_multi(const Basis& basis, size_t npts, const double* points, const double* F, double* out,

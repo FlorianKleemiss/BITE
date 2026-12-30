@@ -164,6 +164,11 @@ struct ExecOptions {
   /// cap / threads bytes; a cap below one thread's need throws workspace_limit_error before any work and before the
   /// output is touched. The drivers listed in docs/guide.md section 11.2 honour it, the others ignore it. C ABI: bite_set_workspace_bytes_max (not a bite_exec_options field).
   std::size_t workspace_bytes_max = 0;
+  /// contract_point_potential, omega = 0, one density: > 0 allows single precision for the shell pairs whose bound of
+  /// |A| |F| in a block of points is below it (relative error about 1e-7 of their part of G; infinity: all pairs), and
+  /// leaves out primitive pairs below 0.3 x the screening threshold. For K on a grid (COSX) this takes a third to a half
+  /// of the time. Default 0: everything in double precision, results as documented at contract_point_potential.
+  double single_below = 0.0;
 };
 
 /// A driver's per-thread scratch does not fit ExecOptions::workspace_bytes_max (C ABI: BITE_ERR_OUT_OF_MEMORY with
