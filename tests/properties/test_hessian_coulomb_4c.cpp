@@ -343,6 +343,53 @@ TEST_CASE("coulomb_4c_hessian: (aa|ab) quartets on two atoms against a __float12
     }
 }
 
+TEST_CASE("coulomb_4c_hessian: (aa|ab) with the lone centre in each of the four positions, __float128 (W53 RM1C)") {
+  // J alone, one quartet: a (exponent 1e5) on atom 0 as one or two shells a1, a2 with the same function, b (0.003) on
+  // atom 1. The driver takes a quartet as (ij|kl), i >= j, k >= l, pair ij >= pair kl, so that the order of the shells
+  // sets the position of b; each position has its own line in the driver. Reference as in the test above, times 2.
+  auto shell = [](double e, int atom, std::array<double, 3> x) {
+    Shell s;
+    s.l = 0;
+    s.atom = atom;
+    s.center = x;
+    s.exponents = {e};
+    s.coefficients = {1.0};
+    return s;
+  };
+  const Shell a = shell(1e5, 0, {0.0, 0.0, 0.0}), b = shell(0.003, 1, {0.4, -0.3, 1.6});
+  struct Case {
+    std::string name;
+    std::vector<Shell> sh;
+    std::array<std::size_t, 2> aa, ab;  // the quartet's pairs
+  };
+  const Case cases[] = {{"(b a|a a)", {a, b}, {0, 0}, {1, 0}},
+                        {"(a b|a a)", {a, b, a}, {0, 0}, {2, 1}},
+                        {"(a a|b a)", {a, b, a}, {2, 2}, {1, 0}},
+                        {"(a a|a b)", {b, a}, {1, 1}, {1, 0}}};
+  const double ref[9] = {-1.89839706636237428e-14, -1.36815928877441626e-17, 7.29684954013022128e-17,
+                         -1.36815928877441626e-17, -1.89919515928082598e-14, -5.47263715509766504e-17,
+                         7.29684954013022128e-17,  -5.47263715509766504e-17, -1.87103388058688590e-14};
+  ExecOptions o;
+  o.screening = Screening::off();
+  for (const Case& k : cases) {
+    const Basis orb(k.sh, Angular::Cartesian, Normalization::Raw);
+    const std::size_t n = orb.nbf();
+    std::vector<double> Da(n * n, 0.0), Db(n * n, 0.0);
+    Da[k.aa[0] * n + k.aa[1]] = 1.0;
+    Db[k.ab[0] * n + k.ab[1]] = Db[k.ab[1] * n + k.ab[0]] = 1.0;
+    const auto H = coulomb_4c_hessian(orb, Da, Db, std::vector<double>{0.5}, std::vector<double>{0.0}, o);
+    REQUIRE(H.size() == 36);
+    double err = 0.0;
+    for (std::size_t p = 0; p < 2; ++p)
+      for (std::size_t q = 0; q < 2; ++q)
+        for (std::size_t x = 0; x < 3; ++x)
+          for (std::size_t y = 0; y < 3; ++y)
+            err = std::max(err, std::fabs(H[(3 * p + x) * 6 + 3 * q + y] - (p == q ? 1.0 : -1.0) * ref[3 * x + y]));
+    INFO(k.name << ": " << err / 1.9e-14 << " relative");
+    CHECK(err <= 1e-12 * 1.9e-14);
+  }
+}
+
 TEST_CASE("make_hess_pair kHessNeedR2: the rigid-shift view equals AA + AB + BA + BB of the same pair") {
   // every ordered shell pair of the synthetic l <= 3 basis (pairs on one atom, on two atoms and on two atoms at one
   // point), both layouts: r2_xy = AA_xy + AB_xy + AB_yx + BB_xy per primitive pair, Hermite index and row, up to the

@@ -529,7 +529,8 @@ void RiExchange::Impl::dense(const std::vector<Segment>& seg, size_t R, double* 
 // The screened path, block by block of kQBlock auxiliary functions. Returns false (K untouched) if it would not pay.
 bool RiExchange::Impl::screened(const std::vector<Segment>& seg, size_t R, double* K, int nt,
                                 const std::function<void()>& start) {
-  if (!always && static_cast<double>(n) * static_cast<double>(n) * static_cast<double>(R) * static_cast<double>(nq) < kMinWork)
+  if (!always &&
+      static_cast<double>(n) * static_cast<double>(n) * static_cast<double>(R) * static_cast<double>(nq) < kMinWork)
     return false;
   localize(seg, R, nt);
   La.resize(n * R);
@@ -662,8 +663,8 @@ bool RiExchange::Impl::screened(const std::vector<Segment>& seg, size_t R, doubl
         }
         wait_for(stop, [&] { return hdone.v.load(std::memory_order_acquire) == n; });
         const size_t G = ord[x - n];
-        const double f = product(Z, zoff.data(), &col[G * n], gb[G + 1] - gb[G], lz, tq, gs[G]->sign, target(K, x - n, gs[G]->dens),
-                                 x - n, kdone, stop, w);
+        const double f = product(Z, zoff.data(), &col[G * n], gb[G + 1] - gb[G], lz, tq, gs[G]->sign,
+                                 target(K, x - n, gs[G]->dens), x - n, kdone, stop, w);
         w.flop += f;
       });
     }
@@ -762,7 +763,8 @@ bool RiExchange::exchange_if_screened(size_t ndens, const size_t* ncol, const do
   return p_->run(ndens, ncol, C, K, w, true);
 }
 
-bool RiExchange::Impl::run(size_t ndens, const size_t* ncol, const double* C, double* K, const double* w, bool only_screened) {
+bool RiExchange::Impl::run(size_t ndens, const size_t* ncol, const double* C, double* K, const double* w,
+                           bool only_screened) {
   Impl& p = *this;
   const size_t n = p.n, nk = detail::result_size({ndens, n, n});
   if (ndens != 0 && ncol == nullptr) fail("ncol is null");
@@ -867,7 +869,8 @@ const RiExchangeStats& RiExchange::stats() const noexcept { return p_->stats; }
 size_t RiExchange::thread_bytes(size_t R) const noexcept { return p_->thread_doubles(R) * sizeof(double); }
 size_t RiExchange::bytes() const noexcept {
   const Impl& p = *p_;
-  size_t b = (p.z.capacity() + p.lanes.capacity()) * sizeof(double) + (p.ptr.capacity() + p.row.capacity()) * sizeof(size_t) +
+  size_t b = (p.z.capacity() + p.lanes.capacity()) * sizeof(double) +
+             (p.ptr.capacity() + p.row.capacity()) * sizeof(size_t) +
              p.src.capacity() * sizeof(std::uint32_t) + (p.nrm.capacity() + p.La.capacity()) * sizeof(float) +
              (p.xyz.capacity() + p.Lf.capacity()) * sizeof(double);
   for (const Work& w : p.scratch)

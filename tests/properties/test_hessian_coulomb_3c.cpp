@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bite/bite.h"
@@ -216,10 +217,13 @@ TEST_CASE("coulomb_3c_hessian: synthetic contracted orb l <= 4, aux l <= 8, coin
   }
 }
 
-TEST_CASE("coulomb_3c_hessian: (ab|a) triple on two atoms against a __float128 reference (W53 Q50)") {
-  // one raw s function each: a (exponent 1e5) and the auxiliary function (1e5) on atom 0, b (0.003) on atom 1,
-  // D_ab = 1. H[0][0] is tiny against the same-atom blocks of a and c: deriving it loses ~9 digits (2.3e-9 relative).
-  // Reference: analytic McMurchie-Davidson second derivatives in __float128.
+TEST_CASE("3c Hessians: two-atom triples against __float128, the lone centre in each position, all forms (W53 Q50, RM1C)") {
+  // one raw s function each: a (exponent 1e5, orbital or auxiliary) on atom 0, b (0.003) on atom 1, weight 1 on one
+  // element. H[0][0] is tiny against the same-atom blocks of the two a: deriving it loses ~9 digits (2.3e-9 relative
+  // for (ab|a)). (ab|a) with b as the first and as the second orbital shell: the drivers build the pair (i, j <= i),
+  // so that the lone centre is its second shell (d^2 / dB^2, kLoneBExponent) or its first one. (aa|b): lone auxiliary.
+  // The plain, the general and the low-rank driver each have their own copy of the branches.
+  // Reference: analytic McMurchie-Davidson second derivatives in __float128; (aa|b): mpmath, 70 digits, closed form.
   auto shell = [](double e, int atom, std::array<double, 3> x) {
     Shell s;
     s.l = 0;
@@ -229,23 +233,59 @@ TEST_CASE("coulomb_3c_hessian: (ab|a) triple on two atoms against a __float128 r
     s.coefficients = {1.0};
     return s;
   };
-  const std::array<double, 3> pa{0.0, 0.0, 0.0}, pb{0.4, -0.3, 1.6};
-  const Basis orb({shell(0.003, 1, pb), shell(1e5, 0, pa)}, Angular::Cartesian, Normalization::Raw);
-  const Basis aux({shell(1e5, 0, pa)}, Angular::Cartesian, Normalization::Raw);
-  const std::vector<double> D = {0.0, 0.0, 1.0, 0.0}, c = {1.0};
-  const double ref[9] = {-4.65010412248165916e-14, -3.35129212484434225e-17, 1.78735579991698278e-16,
-                         -3.35129212484434225e-17, -4.65205904288781857e-14, -1.34051684993773690e-16,
-                         1.78735579991698278e-16,  -1.34051684993773690e-16, -4.58307827998477213e-14};
+  const Shell a = shell(1e5, 0, {0.0, 0.0, 0.0}), b = shell(0.003, 1, {0.4, -0.3, 1.6});
+  using M3 = std::array<double, 9>;
+  const M3 aba = {-4.65010412248165916e-14, -3.35129212484434225e-17, 1.78735579991698278e-16,
+                  -3.35129212484434225e-17, -4.65205904288781857e-14, -1.34051684993773690e-16,
+                  1.78735579991698278e-16,  -1.34051684993773690e-16, -4.58307827998477213e-14};
+  const M3 aab = {-2.5931212706913581e-7,  -1.11979308776587918e-10, 5.97222980141802283e-10,
+                  -1.11979308776587918e-10, -2.5937744833258882e-7,  -4.47917235106351671e-10,
+                  5.97222980141802283e-10, -4.47917235106351671e-10, -2.57072540893604051e-7};
+  struct Case {
+    std::string name;
+    std::vector<Shell> orb;
+    Shell aux;
+    std::vector<double> l, r;  // D = l r^T, one element 1
+    M3 ref;
+  };
+  const Case cases[] = {{"(ab|a), b second in the pair", {b, a}, a, {0.0, 1.0}, {1.0, 0.0}, aba},
+                        {"(ba|a), b first in the pair", {a, b}, a, {0.0, 1.0}, {1.0, 0.0}, aba},
+                        {"(aa|b)", {a}, b, {1.0}, {1.0}, aab}};
   ExecOptions o;
   o.screening = Screening::off();
-  const auto H = coulomb_3c_hessian(orb, aux, D, c, o);
-  REQUIRE(H.size() == 36);
-  for (int x = 0; x < 3; ++x)
-    for (int y = 0; y < 3; ++y) {
-      CAPTURE(x);
-      CAPTURE(y);
-      CHECK(std::fabs(H[static_cast<std::size_t>(6 * x + y)] - ref[3 * x + y]) <= 1e-12 * 4.7e-14);
+  for (const Case& k : cases) {
+    const Basis orb(k.orb, Angular::Cartesian, Normalization::Raw), aux({k.aux}, Angular::Cartesian, Normalization::Raw);
+    const std::size_t n = orb.nbf();
+    Vec D(n * n);
+    for (std::size_t p = 0; p < n; ++p)
+      for (std::size_t q = 0; q < n; ++q) D[p * n + q] = k.l[p] * k.r[q];
+    // rank 2 (the driver with the rank loop inside) and rank 10 (through the general driver), equal terms
+    auto lowrank = [&](std::size_t rank) {
+      Vec l, r, c(rank, 1.0 / static_cast<double>(rank));
+      for (std::size_t p = 0; p < n; ++p) {  // [function][term]
+        l.insert(l.end(), rank, k.l[p]);
+        r.insert(r.end(), rank, k.r[p]);
+      }
+      return coulomb_3c_hessian_lowrank(orb, aux, l, r, c, rank, o);
+    };
+    const std::pair<std::string, Vec> forms[] = {{"plain", coulomb_3c_hessian(orb, aux, D, Vec{1.0}, o)},
+                                                 {"general", coulomb_3c_hessian_general(orb, aux, D, o)},
+                                                 {"low rank 2", lowrank(2)},
+                                                 {"low rank 10", lowrank(10)}};
+    double scale = 0.0;
+    for (double v : k.ref) scale = std::max(scale, std::fabs(v));
+    for (const auto& [form, H] : forms) {
+      REQUIRE(H.size() == 36);
+      double err = 0.0;
+      for (std::size_t p = 0; p < 2; ++p)
+        for (std::size_t q = 0; q < 2; ++q)
+          for (std::size_t x = 0; x < 3; ++x)
+            for (std::size_t y = 0; y < 3; ++y)
+              err = std::max(err, std::fabs(H[(3 * p + x) * 6 + 3 * q + y] - (p == q ? 1.0 : -1.0) * k.ref[3 * x + y]));
+      INFO(k.name << ", " << form << ": " << err / scale << " relative");
+      CHECK(err <= 1e-12 * scale);
     }
+  }
 }
 
 TEST_CASE("coulomb_3c_hessian: bit-identical for 1, 3 and 8 threads; overloads; symmetry; invariance") {

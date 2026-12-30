@@ -53,6 +53,7 @@
 #include <vector>
 
 #include "drivers/contracted_detail.hpp"
+#include "drivers/jk_rule.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
 #include "drivers/stored_jk_impl.hpp"
@@ -323,8 +324,8 @@ uint64_t write_file(const std::filesystem::path& path, const StoredJK::Impl& m, 
 
 }  // namespace
 
-constexpr size_t kTile = 32;        // kets per call of the batched kernel, as in build_jk
-constexpr size_t kTileBlock = 232;  // doubles per ket: 15 x 15 plus the kernel's slack of 3, rounded up to a cache line
+constexpr size_t kTile = drv::kJKTile;            // kets per call of the batched kernel, as in build_jk
+constexpr size_t kTileBlock = drv::kJKTileBlock;  // doubles per ket
 static_assert(kernel::kTileMaxL == 3);
 
 /// Blocks (p, q) = deg * (ab|cd), q in [qb, qe), at their places in the values (deg, a power of two, is the kernels'

@@ -1,4 +1,4 @@
-// Nuclear gradient of weighted four-centre quartets, one bra pair against the ket pairs of a tile (kernels.hpp,
+// Nuclear gradient of weighted four-centre quartets, one bra pair against the ket pairs of a tile (deriv_kernels.hpp,
 // coulomb_4c_tile_grad). Gradient counterpart of coulomb_4c_tile.cpp: the SIMD lanes are the primitive pairs of all kets.
 //
 // For ket j with weights w_j[r][c] (r, c: function pairs of ab and cd_j) the scalar

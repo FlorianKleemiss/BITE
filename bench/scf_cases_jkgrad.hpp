@@ -42,7 +42,7 @@ void scf_cases_jkgrad_conv(Ctx& c) {
           if (r >= 2 && tsum > 20.0) break;
         }
         const double tmin = *std::min_element(tn.begin(), tn.end());
-        std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash G %016llx  N=%zu\n", name.c_str(), tmin, detail::median(tn),
+        std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash G %016llx  N=%zu\n", name.c_str(), tmin, bench::detail::median(tn),
                     static_cast<unsigned long long>(buildjk_conv::fnv(g.data(), g.size())), tn.size());
         std::fflush(stdout);
         if (const char* dump = std::getenv("BITE_BENCH_DUMP"); dump && *dump) {
@@ -60,7 +60,7 @@ void scf_cases_jkgrad_conv(Ctx& c) {
         res.n_tuples = res.n_timed = 1;
         res.n_integrals = std::pow(static_cast<double>(o.nbf()), 4) / 8.0;
         res.gt_min = tmin;
-        res.gt_med = detail::median(tn);
+        res.gt_med = bench::detail::median(tn);
         c.results.push_back(std::move(res));
       }
 }
@@ -112,7 +112,7 @@ void scf_cases_storedjk_create(Ctx& c) {
       st->contract(1, dens.D.data(), out.data(), out.data() + nb2, eo);
       const double tmin = *std::min_element(tn.begin(), tn.end());
       std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  %zu bytes  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin,
-                  detail::median(tn), static_cast<std::size_t>(st->bytes()),
+                  bench::detail::median(tn), static_cast<std::size_t>(st->bytes()),
                   static_cast<unsigned long long>(buildjk_conv::fnv(out.data(), nb2)),
                   static_cast<unsigned long long>(buildjk_conv::fnv(out.data() + nb2, nb2)), tn.size());
       std::fflush(stdout);
@@ -122,7 +122,7 @@ void scf_cases_storedjk_create(Ctx& c) {
       res.n_tuples = res.n_timed = 1;
       res.n_integrals = std::pow(static_cast<double>(o.nbf()), 4) / 8.0;
       res.gt_min = tmin;
-      res.gt_med = detail::median(tn);
+      res.gt_med = bench::detail::median(tn);
       c.results.push_back(std::move(res));
     }
 }

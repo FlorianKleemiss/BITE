@@ -11,11 +11,12 @@
 // Agreement with build_jk for the same options and StoredPrecision::Full: J about 1e-15 relative (the same quartets
 // enter, summed in a different order). K likewise, except when build_jk computes J and K of one density with the J-engine
 // (fock.hpp): its K then omits the quartets that only J needs, so the two agree within the screening bound (measured
-// 2.3e-12 relative at threshold 1e-12, 2.5e-6 at 1e-6; H2 chain, 200 functions). StoredPrecision::Mixed adds the rounding below.
+// 2.3e-12 relative at threshold 1e-12, 2.5e-6 at 1e-6; H2 chain, 200 functions). StoredPrecision::Mixed adds the
+// rounding below.
 //
 // FIXED AT BUILD TIME: the basis, ExecOptions::omega, the storage threshold tau_b =
-// ExecOptions::screening.threshold (0 if screening is off) and ExecOptions::stored_precision. Per call: nthreads, nonsymmetric_k,
-// buffer_bytes and the contraction screening (below); the omega of the contraction options is IGNORED.
+// ExecOptions::screening.threshold (0 if screening is off) and ExecOptions::stored_precision. Per call: nthreads,
+// nonsymmetric_k, buffer_bytes and the contraction screening (below); the omega of the contraction options is IGNORED.
 //
 // STORAGE. Shell pairs (I >= J) are kept if Q_IJ * max Q >= tau_b and sorted by decreasing Schwarz factor
 // Q_IJ = sqrt(max (ab|ab)); the quartet blocks (P|Q), P >= Q in that order, with Q_P Q_Q >= tau_b (the
@@ -61,8 +62,8 @@
 // row has float blocks) up to a multiple of 8 bytes. A Mixed file is smaller than a Full one by the same factor as the
 // object in memory. Version 1 (before Mixed existed) has no precision field and doubles only: read if Full is asked for.
 // load() accepts a file only if every header field equals what the given basis and options give (a file of the other
-// precision is rejected with that reason) and the checksum and length match. save() writes "<path>.tmp" and renames it, so an interrupted save never
-// leaves a complete-looking file under <path>.
+// precision is rejected with that reason) and the checksum and length match. save() writes "<path>.tmp" and renames
+// it, so an interrupted save never leaves a complete-looking file under <path>.
 //
 // STREAMING (open_streaming / create_streaming). For a tensor larger than the memory budget the values stay
 // in the file and each contract() reads them back, in windows of whole shell-quartet blocks in file order

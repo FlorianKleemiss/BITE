@@ -70,7 +70,7 @@ for o in "$@"; do
   [ $kind = avx2 ] && awk -v obj="$o" -F '\t' '$1 ~ /^[0-9a-f]+ g +F / && $1 !~ /\*UND\*/ {
       name = substr($2, index($2, " ") + 1); sub(/^\.(hidden|protected|internal) /, "", name)
       if (index(name, "::avx2::") > 0) print obj "\t" name }' "$tmp".sym >> "$tmp".def
-  awk -F '\t' '$1 ~ /\*UND\*/ { name = substr($2, index($2, " ") + 1); print name }' "$tmp".sym >> "$tmp".und
+  awk -F '\t' '$1 ~ /\*UND\*/ { name = substr($2, index($2, " ") + 1); sub(/^\.(hidden|protected|internal) /, "", name); print name }' "$tmp".sym >> "$tmp".und
   if [ $kind = avx2 ] && "$OBJDUMP" -h "$o" | grep -Eq '\.(init_array|ctors|preinit_array)'; then
     echo "FAIL $o: static initialiser section in an AVX2 copy"
     bad=1

@@ -20,6 +20,34 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ---
 
+**Everything from here down to the line "GitHub main e19d112" is newer than that commit.** If you built against it: recompile
+all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code needs no change.
+
+## W53 M2 (`RiExchange`, branch claude/w53-m2-fixes)
+
+- Additions only: header `bite/ri_exchange.hpp` (included by `bite/bite.hpp`) with `RiExchange`, `RiExchangeOptions` and
+  `RiExchangeStats`: RI exchange matrices from a stored B tensor, with screening per orbital (`docs/guide.md`). C:
+  `bite_ri_exchange_create`, `bite_ri_exchange_destroy`, `bite_ri_exchange_compute`, `bite_ri_exchange_compute_if_screened`,
+  `bite_ri_exchange_thread_bytes`, `bite_ri_exchange_screened`.
+- **On your side:** nothing.
+
+---
+
+## W53 Q50 / Q50b, W52 Q47 (Coulomb Hessians), W53 M1 / M1b (ket batches)
+
+- **Three- and four-centre Coulomb Hessians change beyond rounding where the old ones had lost digits** (W53 Q50, Q50b): triples
+  and quartets on two atoms with one centre alone on its atom. The second derivative of that lone centre is now used directly instead
+  of a sum of large blocks that cancel. RI-J Hessians of molecules: old errors of 1.3e-12 Eh/bohr^2 (Br2 def2-SVP) and up to
+  8.5e-12 (ZnCl2, def2-SVP with added diffuse and tight shells); random blocks with wide exponents: up to 2.3e-6 of max|H| (3c).
+- **`coulomb_4c_hessian` with a tight and a diffuse function in one pair** (W52 Q47): old error 6.2e-11 of max|H| in the test case,
+  now 3.2e-14. Pairs with an exponent ratio up to 16 keep their bits.
+- **Bits only** (W53 M1, M1b): J and K of `build_jk`, `coulomb_4c_gradient` and the values of `StoredJK` change by rounding, because
+  quartets of segmented spherical shells (L <= 2; J, K and `StoredJK` up to L = 3) are computed in batches. At most 5e-15 relative for
+  molecules, 1.3e-14 for random bases with cancelling contractions. The bits still do not depend on the thread count.
+- **On your side:** nothing, unless you compare with stored reference values.
+
+---
+
 ## W53 M5 (float blocks in `StoredJK`, branch claude/w53-m5-floatstore)
 
 - `StoredJK` keeps blocks with `Q_P Q_Q <= 2^24 x threshold` in single precision by default
@@ -32,12 +60,29 @@ How to find the commit you built against: the commit hash of the BITE checkout y
   file that does not match. A file of the other precision is rejected likewise.
 - Additions: `StoredPrecision`, `ExecOptions::stored_precision` (last member), C `bite_set_stored_jk_precision`,
   `bite_get_stored_jk_precision`, `BITE_STORED_FULL`, `BITE_STORED_MIXED` (`bite_exec_options` is unchanged).
-- **On your side:** nothing if a rejected integral file is rebuilt (DUSK does that). Set `StoredPrecision::Full` for the
-  previous bits or to keep reading old files.
+- **C++ ABI: `ExecOptions` grew** from 64 to 72 bytes by the new last member, and `FitOptions`, which contains it, from 88 to 96.
+  The name of the shared library (`libbite.so.0`) is unchanged, so an old program loads the new library and passes the old layout.
+- **On your side:** C++: recompile everything that includes `bite/drivers.hpp`, against the new headers and the new library
+  together. Source code needs no change. C: binary-compatible, nothing to do. Nothing else if a rejected integral file is rebuilt
+  (DUSK does that). Set `StoredPrecision::Full` for the previous bits or to keep reading old files.
+
+---
+
+## W53 R14 (`workspace_bytes` is an upper bound)
+
+- `workspace_bytes` returns other values (R14; signatures, uncapped results and speed unchanged). It now counts the second
+  thread arena, the bounds of kernels that choose their layout, and for the per-atom drivers an upper bound in the listed
+  atoms, densities and charges, so a call capped at the estimate runs. The value is usually larger, for some workloads
+  smaller: do not store estimates or hard-code caps, ask again. A cap taken from an older version may give fewer threads
+  or `workspace_limit_error`. `pnucp_deriv_atoms` / `pnucp_gradient` with more point charges than atoms in `orb`
+  (external charges): pass `args.ndens` = number of charges (C: `ndens` of `bite_workspace_bytes_atoms`), 64 bytes per
+  charge and thread; otherwise the cap can be too small and the call throws.
 
 ---
 
 ## W52 Q27, Q33 to Q36, Q42 (W52 integration w10 to W53 integration w13)
+
+Q27 and Q36 are already in GitHub main e19d112 (without this entry); Q33, Q35 and Q42 are newer.
 
 - **`build_jk` with J and K of one density: K changes at screening level** (W52 Q27). When the J-engine is in use
   (`bite/fock.hpp`: one density, the quartets only J needs carry at least 30 % of the estimated work, screening on), K
@@ -61,6 +106,10 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 - **On your side:** recompile C++ code that uses `bite/point_potential.hpp`. Stored reference values of a J + K build
   or of the integrals above can differ as listed.
 - Additions: `PointPotentialGrid` (`bite/point_potential.hpp`) and the six `bite_point_potential_grid_*` C functions.
+
+---
+
+**GitHub main e19d112 (2026-12-29, pull request #53) is here.** Everything below is contained in it.
 
 ---
 
@@ -265,13 +314,6 @@ Additions:
   `bite_workspace_bytes_atoms` / `bite_workload_atoms` (new). `workspace_bytes` counts a fixed per-call part once
   (the Hessian chunk accumulators, the multipole slots, one batch unit). With `workspace_bytes_max` = 0 nothing
   changes (bytes and speed); with a cap the listed drivers run on fewer threads or throw `workspace_limit_error`.
-- `workspace_bytes` returns other values (R14; signatures, uncapped results and speed unchanged). It now counts the second
-  thread arena, the bounds of kernels that choose their layout, and for the per-atom drivers an upper bound in the listed
-  atoms, densities and charges, so a call capped at the estimate runs. The value is usually larger, for some workloads
-  smaller: do not store estimates or hard-code caps, ask again. A cap taken from an older version may give fewer threads
-  or `workspace_limit_error`. `pnucp_deriv_atoms` / `pnucp_gradient` with more point charges than atoms in `orb`
-  (external charges): pass `args.ndens` = number of charges (C: `ndens` of `bite_workspace_bytes_atoms`), 64 bytes per
-  charge and thread; otherwise the cap can be too small and the call throws.
 - Per-thread scratch: an estimate and a cap (issue #44; docs/guide.md, section 11.2). `ExecOptions::workspace_bytes_max`
   (C: `bite_set_workspace_bytes_max` / `bite_get_workspace_bytes_max`) caps the scratch every thread of a call holds,
   summed over the team; 0, the default, is no cap and changes nothing. With a cap the covered drivers (`build_jk`,

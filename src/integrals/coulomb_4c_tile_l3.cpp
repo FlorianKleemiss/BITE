@@ -17,7 +17,7 @@ using simd::vd;
 constexpr int W = simd::width;
 
 // One instantiation per tile shape instead of one per class: the classes are many and
-// their loops long, so the fixed counts of the code above would buy little for its compile time.
+// their loops long, so the fixed counts of coulomb_4c_tile.cpp would buy little for their compile time.
 using Support3 = PairSupport<144, 15>;
 template <int LA, int LB>
 inline constexpr Support3 kSup3{LA, LB};
@@ -149,10 +149,10 @@ void ket_rows3(int nr, int c, int nhk, const double* sg, const double* Wb, std::
 
 #if BITE_ISA_DISPATCH
 namespace avx2 {  // the AVX2 + FMA copies of the functions below (core/isa.hpp)
-void tile_bra_l3(int la, int lb, int lk, std::size_t nw, const double* Rk, const double* Ek, std::size_t nrp, double* Wb,
-                 std::size_t ldw) noexcept;
-void tile_ket_l3(int nr, int np, int nhk, const double* sg, const double* Wj, std::size_t ldw, const double* E, int nrp,
-                 std::size_t nc, double* out) noexcept;
+BITE_ISA_INTERNAL void tile_bra_l3(int la, int lb, int lk, std::size_t nw, const double* Rk, const double* Ek,
+                                   std::size_t nrp, double* Wb, std::size_t ldw) noexcept;
+BITE_ISA_INTERNAL void tile_ket_l3(int nr, int np, int nhk, const double* sg, const double* Wj, std::size_t ldw,
+                                   const double* E, int nrp, std::size_t nc, double* out) noexcept;
 }  // namespace avx2
 #endif
 BITE_ISA_BEGIN

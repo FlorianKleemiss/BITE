@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/cpu_features.h"
 #include "integrals/kernels.hpp"
 
 namespace bite::drv {
@@ -21,7 +22,7 @@ inline std::uint64_t row_of(std::uint64_t L) {
 }
 
 /// sqrt(max diagonal of (v|v)) of a pair-data view (plain pair or derivative view [x][row]): exact Schwarz factor
-inline double view_schwarz(const kernel::ShellPairData& v, double omega, kernel::Workspace& ws) {
+BITE_ISA_INTERNAL inline double view_schwarz(const kernel::ShellPairData& v, double omega, kernel::Workspace& ws) {
   if (v.nprim == 0 || v.E == nullptr) return 0.0;
   kernel::Workspace::Scope sc(ws);
   double* dg = ws.alloc(static_cast<std::size_t>(v.nrows));

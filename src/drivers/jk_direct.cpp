@@ -32,8 +32,9 @@
 // property of the problem, the same for every thread count; otherwise every quartet takes the full path, as before
 // Q27.
 // Ket batches (W53 M1): the full-path quartets of one bra row and one ket tile whose two pairs kernel::coulomb_4c_tile
-// takes (segmented spherical pairs with L <= 2) are computed together, one kernel call per ket L, into a per-chunk
-// buffer; the others one by one with kernel::coulomb_4c. All of them are then digested in ket order, as before. A block does not
+// takes (segmented spherical pairs with L <= kernel::kTileMaxL = 3) are computed together, one kernel call per ket L,
+// into a per-chunk buffer; the others one by one with kernel::coulomb_4c. J-only quartets take the batches up to
+// L = kJOnlyTileMaxL = 2 (drivers/jk_rule.hpp). All of them are then digested in ket order, as before. A block does not
 // depend on the other kets of its call, so nothing depends on where a chunk cuts a row.
 #include <algorithm>
 #include <array>

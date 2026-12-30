@@ -10,6 +10,7 @@
 #pragma once
 #include <cstddef>
 
+#include "core/cpu_features.h"  // BITE_ISA_INTERNAL
 #include "core/isa.hpp"
 #include "integrals/kernels.hpp"
 #include "md/hermite.hpp"
@@ -89,10 +90,10 @@ inline constexpr std::size_t kTileLdr = kTileLanes + 8;
 // Steps of coulomb_4c_tile for classes with a pair of L = 3 (coulomb_4c_tile_l3.cpp); arguments as in coulomb_4c_tile.cpp.
 BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 /// one bra primitive: W[r][h'][s] += sum_{h in nz(r)} E[h][r] R[h + h'][s], s < nw; R rows kTileLdr apart
-void tile_bra_l3(int la, int lb, int lk, std::size_t nw, const double* Rk, const double* Ek, std::size_t nrp, double* Wb,
-                 std::size_t ldw) noexcept;
+BITE_ISA_INTERNAL void tile_bra_l3(int la, int lb, int lk, std::size_t nw, const double* Rk, const double* Ek,
+                                   std::size_t nrp, double* Wb, std::size_t ldw) noexcept;
 /// one ket of np primitives: out[r][c] = sum_{l,h'} sg[h'] W[r][h'][l] E[l][h'][c]
-void tile_ket_l3(int nr, int np, int nhk, const double* sg, const double* Wj, std::size_t ldw, const double* E, int nrp,
-                 std::size_t nc, double* out) noexcept;
+BITE_ISA_INTERNAL void tile_ket_l3(int nr, int np, int nhk, const double* sg, const double* Wj, std::size_t ldw,
+                                   const double* E, int nrp, std::size_t nc, double* out) noexcept;
 BITE_ISA_END
 }  // namespace bite::kernel

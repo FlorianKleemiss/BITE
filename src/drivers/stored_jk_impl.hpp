@@ -26,7 +26,8 @@ struct StoredJK::Impl {
   std::vector<double> q;                // their Schwarz factors
   std::vector<std::uint64_t> nq;        // stored kets of bra row p: 0 .. nq[p]-1
   // StoredPrecision::Mixed: the kets 0 .. nd[p]-1 of row p are stored as double, nd[p] .. nq[p]-1 as float; empty: all
-  // double (also if floats would save no more than this index takes: Mixed is never larger than Full). Derived from q, tau_b and nq (finish), so the file does not hold it.
+  // double (also if floats would save no more than this index takes: Mixed is never larger than Full). Derived from
+  // q, tau_b and nq (finish), so the file does not hold it.
   std::vector<std::uint64_t> nd;
   std::vector<std::uint64_t> rowoff;  // np + 1, offset of row p in val (8-byte words)
   std::vector<std::uint64_t> cum;     // np + 1, prefix sums of f_p
