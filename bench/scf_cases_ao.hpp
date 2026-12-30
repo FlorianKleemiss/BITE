@@ -89,7 +89,7 @@ void scf_cases_ao_threads(Ctx& c) {
           in[tid] = ti, cpu[tid] = ao_thread_cpu_s() - c0, sink[tid] = sk;
         }
         const double tw = now_s() - t0;
-        for (double s : sink) detail::g_sink += s;
+        for (double s : sink) bench::detail::g_sink += s;
         if (r == 0) continue;
         twall.push_back(tw);
         double si = 0.0, sc = 0.0;
@@ -101,7 +101,7 @@ void scf_cases_ao_threads(Ctx& c) {
       const auto mx = [](const std::vector<double>& v) { return *std::max_element(v.begin(), v.end()); };
       std::printf("[scf  ] %-50s wall %7.3f s [max %7.3f]  sum in-call %7.3f s [med %7.3f max %7.3f]  sum thread-cpu %7.3f s "
                   "[max %7.3f]  %.2f ns/(pt*bf) per thread  N=%zu\n",
-                  name.c_str(), mn(twall), mx(twall), mn(tin), detail::median(tin), mx(tin), mn(tcpu), mx(tcpu),
+                  name.c_str(), mn(twall), mx(twall), mn(tin), bench::detail::median(tin), mx(tin), mn(tcpu), mx(tcpu),
                   1e9 * mn(tin) / work, tin.size());
       std::fflush(stdout);
       Result res;
@@ -110,7 +110,7 @@ void scf_cases_ao_threads(Ctx& c) {
       res.n_tuples = res.n_timed = nblk;
       res.n_integrals = work;
       res.gt_min = mn(tin);  // summed in-call time, as DUSK's xc_cpu_ao_values
-      res.gt_med = detail::median(tin);
+      res.gt_med = bench::detail::median(tin);
       c.results.push_back(std::move(res));
     }
 #endif
@@ -205,7 +205,7 @@ void scf_cases_ao_dn(Ctx& c, const int hi) {
             sink[static_cast<std::size_t>(tid)] = sk;
           }
           const double t = now_s() - t0;
-          for (double v : sink) detail::g_sink += v;
+          for (double v : sink) bench::detail::g_sink += v;
           return t;
         };
         pass(hi);  // warm-up (first touch of the buffers)
@@ -221,9 +221,9 @@ void scf_cases_ao_dn(Ctx& c, const int hi) {
         res.n_tuples = res.n_timed = blocks.size() * passes;
         res.n_integrals = work * passes;
         res.gt_min = *std::min_element(t3.begin(), t3.end());
-        res.gt_med = detail::median(t3);
+        res.gt_med = bench::detail::median(t3);
         res.lc_min = *std::min_element(t2.begin(), t2.end());
-        res.lc_med = detail::median(t2);
+        res.lc_med = bench::detail::median(t2);
         res.ratio = res.gt_min / res.lc_min;
         const double nsw = 1e9 / (work * passes);
         std::printf("[scf  ] %-42s %s %6.2f ns/(pt*bf) [med %6.2f]  %s %6.2f [med %6.2f]  %s/%s %.3f  N=%d  "
@@ -371,7 +371,7 @@ void scf_cases_ao_q4(Ctx& c) {
               sink[static_cast<std::size_t>(tid)] = sk;
             }
             const double t = now_s() - t0;
-            for (double v : sink) detail::g_sink += v;
+            for (double v : sink) bench::detail::g_sink += v;
             return t;
           };
           pass();  // warm-up (first touch of the buffers)
@@ -383,7 +383,7 @@ void scf_cases_ao_q4(Ctx& c) {
           res.n_tuples = res.n_timed = blocks.size() * static_cast<std::size_t>(passes);
           res.n_integrals = work * passes;
           res.gt_min = *std::min_element(t.begin(), t.end());
-          res.gt_med = detail::median(t);
+          res.gt_med = bench::detail::median(t);
           const double nsw = 1e9 * nt / (work * passes);
           std::printf("[scf  ] %-40s %7.3f ns/(pt*bf*thread) [med %7.3f]  N=%d  %zu blocks  %.2e pt*bf/pass  "
                       "hash %016llx  %dt-vs-1t %s\n",

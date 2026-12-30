@@ -394,7 +394,7 @@ void scf_cases_buildjk_conv(Ctx& c) {
           if (r >= 2 && tsum > 20.0) break;
         }
         const double tmin = *std::min_element(tn.begin(), tn.end());
-        std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin, detail::median(tn),
+        std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin, bench::detail::median(tn),
                     static_cast<unsigned long long>(J ? buildjk_conv::fnv(J, nb2) : 0),
                     static_cast<unsigned long long>(K ? buildjk_conv::fnv(K, nb2) : 0), tn.size());
         if (const char* dump = std::getenv("BITE_BENCH_DUMP"); dump && *dump) {  // J then K of the last call, raw doubles
@@ -419,7 +419,7 @@ void scf_cases_buildjk_conv(Ctx& c) {
         res.n_tuples = res.n_timed = 1;
         res.n_integrals = std::pow(static_cast<double>(o.nbf()), 4) / 8.0;
         res.gt_min = tmin;
-        res.gt_med = detail::median(tn);
+        res.gt_med = bench::detail::median(tn);
         c.results.push_back(std::move(res));
       }
   }
