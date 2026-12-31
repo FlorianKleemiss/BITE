@@ -1,6 +1,7 @@
 // ShellSymmetry (bite/fock.hpp): build_jk and StoredJK with the symmetry-unique quartets only. The group average of
 // the skeleton J and K is J and K of the call without symmetry. Operations: D2h and subgroups (diagonal: every real
-// spherical function only changes sign, s to f), and C3v, Td, Oh with s and p shells (p transforms like x, y, z).
+// spherical function and every Cartesian monomial only changes sign, s to f), and C3v, Td, Oh with s and p shells (p
+// transforms like x, y, z).
 #include <doctest.h>
 
 #include <algorithm>
@@ -113,24 +114,24 @@ struct Sys {
   ShellSymmetry sym() const { return {ops.size(), image.data()}; }
 };
 
-Basis basis_of(const std::vector<Atom1>& atoms, int lmax) {
+Basis basis_of(const std::vector<Atom1>& atoms, int lmax, Angular ang = Angular::Spherical) {
   std::vector<Shell> v;
   for (const Atom1& a : atoms)
     for (Shell s : kind_shells(a.kind, lmax)) {
       s.center = a.pos;
       v.push_back(std::move(s));
     }
-  return Basis(std::move(v), Angular::Spherical);
+  return Basis(std::move(v), ang);
 }
 
 /// lmax > 1 needs diagonal operations. swap34 exchanges atoms 3 and 4 after the expansion, so that the atoms of
 /// an orbit are not neighbours.
 Sys make_sys(const std::string& name, const std::vector<R3>& gens, const std::vector<Atom1>& seeds, int lmax,
-             bool swap34 = false) {
+             bool swap34 = false, Angular ang = Angular::Spherical) {
   const std::vector<R3> ops = closure(gens);
   std::vector<Atom1> atoms = expand(ops, seeds);
   if (swap34) std::swap(atoms[3], atoms[4]);
-  Sys s{name, ops, atoms, basis_of(atoms, lmax), {}, {}};
+  Sys s{name, ops, atoms, basis_of(atoms, lmax, ang), {}, {}};
   const std::size_t ns = s.basis.nshell(), n = s.basis.nbf();
   std::vector<std::size_t> first{0};
   for (const Atom1& a : atoms) first.push_back(first.back() + kind_shells(a.kind, lmax).size());
@@ -151,15 +152,17 @@ Sys make_sys(const std::string& name, const std::vector<R3>& gens, const std::ve
           const std::size_t ro = ot + c * nf, co = o + c * nf;
           if (v.l == 0) {
             T[ro * n + co] = 1.0;
-          } else if (v.l == 1) {  // spherical p: y, z, x
-            const int ax[3] = {1, 2, 0};
+          } else if (v.l == 1) {  // spherical p: y, z, x; Cartesian: x, y, z
+            const bool cart = ang == Angular::Cartesian;
+            const int ax[3] = {cart ? 0 : 1, cart ? 1 : 2, cart ? 2 : 0};
             for (std::size_t i = 0; i < 3; ++i)
               for (std::size_t j = 0; j < 3; ++j) T[(ro + j) * n + co + i] = ops[g][ax[j]][ax[i]];
           } else {  // diagonal operation: the sign of a monomial of the function
             const double* c2s = math::cart2sph_matrix(v.l);
             for (std::size_t m = 0; m < nf; ++m) {
               int q = 0, x = 0, y = 0, z = 0;
-              while (c2s[m * static_cast<std::size_t>(ncart(v.l)) + static_cast<std::size_t>(q)] == 0.0) ++q;
+              if (ang == Angular::Cartesian) q = static_cast<int>(m);
+              else while (c2s[m * static_cast<std::size_t>(ncart(v.l)) + static_cast<std::size_t>(q)] == 0.0) ++q;
               cart_powers(v.l, q, x, y, z);
               T[(ro + m) * n + co + m] = std::pow(ops[g][0][0], x) * std::pow(ops[g][1][1], y) * std::pow(ops[g][2][2], z);
             }
@@ -223,6 +226,9 @@ const std::vector<Sys>& systems() {
     r.push_back(make_sys("NH3 C3v, segmented", {c3, sxz}, {{2, {0, 0, 0.21}}, {1, {1.77, 0, -0.50}}}, 1));
     r.push_back(make_sys("chain D2h, segmented", {c2z, c2x, inv},
                          {{2, {0, 0, 1.5}}, {2, {0, 0, 4.5}}, {2, {0, 0, 7.5}}, {2, {0, 0, 10.5}}}, 2));
+    r.push_back(make_sys("ethylene D2h, Cartesian (f)", {c2z, c2x, inv}, ethylene, 3, false, Angular::Cartesian));
+    r.push_back(make_sys("NH3 C3v, Cartesian", {c3, sxz}, {{0, {0, 0, 0.21}}, {1, {1.77, 0, -0.50}}}, 1, false,
+                         Angular::Cartesian));
     return r;
   }();
   return v;
@@ -444,7 +450,7 @@ TEST_CASE("symmetry jk: StoredJK size, files, streaming") {
 }
 
 TEST_CASE("symmetry jk: the same bits at 1, 3 and 8 threads") {
-  for (const Sys& s : {systems()[0], systems()[6], systems()[9], systems()[11], systems()[12]}) {
+  for (const Sys& s : {systems()[0], systems()[6], systems()[9], systems()[11], systems()[12], systems()[14]}) {
     CAPTURE(s.name);
     const ShellSymmetry sym = s.sym();
     for (const std::size_t nd : {std::size_t{1}, std::size_t{16}})
