@@ -352,7 +352,8 @@ std::vector<double> coulomb_3c_deriv_atoms_half(const Basis& orb, const Basis& a
 // K part is that of the symmetric parts (as build_jk without nonsymmetric_k). Examples: RHF two-electron
 // gradient: one term Da = Db = D, cj = 1/2, ck = -1/4; UHF: Da = Db = Dtot cj = 1/2 plus Da = Db = Dalpha
 // and Dbeta with ck = -1/2; a range-separated exchange part is a second call with opt.omega.
-// The dense derivative tensor is never formed: unique shell quartets (8-fold symmetry), one (dA dB ab|cd) and
+// The dense derivative tensor is never formed: unique shell quartets (8-fold symmetry), ket batches for spherical
+// segmented pairs with la + lb <= 2 (one kernel call for up to 32 kets), otherwise one (dA dB ab|cd) and
 // one (ab|dC cd) kernel call per quartet, D by translational invariance on the contracted pieces (only one
 // call when the bra pair or the ket pair sits on one atom, none when all four shells do); fixed chunks
 // as build_jk, bit-identical for every thread count. opt.omega as for the other Coulomb classes.
@@ -361,6 +362,7 @@ std::vector<double> coulomb_3c_deriv_atoms_half(const Basis& orb, const Basis& a
 // ||a dB b||) and Wmax the bound of the image-averaged density weight from shell-block maxima of |Da|, |Db|.
 // This bounds every skipped derivative integral times its weight rigorously (Cauchy-Schwarz; 1/r, erf and
 // erfc are positive definite), but NOT the sum over skipped quartets: for the gradient it is an estimate.
+// opt.workspace_bytes_max is ignored (docs/guide.md section 11.2).
 void coulomb_4c_gradient(const Basis& orb, std::size_t nterm, const double* Da, const double* Db, const double* cj,
                          const double* ck, int natom, double* out, const ExecOptions& opt = {});
 /// nterm = Da.size() / nbf^2; Db the same size; cj, ck empty (all zero) or nterm entries.

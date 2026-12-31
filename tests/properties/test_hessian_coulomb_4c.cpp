@@ -311,6 +311,85 @@ TEST_CASE("contract_coulomb_4c_hess equals contract_coulomb_4c_deriv / deriv2 on
   }
 }
 
+TEST_CASE("coulomb_4c_hessian: (aa|ab) quartets on two atoms against a __float128 reference (W53 Q50)") {
+  // one raw s function each: a (exponent 1e5) on atom 0, b (0.003) on atom 1; J = (aa|ab), K from D_aa and D_ab.
+  // Deriving the atom block from the same-atom blocks loses 2.6e-10 relative. Reference: analytic
+  // McMurchie-Davidson second derivatives in __float128.
+  auto shell = [](double e, int atom, std::array<double, 3> x) {
+    Shell s;
+    s.l = 0;
+    s.atom = atom;
+    s.center = x;
+    s.exponents = {e};
+    s.coefficients = {1.0};
+    return s;
+  };
+  const Basis orb({shell(0.003, 1, {0.4, -0.3, 1.6}), shell(1e5, 0, {0.0, 0.0, 0.0})}, Angular::Cartesian,
+                  Normalization::Raw);
+  const std::vector<double> Da = {0.0, 0.0, 0.0, 1.0}, Db = {0.0, 1.0, 1.0, 0.0};
+  const std::vector<double> cj = {0.5}, ck = {-0.25};
+  const double ref[9] = {-9.49198533181187140e-15, -6.84079644387208129e-18, 3.64842477006511064e-17,
+                         -6.84079644387208129e-18, -9.49597579640412991e-15, -2.73631857754883252e-17,
+                         3.64842477006511064e-17,  -2.73631857754883252e-17, -9.35516940293442948e-15};
+  ExecOptions o;
+  o.screening = Screening::off();
+  const auto H = coulomb_4c_hessian(orb, Da, Db, cj, ck, o);
+  REQUIRE(H.size() == 36);
+  for (int x = 0; x < 3; ++x)
+    for (int y = 0; y < 3; ++y) {
+      CAPTURE(x);
+      CAPTURE(y);
+      CHECK(std::fabs(H[static_cast<std::size_t>(6 * x + y)] - ref[3 * x + y]) <= 1e-12 * 9.5e-15);
+    }
+}
+
+TEST_CASE("coulomb_4c_hessian: (aa|ab) with the lone centre in each of the four positions, __float128 (W53 RM1C)") {
+  // J alone, one quartet: a (exponent 1e5) on atom 0 as one or two shells a1, a2 with the same function, b (0.003) on
+  // atom 1. The driver takes a quartet as (ij|kl), i >= j, k >= l, pair ij >= pair kl, so that the order of the shells
+  // sets the position of b; each position has its own line in the driver. Reference as in the test above, times 2.
+  auto shell = [](double e, int atom, std::array<double, 3> x) {
+    Shell s;
+    s.l = 0;
+    s.atom = atom;
+    s.center = x;
+    s.exponents = {e};
+    s.coefficients = {1.0};
+    return s;
+  };
+  const Shell a = shell(1e5, 0, {0.0, 0.0, 0.0}), b = shell(0.003, 1, {0.4, -0.3, 1.6});
+  struct Case {
+    std::string name;
+    std::vector<Shell> sh;
+    std::array<std::size_t, 2> aa, ab;  // the quartet's pairs
+  };
+  const Case cases[] = {{"(b a|a a)", {a, b}, {0, 0}, {1, 0}},
+                        {"(a b|a a)", {a, b, a}, {0, 0}, {2, 1}},
+                        {"(a a|b a)", {a, b, a}, {2, 2}, {1, 0}},
+                        {"(a a|a b)", {b, a}, {1, 1}, {1, 0}}};
+  const double ref[9] = {-1.89839706636237428e-14, -1.36815928877441626e-17, 7.29684954013022128e-17,
+                         -1.36815928877441626e-17, -1.89919515928082598e-14, -5.47263715509766504e-17,
+                         7.29684954013022128e-17,  -5.47263715509766504e-17, -1.87103388058688590e-14};
+  ExecOptions o;
+  o.screening = Screening::off();
+  for (const Case& k : cases) {
+    const Basis orb(k.sh, Angular::Cartesian, Normalization::Raw);
+    const std::size_t n = orb.nbf();
+    std::vector<double> Da(n * n, 0.0), Db(n * n, 0.0);
+    Da[k.aa[0] * n + k.aa[1]] = 1.0;
+    Db[k.ab[0] * n + k.ab[1]] = Db[k.ab[1] * n + k.ab[0]] = 1.0;
+    const auto H = coulomb_4c_hessian(orb, Da, Db, std::vector<double>{0.5}, std::vector<double>{0.0}, o);
+    REQUIRE(H.size() == 36);
+    double err = 0.0;
+    for (std::size_t p = 0; p < 2; ++p)
+      for (std::size_t q = 0; q < 2; ++q)
+        for (std::size_t x = 0; x < 3; ++x)
+          for (std::size_t y = 0; y < 3; ++y)
+            err = std::max(err, std::fabs(H[(3 * p + x) * 6 + 3 * q + y] - (p == q ? 1.0 : -1.0) * ref[3 * x + y]));
+    INFO(k.name << ": " << err / 1.9e-14 << " relative");
+    CHECK(err <= 1e-12 * 1.9e-14);
+  }
+}
+
 TEST_CASE("make_hess_pair kHessNeedR2: the rigid-shift view equals AA + AB + BA + BB of the same pair") {
   // every ordered shell pair of the synthetic l <= 3 basis (pairs on one atom, on two atoms and on two atoms at one
   // point), both layouts: r2_xy = AA_xy + AB_xy + AB_yx + BB_xy per primitive pair, Hermite index and row, up to the
@@ -354,6 +433,53 @@ TEST_CASE("make_hess_pair kHessNeedR2: the rigid-shift view equals AA + AB + BA 
                        << ": max |r2 - (AA + AB + BA + BB)| / max |view| = " << worst);
       CHECK(worst <= 1e-14);
     }
+}
+
+TEST_CASE("make_hess_pair exponent disparity (W52 Q47): AA + AB + BA + BB of a tight / diffuse pair equals r2") {
+  // the derivative factors of the tight centre are built from the diffuse one (hess_bra.cpp, kHessDisparity), so that
+  // the sum of the four blocks, which is the rigid shift r2 (no arithmetic), keeps its accuracy relative to |r2|
+  // (before: ~ eps x ea / eb ~ 1e-11 for ea / eb = 2e5)
+  for (const int la : {0, 1, 2})
+    for (const int lb : {0, 1, 2})
+      for (const bool tight_first : {true, false}) {
+        Shell s0, s1;
+        s0.l = la;
+        s0.atom = 0;
+        s0.center = {0.0, 0.0, 0.0};
+        s0.exponents = tight_first ? std::vector<double>{790.0, 3.0} : std::vector<double>{0.0034, 0.3};
+        s0.coefficients = {0.7, 0.4};
+        s1.l = lb;
+        s1.atom = 1;
+        s1.center = {0.3, -0.2, 1.1};
+        s1.exponents = tight_first ? std::vector<double>{0.0034, 0.3} : std::vector<double>{790.0, 3.0};
+        s1.coefficients = {0.5, 0.9};
+        const Basis b({s0, s1}, Angular::Cartesian, Normalization::Raw);
+        kernel::Workspace ws;
+        const kernel::HessPair h = kernel::make_hess_pair(
+            b.shell(0), b.shell(1), Angular::Cartesian, kernel::kHessNeedD2 | kernel::kHessNeedR2, ws);
+        const int nr = h.base.nrows;
+        auto at = [&](const kernel::ShellPairData& v, int nc, int k, int hh, int e, int r) {
+          return v.E[static_cast<std::size_t>(k * v.nherm + hh) * static_cast<std::size_t>(v.nrows_pad) +
+                     static_cast<std::size_t>(e * nr + r)];
+        };
+        double scale = 0.0, dev = 0.0;
+        for (int k = 0; k < h.base.nprim; ++k)
+          for (int hh = 0; hh < h.r2.nherm; ++hh)
+            for (int e = 0; e < 6; ++e) {
+              const int x = kernel::kHessComp[e][0], y = kernel::kHessComp[e][1];
+              for (int r = 0; r < nr; ++r) {
+                const double sum = at(h.d2, 21, k, hh, e, r) + at(h.d2, 21, k, hh, 6 + 3 * x + y, r) +
+                                   at(h.d2, 21, k, hh, 6 + 3 * y + x, r) + at(h.d2, 21, k, hh, 15 + e, r);
+                const double r2 = at(h.r2, 6, k, hh, e, r);
+                scale = std::max(scale, std::fabs(r2));
+                dev = std::max(dev, std::fabs(r2 - sum));
+              }
+            }
+        CAPTURE(la);
+        CAPTURE(lb);
+        CAPTURE(tight_first);
+        CHECK(dev <= 1e-14 * scale);
+      }
 }
 
 namespace {

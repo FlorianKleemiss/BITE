@@ -82,7 +82,7 @@ Shell shell(int l, std::vector<double> e, std::vector<double> c) {
   s.coefficients = std::move(c);
   return s;
 }
-/// shells of atom kind (0 heavy, 1 light) up to angular momentum lmax, with general contractions (ncontr 2)
+/// shells of atom kind (0 heavy, 1 light, 2 heavy with segmented shells only: the ket batches take its pairs) up to angular momentum lmax, with general contractions (ncontr 2)
 std::vector<Shell> kind_shells(int kind, int lmax) {
   std::vector<Shell> v;
   if (kind == 0) {
@@ -90,6 +90,11 @@ std::vector<Shell> kind_shells(int kind, int lmax) {
     v.push_back(shell(1, {2.9, 0.7}, {0.3, 0.8, -0.4, 1.0}));
     if (lmax >= 2) v.push_back(shell(2, {1.0}, {1.0}));
     if (lmax >= 3) v.push_back(shell(3, {0.9}, {1.0}));
+  } else if (kind == 2) {
+    v.push_back(shell(0, {30.0, 4.5, 1.1}, {0.15, 0.55, 0.45}));
+    v.push_back(shell(0, {0.35}, {1.0}));
+    v.push_back(shell(1, {2.9, 0.7}, {0.3, 0.8}));
+    if (lmax >= 2) v.push_back(shell(2, {1.0}, {1.0}));
   } else {
     v.push_back(shell(0, {5.0, 0.8}, {0.3, 0.8}));
     v.push_back(shell(0, {0.2}, {1.0}));
@@ -213,6 +218,11 @@ const std::vector<Sys>& systems() {
     // two orbits of pairs with bit-equal Schwarz factors (mirror images not related by C2z), interleaved in the
     // natural order: StoredJK has to sort ties by orbit
     r.push_back(make_sys("ethylene C2, atoms mixed", {c2z}, all, 2, true));
+    // segmented s, p (and d) shells only: every pair up to L = 3 goes to the ket batches
+    r.push_back(make_sys("ethylene D2h, segmented", {c2z, c2x, inv}, {{2, {0, 0, 1.26}}, {1, {1.74, 0, 2.33}}}, 2));
+    r.push_back(make_sys("NH3 C3v, segmented", {c3, sxz}, {{2, {0, 0, 0.21}}, {1, {1.77, 0, -0.50}}}, 1));
+    r.push_back(make_sys("chain D2h, segmented", {c2z, c2x, inv},
+                         {{2, {0, 0, 1.5}}, {2, {0, 0, 4.5}}, {2, {0, 0, 7.5}}, {2, {0, 0, 10.5}}}, 2));
     return r;
   }();
   return v;
@@ -252,6 +262,7 @@ TEST_CASE("symmetry jk: group average of the skeleton = J, K (build_jk and Store
         ExecOptions o;
         o.omega = omega;
         if (!screen) o.screening = Screening::off();
+        o.stored_precision = StoredPrecision::Full;  // Mixed: its own test below
         const StoredJK st = make(s.basis, o, &sym);
         for (const std::size_t nd : {std::size_t{1}, std::size_t{2}, std::size_t{16}}) {
           const Vec D = densities(s, nd);
@@ -288,6 +299,88 @@ TEST_CASE("symmetry jk: group average of the skeleton = J, K (build_jk and Store
   }
 }
 
+TEST_CASE("symmetry jk: J-only quartets in J + K") {
+  const Sys& s = systems()[13];
+  const ShellSymmetry sym = s.sym();
+  const std::size_t n = s.basis.nbf();
+  // a density that decays with the distance of the centres (still invariant): K does not need the quartets of distant
+  // pairs, so J + K takes the J-only paths (ket batches and J-engine)
+  Vec D = densities(s, 1);
+  std::vector<double> z;
+  for (const Shell& sh : s.basis.input_shells()) z.insert(z.end(), static_cast<std::size_t>(2 * sh.l + 1), sh.center[2]);
+  REQUIRE(z.size() == n);
+  for (std::size_t a = 0; a < n; ++a)
+    for (std::size_t b = 0; b < n; ++b) D[a * n + b] *= std::pow(10.0, -2.0 * std::fabs(z[a] - z[b]));
+  ExecOptions o;
+  const JKResult full = build_jk(s.basis, D, true, true, o), x = build_jk(s.basis, D, true, true, o, &sym);
+  const double ej = rel_err(average(s, x.J), full.J), ek = rel_err(average(s, x.K), full.K);
+  std::printf("symmetry jk  J-only quartets in J + K: |avg - full| J %.1e K %.1e\n", ej, ek);
+  CHECK(ej <= 1e-10);
+  CHECK(ek <= 1e-10);
+  for (const int nt : {1, 3, 8}) {
+    o.nthreads = nt;
+    const JKResult y = build_jk(s.basis, D, true, true, o, &sym);
+    CHECK(bit_equal(y.J, x.J));
+    CHECK(bit_equal(y.K, x.K));
+  }
+  o.workspace_bytes_max = workspace_bytes(Workload::BuildJK, s.basis, o);  // the estimate holds with a symmetry
+  const JKResult c = build_jk(s.basis, D, true, true, o, &sym);
+  CHECK(bit_equal(c.J, x.J));
+  CHECK(bit_equal(c.K, x.K));
+}
+
+TEST_CASE("symmetry jk: StoredJK in mixed precision") {
+  // |J_mixed - J_full|, |K_mixed - K_full| <= threshold sum |D| (stored_jk.hpp), for the skeletons and their averages
+  for (const double tau : {1e-12, 1e-8}) {
+    std::size_t smaller = 0;
+    for (const Sys& s : systems()) {
+      CAPTURE(s.name);
+      CAPTURE(tau);
+      const ShellSymmetry sym = s.sym();
+      const std::size_t n2 = s.basis.nbf() * s.basis.nbf();
+      ExecOptions o;
+      o.screening.threshold = tau;
+      const StoredJK mix = make(s.basis, o, &sym), mix1 = make(s.basis, o, nullptr);
+      o.stored_precision = StoredPrecision::Full;
+      const StoredJK full = make(s.basis, o, &sym), full1 = make(s.basis, o, nullptr);
+      CHECK(mix.bytes() <= full.bytes());
+      smaller += mix.bytes() < full.bytes();
+      double skel = 0.0, avg = 0.0, plain = 0.0, rel = 0.0, rel1 = 0.0;
+      for (const std::size_t nd : {std::size_t{1}, std::size_t{2}}) {
+        const Vec D = densities(s, nd);
+        const JKResult a = run(mix, D, true, true, o), b = run(full, D, true, true, o);
+        const JKResult a1 = run(mix1, D, true, true, o), b1 = run(full1, D, true, true, o);
+        const auto worst = [&](const Vec& x, const Vec& y) {  // in units of threshold sum |D|
+          double w = 0.0;
+          for (std::size_t d = 0; d < nd; ++d) {
+            double sum = 0.0, e = 0.0;
+            for (std::size_t i = d * n2; i < (d + 1) * n2; ++i) {
+              sum += std::fabs(D[i]);
+              e = std::max(e, std::fabs(x[i] - y[i]));
+            }
+            w = std::max(w, e / (tau * sum));
+          }
+          return w;
+        };
+        const Vec aj = average(s, a.J), ak = average(s, a.K), bj = average(s, b.J), bk = average(s, b.K);
+        skel = std::max({skel, worst(a.J, b.J), worst(a.K, b.K)});
+        avg = std::max({avg, worst(aj, bj), worst(ak, bk)});
+        plain = std::max({plain, worst(a1.J, b1.J), worst(a1.K, b1.K)});
+        rel = std::max({rel, rel_err(aj, bj), rel_err(ak, bk)});
+        rel1 = std::max({rel1, rel_err(a1.J, b1.J), rel_err(a1.K, b1.K)});
+      }
+      std::printf("symmetry jk  %-24s tau %.0e  mixed / full bytes %.3f (no symmetry %.3f)  |mixed - full| / (tau sum|D|): "
+                  "skeleton %.1e average %.1e no symmetry %.1e  relative %.1e, no symmetry %.1e\n",
+                  s.name.c_str(), tau, static_cast<double>(mix.bytes()) / static_cast<double>(full.bytes()),
+                  static_cast<double>(mix1.bytes()) / static_cast<double>(full1.bytes()), skel, avg, plain, rel, rel1);
+      CHECK(skel <= 1.0);
+      CHECK(avg <= 1.0);
+      CHECK(plain <= 1.0);
+    }
+    if (tau == 1e-8) CHECK(smaller > systems().size() / 2);  // floats were really stored
+  }
+}
+
 TEST_CASE("symmetry jk: StoredJK size, files, streaming") {
   const auto path = std::filesystem::temp_directory_path() / "bite_symmetry_jk.bin";
   for (const Sys& s : systems()) {
@@ -304,43 +397,54 @@ TEST_CASE("symmetry jk: StoredJK size, files, streaming") {
     CHECK(ratio < 0.8);
     CHECK(ratio > 0.9 / static_cast<double>(s.ops.size()));
 
-    ExecOptions od;
-    const Vec D = densities(s, 1);
-    const StoredJK mem = make(s.basis, od, &sym);
-    const JKResult r = run(mem, D, true, true, od);
-    mem.save(path);
-    const std::string saved = slurp(path);
-    std::string why;
-    auto loaded = StoredJK::load(path, s.basis, od, kBig, &why, &sym);
-    REQUIRE_MESSAGE(loaded.has_value(), why);
-    const std::size_t buf = StoredJK::min_stream_buffer_bytes(s.basis, od, &sym);
-    auto opened = StoredJK::open_streaming(path, s.basis, od, buf, &why, &sym);
-    REQUIRE_MESSAGE(opened.has_value(), why);
-    for (const StoredJK* p : {&*loaded, &*opened}) {
-      const JKResult x = run(*p, D, true, true, od);
+    for (const StoredPrecision prec : {StoredPrecision::Full, StoredPrecision::Mixed}) {
+      ExecOptions od;
+      od.stored_precision = prec;
+      if (prec == StoredPrecision::Mixed) od.screening.threshold = 1e-8;  // most blocks are floats
+      const Vec D = densities(s, 1);
+      const StoredJK mem = make(s.basis, od, &sym);
+      CHECK(mem.bytes() == StoredJK::bytes_needed(s.basis, od, &sym));
+      const JKResult r = run(mem, D, true, true, od);
+      mem.save(path);
+      const std::string saved = slurp(path);
+      std::string why;
+      auto loaded = StoredJK::load(path, s.basis, od, kBig, &why, &sym);
+      REQUIRE_MESSAGE(loaded.has_value(), why);
+      CHECK(loaded->bytes() == mem.bytes());
+      const std::size_t buf = StoredJK::min_stream_buffer_bytes(s.basis, od, &sym);
+      auto opened = StoredJK::open_streaming(path, s.basis, od, buf, &why, &sym);
+      REQUIRE_MESSAGE(opened.has_value(), why);
+      for (const StoredJK* p : {&*loaded, &*opened}) {
+        const JKResult x = run(*p, D, true, true, od);
+        CHECK(bit_equal(x.J, r.J));
+        CHECK(bit_equal(x.K, r.K));
+      }
+      auto streamed = StoredJK::create_streaming(path, s.basis, od, buf, &why, &sym);
+      REQUIRE_MESSAGE(streamed.has_value(), why);
+      CHECK(slurp(path) == saved);
+      const JKResult x = run(*streamed, D, true, true, od);
       CHECK(bit_equal(x.J, r.J));
       CHECK(bit_equal(x.K, r.K));
-    }
-    auto streamed = StoredJK::create_streaming(path, s.basis, od, buf, &why, &sym);
-    REQUIRE_MESSAGE(streamed.has_value(), why);
-    CHECK(slurp(path) == saved);
-    const JKResult x = run(*streamed, D, true, true, od);
-    CHECK(bit_equal(x.J, r.J));
-    CHECK(bit_equal(x.K, r.K));
+      StreamWrite write;
+      auto limited = StoredJK::create_streaming(path, s.basis, od, 3 * buf, write, &why, &sym);
+      REQUIRE_MESSAGE(limited.has_value(), why);
+      CHECK(slurp(path) == saved);
+      CHECK(write.bytes_total == saved.size());
 
-    // refused without the symmetry, with another one, and a file without symmetry is refused with one
-    CHECK_FALSE(StoredJK::load(path, s.basis, od, kBig, &why).has_value());
-    CHECK(why.find("symmetry") != std::string::npos);
-    const ShellSymmetry fewer{2, s.image.data()};  // identity and the first generator
-    if (s.name == "ethylene D2h (f)") CHECK_FALSE(StoredJK::load(path, s.basis, od, kBig, &why, &fewer).has_value());
-    make(s.basis, od, nullptr).save(path);
-    CHECK_FALSE(StoredJK::load(path, s.basis, od, kBig, &why, &sym).has_value());
+      // refused without the symmetry, with another one, and a file without symmetry is refused with one
+      CHECK_FALSE(StoredJK::load(path, s.basis, od, kBig, &why).has_value());
+      CHECK(why.find("symmetry") != std::string::npos);
+      const ShellSymmetry fewer{2, s.image.data()};  // identity and the first generator
+      if (s.name == "ethylene D2h (f)") CHECK_FALSE(StoredJK::load(path, s.basis, od, kBig, &why, &fewer).has_value());
+      make(s.basis, od, nullptr).save(path);
+      CHECK_FALSE(StoredJK::load(path, s.basis, od, kBig, &why, &sym).has_value());
+    }
   }
   std::filesystem::remove(path);
 }
 
 TEST_CASE("symmetry jk: the same bits at 1, 3 and 8 threads") {
-  for (const Sys& s : {systems()[0], systems()[6], systems()[9]}) {
+  for (const Sys& s : {systems()[0], systems()[6], systems()[9], systems()[11], systems()[12]}) {
     CAPTURE(s.name);
     const ShellSymmetry sym = s.sym();
     for (const std::size_t nd : {std::size_t{1}, std::size_t{16}})
@@ -349,16 +453,24 @@ TEST_CASE("symmetry jk: the same bits at 1, 3 and 8 threads") {
         ExecOptions o;
         o.nthreads = 1;
         const JKResult a = build_jk(s.basis, D, true, wk, o, &sym);
-        const StoredJK st = make(s.basis, o, &sym);
-        const JKResult c = run(st, D, true, wk, o);
         for (const int nt : {3, 8}) {
           o.nthreads = nt;
           const JKResult b = build_jk(s.basis, D, true, wk, o, &sym);
-          const JKResult d = run(make(s.basis, o, &sym), D, true, wk, o);
           CHECK(bit_equal(a.J, b.J));
           CHECK(bit_equal(a.K, b.K));
-          CHECK(bit_equal(c.J, d.J));
-          CHECK(bit_equal(c.K, d.K));
+        }
+        for (const StoredPrecision prec : {StoredPrecision::Full, StoredPrecision::Mixed}) {
+          ExecOptions so;
+          so.stored_precision = prec;
+          so.screening.threshold = 1e-8;  // Mixed: most blocks are floats
+          so.nthreads = 1;
+          const JKResult c = run(make(s.basis, so, &sym), D, true, wk, so);
+          for (const int nt : {3, 8}) {
+            so.nthreads = nt;
+            const JKResult d = run(make(s.basis, so, &sym), D, true, wk, so);
+            CHECK(bit_equal(c.J, d.J));
+            CHECK(bit_equal(c.K, d.K));
+          }
         }
       }
   }
@@ -407,6 +519,8 @@ TEST_CASE("symmetry jk: invalid symmetries are refused") {
     CHECK(says([&] { StoredJK::min_stream_buffer_bytes(basis, o, &sym); }));
     CHECK(says([&] { StoredJK::create(basis, o, kBig, nullptr, &sym); }));
     CHECK(says([&] { StoredJK::create_streaming(path, basis, o, kBig, nullptr, &sym); }));
+    StreamWrite write;
+    CHECK(says([&] { StoredJK::create_streaming(path, basis, o, kBig, write, nullptr, &sym); }));
   };
   auto refused_load = [&](const ShellSymmetry& sym) {  // the checks that do not need Schwarz factors
     CHECK_THROWS_AS(StoredJK::load(path, b, o, kBig, nullptr, &sym), std::invalid_argument);

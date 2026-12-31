@@ -18,17 +18,24 @@
 // Memory: at most max(1, ExecOptions::buffer_bytes / (8 (lenJ + lenK))) chunk buffers exist at a time (a chunk
 // waits until the chunk `window` places before it has been folded), independent of the thread count.
 // J-engine (W52 Q27): a quartet that only J needs (J alone, or J + K with a K bound Q_ab Q_cd min(1, w_K) below the
-// threshold) does not form its AO block. Per kept pair p its Hermite density DH_p[d][k][h] = sum_rows E_p[k][h][row]
-// D_p[row] is built once per call (hermite_density); kernel::coulomb_4c_jengine contracts the R tables of a bra pair
+// threshold) does not form its AO block, unless the ket batches below take both of its pairs: then its block is formed
+// there and updates J alone (faster than the J-engine for these classes). Per kept pair p its Hermite
+// density DH_p[d][k][h] = sum_rows E_p[k][h][row] D_p[row]
+// is built once per call (hermite_density); kernel::coulomb_4c_jengine contracts the R tables of a bra pair
 // with the Hermite densities of its ket pairs (batched per bra row and ket L in blocks of kJBlock ket pairs), giving
 // Hermite potentials V_p, and hermite_apply turns them into J rows: Jacc[ab] += E_ab^T V_ab, the same f-weighted
 // sums as the full update (J only depends on D^s). Quartets that K needs keep the full path, which also gives their J;
-// every computed quartet takes exactly one of the two paths, decided per quartet by the screening test alone.
+// every computed quartet takes exactly one of these paths, decided per quartet by the screening test and its two pairs.
 // The J-engine is used only for a single density with bounded Hermite densities (drivers/jk_rule.hpp: its contraction
 // is per primitive quartet and density, so from 2 densities on the AO path wins), and in J + K only if the J-only
 // quartets carry at least kJengMinShare of the cost model's work (sampled, summed in row order). All of it is a
 // property of the problem, the same for every thread count; otherwise every quartet takes the full path, as before
 // Q27.
+// Ket batches (W53 M1): the full-path quartets of one bra row and one ket tile whose two pairs kernel::coulomb_4c_tile
+// takes (segmented spherical pairs with L <= kernel::kTileMaxL = 3) are computed together, one kernel call per ket L,
+// into a per-chunk buffer; the others one by one with kernel::coulomb_4c. J-only quartets take the batches up to
+// L = kJOnlyTileMaxL = 2 (drivers/jk_rule.hpp). All of them are then digested in ket order, as before. A block does not
+// depend on the other kets of its call, so nothing depends on where a chunk cuts a row.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -38,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -48,6 +56,7 @@
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
 #include "drivers/jk_update.hpp"
+#include "drivers/quartet_common.hpp"
 #include "drivers/screening.hpp"
 #include "drivers/shell_symmetry.hpp"
 #include "bite/fock.hpp"
@@ -60,33 +69,28 @@ using namespace drv::ctr;
 using drv::parallel_for;
 using drv::parallel_tasks;
 using drv::ThreadState;
+using drv::row_of;
+using drv::tri;
 using std::size_t;
 
 constexpr std::uint64_t kMaxChunks = 512;
-constexpr std::uint64_t kTile = 32;  // ket pairs per cache tile inside a chunk
+constexpr std::uint64_t kTile = drv::kJKTile;
+constexpr size_t kTileBlock = drv::kJKTileBlock;
+static_assert(kernel::kTileMaxL == 3);
 constexpr std::uint64_t kJBlock = 256;  // ket pairs per block of the J-engine pass inside a chunk
 constexpr int kMaxPairL = 20;            // la + lb of a shell pair (l <= 10 per shell)
 // J + K: the J-engine is used if the J-only quartets carry at least this share of the cost model's work (pcost products
 // of the computed quartets). Measured shares (def2-SVP, converged densities, threshold 1e-12; J + K / dJ + dK):
 // decane 0.023 / 0.062, sucrose 0.036 / 0.099 (J-engine slower by 1-3 %), C33H68 0.193 / 0.428 (J + K: no gain at
 // 16 threads, not reliably faster at 1 thread; dJ + dK faster), polyglycine-15 0.407 / 0.640 (faster); hence 0.3.
-// docs/benchmarks.md (W52 Q27 follow-up).
+// Rechecked with the ket batches on nine cases up to def2-QZVPPD, the choices stay right (2026-12-29).
+// docs/benchmarks.md (W52 Q27 follow-up; RM1 F2).
 constexpr double kJengMinShare = 0.3;
 // density planes (symmetric + antisymmetric) from which the density-interleaved update is used. Its density loop
 // has a run-time trip count; below about a dozen planes the planar update with compile-time ket dims is faster
 // (AKL005 2026-12-24, J + K, 16 / 48 threads: heptane def2-SVP 12 planes 1.10 / 1.04 times the planar time, 16
 // planes 0.80 / 0.84; decane def2-SVP 12 planes 0.96 / 0.82, 16 planes 0.93 / 0.89; 9 planes and fewer slower)
 constexpr std::size_t kInterleaveMin = 14;
-
-inline std::uint64_t tri(std::uint64_t p) { return p * (p + 1) / 2; }
-
-/// row p of linear quartet index L = p(p+1)/2 + q, q <= p
-inline std::uint64_t row_of(std::uint64_t L) {
-  auto p = static_cast<std::uint64_t>((std::sqrt(8.0 * static_cast<double>(L) + 1.0) - 1.0) / 2.0);
-  while (tri(p) > L) --p;
-  while (tri(p + 1) <= L) ++p;
-  return p;
-}
 
 /// Where the row block of one shell lies in a chunk buffer: J planes (ndens) then K planes (ndk), planar
 /// (plane d at d n^2) or density-interleaved (element e of plane d at e * planes + d).
@@ -367,14 +371,26 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   // and the ket pair block w_J; K: the four cross blocks w_K). The test runs twice per quartet (cost model, chunk
   // loop), so the bra part is hoisted out of the ket loop (Bra). Max is exact: the decisions are those of the plain
   // form. A computed quartet takes the full path (integral block, J and K update) if K is requested and
-  // Q_p Q_q min(1, w_K) >= tau (or without screening), else the J-engine path (J only: Hermite densities, no AO
-  // block). Q_p Q_q min(1, max(w_J, w_K)) >= tau iff one of the two separate tests passes (rounding is monotone), so
-  // the computed quartets are exactly those of the single test; the split only decides how J is formed.
+  // Q_p Q_q min(1, w_K) >= tau (or without screening), else it is J only: the ket batches with a J update alone if they
+  // take both of its pairs and both have L <= kJOnlyTileMaxL (kJtile: faster than the J-engine there), else the J-engine path (kJeng: Hermite
+  // densities, no AO block). Q_p Q_q min(1, max(w_J, w_K)) >= tau iff one of the two separate tests passes (rounding is
+  // monotone), so the computed quartets are exactly those of the single test; the split only decides how J is formed.
+  // kept pairs the ket-batched kernel takes: L + 1 (0: kernel::coulomb_4c)
+  std::vector<std::uint8_t> kt(K_);
+  bool any_tile = false, any_jtile = false;
+  for (size_t p = 0; p < K_; ++p) {
+    const kernel::ShellPairData& d = tab.d[kept[p]];
+    kt[p] = kernel::coulomb_4c_tile_takes(d) ? static_cast<std::uint8_t>(d.L + 1) : std::uint8_t{0};
+    any_tile = any_tile || kt[p] != 0;
+    any_jtile = any_jtile || (kt[p] != 0 && kt[p] <= drv::kJOnlyTileMaxL + 1);
+  }
+  const auto jtile = [&](size_t p) { return kt[p] != 0 && kt[p] <= drv::kJOnlyTileMaxL + 1; };
   struct Bra {
     double q, d;
     const double *ri, *rj;  // Dmax rows of the bra shells
+    bool jtile;             // J-only quartets of the pair may go to the ket batches
   };
-  enum Path : int { kSkip = 0, kFull = 1, kJeng = 2 };
+  enum Path : int { kSkip = 0, kFull = 1, kJeng = 2, kJtile = 3 };
   // J-only quartets exist whenever J is wanted and K is not, or with screening on; use_je (the J-engine path for them)
   // is decided below from the cost model's sums (J + K) and is true for J alone, in both cases only for a single
   // density with bounded Hermite densities (jk_rule.hpp; problem data only). Without the J-engine the single test (as
@@ -386,9 +402,9 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   bool use_je = wantJ && ndens <= drv::kJEngineMaxDensities && ndens * herm <= drv::kJEngineMaxHermite &&
                 (!wantK || scr);
   bool split = use_je;
-  auto bra = [&](size_t p) { return Bra{kq[p], kd[p], Dmax.data() + ki[p] * ns, Dmax.data() + kj[p] * ns}; };
+  auto bra = [&](size_t p) { return Bra{kq[p], kd[p], Dmax.data() + ki[p] * ns, Dmax.data() + kj[p] * ns, jtile(p)}; };
   auto path = [&](const Bra& b, size_t q) -> int {
-    if (!scr) return wantK || !use_je ? kFull : kJeng;
+    if (!scr) return wantK || !use_je ? kFull : b.jtile && jtile(q) ? kJtile : kJeng;
     if (!split) {
       double w = wantJ ? std::max(b.d, kd[q]) : 0.0;
       if (wantK) {
@@ -403,14 +419,14 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
       const double wk = std::max(std::max(b.ri[c], b.ri[e]), std::max(b.rj[c], b.rj[e]));
       if (qq * std::min(1.0, wk) >= tau) return kFull;
     }
-    if (wantJ && qq * std::min(1.0, std::max(b.d, kd[q])) >= tau) return kJeng;
+    if (wantJ && qq * std::min(1.0, std::max(b.d, kd[q])) >= tau) return b.jtile && jtile(q) ? kJtile : kJeng;
     return kSkip;
   };
   // shortcut: the cost model weighs a J-engine quartet as 1/4 of a full one (measured ratio for def2-SVP classes:
   // see docs/benchmarks.md, Q27); the weights only move chunk boundaries (load balance), never results
   auto qcost = [&](const Bra& b, size_t p, size_t q) {
     const int w = path(b, q);
-    return pcost[p] * pcost[q] * (w == kSkip ? 0.01 : w == kJeng ? 0.25 : 1.0);
+    return pcost[p] * pcost[q] * (w == kSkip ? 0.01 : w == kFull ? 1.0 : 0.25);
   };
 
   // fixed chunks of the linear quartet order (thread-count independent)
@@ -434,7 +450,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
       for (size_t q = (m - p % m) % m; q <= p; q += m) {
         const int w = path(b, q);
         const double pq = pcost[p] * pcost[q];
-        if (w == kJeng) jo += pq;
+        if (w != kFull && w != kSkip) jo += pq;
         if (w != kSkip) all += pq;
       }
       rowjo[p] = jo;
@@ -627,55 +643,93 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     const std::uint64_t L0 = bounds[c], L1 = bounds[c + 1];
     const std::uint64_t p0 = row_of(L0), q0 = L0 - tri(p0);
     const std::uint64_t pl = row_of(L1 - 1), ql = L1 - 1 - tri(pl);
-    auto quartet = [&](const Bra& br, size_t p, size_t q) {
-      {
+    auto degeneracy = [&](size_t p, size_t q) {  // with a symmetry the orbit weight included
+      return (ki[p] != kj[p] ? 2.0 : 1.0) * (ki[q] != kj[q] ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0) * weight(p, q);
+    };
+    // J / K update with the block v of quartet (p, q), degeneracy included; withK only if wantK, false for a kJtile quartet
+    // (these exist for a single density only, never with interleaved planes)
+    auto digest = [&](size_t p, size_t q, const double* v, bool withK) {
+      const size_t I = ki[p], Jn = kj[p], Kn = ki[q], Ln = kj[q];
+      const size_t di = O.dim[I], dj = O.dim[Jn], dk = O.dim[Kn], dl = O.dim[Ln];
+      const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, ok = O.v[Kn].offset, ol = O.v[Ln].offset;
+      if (wantJ) rowJ[I] = 1, rowJ[Kn] = 1;  // J[ab] (rows of I), J[cd] (rows of K)
+      if (withK) rowK[I] = 1, rowK[Jn] = 1;  // K[a.], K[b.]
+      // updates go straight into the chunk buffer (rows of length n; the d loop runs along rows)
+      if (inter) {
+        UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, Dt.data(), wantJ ? buf : nullptr, wantK ? buf + lenJ : nullptr};
+        quartet_update_multi(u, ndens, ndk, st.tmp.data());
+        return;
+      }
+      const UpdateFn update = update_for(dk, dl);
+      UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, nullptr, nullptr, nullptr};
+      for (size_t d = 0; d < ndk; ++d) {
+        u.D = Ds.data() + d * n2;
+        u.Ja = wantJ && d < ndens ? buf + d * n2 : nullptr;
+        u.Ka = withK ? buf + lenJ + d * n2 : nullptr;
+        update(u);
+      }
+    };
+    // one quartet with kernel::coulomb_4c
+    auto quartet = [&](size_t p, size_t q) {
+      const size_t nel = O.dim[ki[p]] * O.dim[kj[p]] * O.dim[ki[q]] * O.dim[kj[q]];
+      st.fit(st.blk, nel);
+      double* v = st.blk.data();
+      kernel::coulomb_4c(tab.d[kept[p]], tab.d[kept[q]], opt.omega, st.ws, v);
+      const double deg = degeneracy(p, q);
+      if (deg != 1.0)
+        for (size_t e = 0; e < nel; ++e) v[e] *= deg;
+      digest(p, q, v, wantK);
+    };
+    // full-path quartets of bra row p and the kets [lo, hi) of one tile (hi - lo <= kTile). The block buffer is held for the
+    // whole chunk and has a fixed size, so the arena need does not depend on the queue lengths (bite::workspace_bytes
+    // counts it: ket_batch_need, src/drivers/workspace.cpp).
+    kernel::Workspace::Scope tile_scope(st.ws);
+    double* const tblk = any_tile ? st.ws.alloc(kTile * kTileBlock) : nullptr;
+    std::array<std::array<kernel::TileKet, kTile>, kernel::kTileMaxL + 1> tq;
+    auto row = [&](size_t p, size_t lo, size_t hi) {
+      const Bra br = bra(p);
+      if (kt[p] == 0) {
+        for (size_t q = lo; q < hi; ++q)
+          if (path(br, q) == kFull) quartet(p, q);
+        return;
+      }
+      std::array<std::uint32_t, kTile> fq;  // the full-path and kJtile kets, ascending
+      std::array<bool, kTile> fk;           // K update
+      std::array<size_t, kernel::kTileMaxL + 1> nt_l{};
+      size_t nf = 0;
+      for (size_t q = lo; q < hi; ++q) {
         const int w = path(br, q);
-        if (w == kSkip) return;
-        if (w == kJeng) return;  // the J-engine pass below
-        const PairIJ bra = all[kept[p]], ket = all[kept[q]];
-        const size_t I = bra.i, Jn = bra.j, Kn = ket.i, Ln = ket.j;
-        const size_t di = O.dim[I], dj = O.dim[Jn], dk = O.dim[Kn], dl = O.dim[Ln];
-        const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, ok = O.v[Kn].offset, ol = O.v[Ln].offset;
-        const size_t nel = di * dj * dk * dl;
-        if (wantJ) rowJ[I] = 1, rowJ[Kn] = 1;  // J[ab] (rows of I), J[cd] (rows of K)
-        if (wantK) rowK[I] = 1, rowK[Jn] = 1;  // K[a.], K[b.]
-        st.fit(st.blk, nel);
-        double* v = st.blk.data();
-        kernel::coulomb_4c(tab.d[kept[p]], tab.d[kept[q]], opt.omega, st.ws, v);
-        const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0) * weight(p, q);
-        if (deg != 1.0)
-          for (size_t e = 0; e < nel; ++e) v[e] *= deg;
-        // updates go straight into the chunk buffer (rows of length n; the d loop runs along rows)
-        if (inter) {
-          UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, Dt.data(), wantJ ? buf : nullptr, wantK ? buf + lenJ : nullptr};
-          quartet_update_multi(u, ndens, ndk, st.tmp.data());
-          return;
-        }
-        const UpdateFn update = update_for(dk, dl);
-        UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, nullptr, nullptr, nullptr};
-        for (size_t d = 0; d < ndk; ++d) {
-          u.D = Ds.data() + d * n2;
-          u.Ja = wantJ && d < ndens ? buf + d * n2 : nullptr;
-          u.Ka = wantK ? buf + lenJ + d * n2 : nullptr;
-          update(u);
-        }
+        if (w != kFull && w != kJtile) continue;
+        if (const int l = kt[q] - 1; l >= 0)
+          tq[static_cast<size_t>(l)][nt_l[static_cast<size_t>(l)]++] =
+              kernel::TileKet{&tab.d[kept[q]], tblk + nf * kTileBlock, degeneracy(p, q)};
+        fk[nf] = wantK && w == kFull;
+        fq[nf++] = static_cast<std::uint32_t>(q);
+      }
+      for (size_t l = 0; l < tq.size(); ++l)
+        if (nt_l[l] != 0)
+          kernel::coulomb_4c_tile(tab.d[kept[p]], std::span<const kernel::TileKet>(tq[l].data(), nt_l[l]), opt.omega, st.ws);
+      for (size_t i = 0; i < nf; ++i) {
+        if (kt[fq[i]] != 0)
+          digest(p, fq[i], tblk + i * kTileBlock, fk[i]);
+        else
+          quartet(p, fq[i]);
       }
     };
     // the chunk's quartets [L0, L1) in tiles of kTile ket pairs (ket pair data stays in cache while the bra rows pass
-    // over it), the tiles in blocks of kJBlock ket pairs; after the full-path quartets of a block (none for J only)
-    // its J-engine quartets: per bra row, its kets in the block go to the kernel together and the bra potential is
-    // applied after the row; the ket potentials collect the whole block and are applied after its last row, in ket
-    // order. The order is fixed by the chunk alone.
+    // over it), the tiles in blocks of kJBlock ket pairs; after the quartets of a block that form
+    // integrals (J alone: the ket batches) its J-engine quartets: per bra row, its kets in the block go to the kernel
+    // together and the bra potential is applied after the row; the ket potentials collect the whole block and are
+    // applied after its last row, in ket order. The order is fixed by the chunk alone.
     for (std::uint64_t jb = 0; jb <= pl; jb += kJBlock) {
       const std::uint64_t je = std::min<std::uint64_t>(jb + kJBlock, K_);
-      if (!use_je || wantK) {
+      if (!use_je || wantK || any_jtile) {
         for (std::uint64_t qb = jb; qb < je && qb <= pl; qb += kTile)
           for (std::uint64_t p = p0; p <= pl; ++p) {
             const std::uint64_t lo = std::max(qb, p == p0 ? q0 : std::uint64_t{0});
             const std::uint64_t hi = std::min(qb + kTile, p == pl ? ql + 1 : p + 1);
             if (lo >= hi || !row_runs(static_cast<size_t>(p))) continue;
-            const Bra br = bra(static_cast<size_t>(p));
-            for (std::uint64_t q = lo; q < hi; ++q) quartet(br, static_cast<size_t>(p), static_cast<size_t>(q));
+            row(static_cast<size_t>(p), static_cast<size_t>(lo), static_cast<size_t>(hi));
           }
       }
       if (!use_je) continue;

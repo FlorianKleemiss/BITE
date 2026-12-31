@@ -18,7 +18,10 @@
 #     baseline runs the SSE2 code on AVX2 CPUs (XREV_W8 F2: a definition inside BITE_ISA_BEGIN / END whose header
 #     declaration is outside).
 #   * Dispatch on: exactly the expected copies exist (one <name>_avx2.cpp.o per source of BITE_AVX2_DISPATCH_SOURCES).
-# Usage: isa_dispatch_objs.sh <objdump> <0 | comma-separated source names of the copies> '<obj>|<obj>|...'
+# Usage: isa_dispatch_objs.sh <objdump> <0 | comma-separated source names of the copies> '<obj>|<obj>|...' [unoptimised]
+#   unoptimised (4th argument, set by CMakeLists.txt when the compile flags have no -O option or end with -O0): skip the
+#   allow-list check of the symbol NAMES only. Without optimisation every inline function of the baseline headers is
+#   emitted as a weak symbol. All other checks stay on, also the one for weak / global symbols with VEX code.
 set -u
 # Allow-list (extended regular expressions on the demangled symbol name) of the weak / global symbols an AVX2 copy may
 # define outside the namespace avx2. All of them are code or data that comes from headers (or the standard library)
@@ -32,12 +35,18 @@ set -u
 #     and of the shared Impl structs (stored_jk_impl.hpp, two in point_potential_impl.hpp).
 #  3. Standard-library instantiations (vector, string, optional, unique_ptr, ...), unless they involve bite::ecpk
 #     (AngKey, see DENY). Their element types are baseline types; they carry no target attribute.
-ALLOW_ABI='^(DW\.ref\.__gxx_personality_v0|__clang_call_terminate)$'
+ALLOW_ABI='^(DW[.]ref[.]__gxx_personality_v0|__clang_call_terminate)$'
 ALLOW_BITE='^(guard variable for )?bite::((kernel|drv|la|detail|md)|(StoredJK|PointPotentialPlan|PointPotentialStore)::Impl)::'
 ALLOW_STD='^(void |[^ (]+ )?(std|__gnu_cxx)::'
 DENY='bite::ecpk::'
 OBJDUMP=$1
 DISPATCH=$2
+NAMES=1
+case "${4:-}" in
+  '') ;;
+  unoptimised) NAMES=0; echo "isa dispatch objects: unoptimised build, allow-list check of the symbol names skipped (all other checks active)" ;;
+  *) echo "FAIL: unknown argument '$4' (expected: unoptimised)"; exit 1 ;;
+esac
 OLDIFS=$IFS
 IFS="|"
 # shellcheck disable=SC2086
@@ -61,12 +70,12 @@ for o in "$@"; do
   [ $kind = avx2 ] && awk -v obj="$o" -F '\t' '$1 ~ /^[0-9a-f]+ g +F / && $1 !~ /\*UND\*/ {
       name = substr($2, index($2, " ") + 1); sub(/^\.(hidden|protected|internal) /, "", name)
       if (index(name, "::avx2::") > 0) print obj "\t" name }' "$tmp".sym >> "$tmp".def
-  awk -F '\t' '$1 ~ /\*UND\*/ { name = substr($2, index($2, " ") + 1); print name }' "$tmp".sym >> "$tmp".und
+  awk -F '\t' '$1 ~ /\*UND\*/ { name = substr($2, index($2, " ") + 1); sub(/^\.(hidden|protected|internal) /, "", name); print name }' "$tmp".sym >> "$tmp".und
   if [ $kind = avx2 ] && "$OBJDUMP" -h "$o" | grep -Eq '\.(init_array|ctors|preinit_array)'; then
     echo "FAIL $o: static initialiser section in an AVX2 copy"
     bad=1
   fi
-  out=$(awk -v kind=$kind -v obj="$o" -v aabi="$ALLOW_ABI" -v abite="$ALLOW_BITE" -v astd="$ALLOW_STD" -v deny="$DENY" '
+  out=$(awk -v kind=$kind -v names=$NAMES -v obj="$o" -v aabi="$ALLOW_ABI" -v abite="$ALLOW_BITE" -v astd="$ALLOW_STD" -v deny="$DENY" '
     FNR == NR {  # symbol table: binding character at column 18, name after the size field
       if (match($0, /^[0-9a-f]+ /) && index($0, "\t") > 0) {
         b = substr($0, 18, 1)
@@ -105,7 +114,7 @@ for o in "$@"; do
           if (index(q, "::avx2::") > 0)
             printf "FAIL %s: %d SSE (non-VEX) instructions in an OpenMP region of the copy (no AVX2 target): %s\n", obj, sse[fn], substr(fn, 1, 160)
         }
-      if (kind == "avx2")
+      if (kind == "avx2" && names)
         for (nm in def) {
           if (index(nm, "::avx2::") > 0 || bind[nm] == "l") continue
           if ((nm ~ aabi || nm ~ abite || nm ~ astd) && index(nm, deny) == 0) continue

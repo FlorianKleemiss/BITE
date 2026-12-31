@@ -62,6 +62,7 @@ void cholesky_solve(int n, int nrhs, const double* L, double* B, int nthreads);
 void trsv_lower(int n, const double* L, bool trans, double* b);
 void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
           int ldb, double beta, double* C, int ldc, int nthreads);
+void syrk_upper(int n, int k, const double* A, int lda, double* C, int ldc, int nthreads);
 void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y,
           int nthreads);
 void trmm_right_upper(int m, int n, const double* U, double* B, int nthreads);
@@ -638,6 +639,14 @@ void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const dou
   BlasThreads g(nthreads);
   cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, transB ? CblasTrans : CblasNoTrans, m, n, k, alpha, A,
               lda, B, ldb, beta, C, ldc);
+}
+
+void syrk_upper(int n, int k, const double* A, int lda, double* C, int ldc, int nthreads) {
+  require_size(n);
+  require_size(k);
+  if (n == 0) return;
+  BlasThreads g(nthreads);
+  cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, n, k, 1.0, A, lda, 0.0, C, ldc);
 }
 
 int invert_lower(int n, double* A, int nthreads) {
@@ -2164,6 +2173,16 @@ int eigh(int n, double* A, double* w, int nthreads) {
   if (sigma != 1.0)
     for (int i = 0; i < n; ++i) w[i] /= sigma;
   return 0;
+}
+
+void syrk_upper(int n, int k, const double* A, int lda, double* C, int ldc, int nthreads) {
+  BITE_LA_TRY_AVX2(syrk_upper(n, k, A, lda, C, ldc, nthreads));
+  constexpr int kTile = 48;
+  require_size(n);
+  require_size(k);
+  for (int i = 0; i < n; i += kTile)
+    gemm(false, true, std::min(kTile, n - i), n - i, k, 1.0, A + at(i, 0, lda), lda, A + at(i, 0, lda), lda, 0.0,
+         C + at(i, i, ldc), ldc, nthreads);
 }
 
 #endif

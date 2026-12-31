@@ -224,7 +224,7 @@ void suite_scf_ao(Ctx& c) {
             f(B, o);
             sink += o[0];
           }
-          detail::g_sink += sink;
+          bench::detail::g_sink += sink;
           return now_s() - t0;
         };
         pass(run_new, o1.data());  // warm-up
@@ -240,9 +240,9 @@ void suite_scf_ao(Ctx& c) {
         res.n_timed = blocks.size();
         res.n_integrals = work;
         res.gt_min = *std::min_element(tn.begin(), tn.end());
-        res.gt_med = detail::median(tn);
+        res.gt_med = bench::detail::median(tn);
         res.lc_min = *std::min_element(tr.begin(), tr.end());
-        res.lc_med = detail::median(tr);
+        res.lc_med = bench::detail::median(tr);
         res.ratio = no_ref ? 0.0 : res.gt_min / res.lc_min;
         const double tnmax = *std::max_element(tn.begin(), tn.end()), trmax = *std::max_element(tr.begin(), tr.end());
         std::printf("[scf  ] %-42s new %6.2f ns/(pt*bf) [med %6.2f max %6.2f]  ref %6.2f [med %6.2f max %6.2f]  "
@@ -303,7 +303,7 @@ void scf_case(Ctx& c, const std::string& name, std::size_t size, double work, co
       }
       if (tg.back() > 20.0) break;
     }
-    const double gmin = *std::min_element(tg.begin(), tg.end()), gmed = detail::median(tg);
+    const double gmin = *std::min_element(tg.begin(), tg.end()), gmed = bench::detail::median(tg);
     std::printf("[scf  ] %-46s %2d thr  %9.4f s [med %9.4f] %10.2f ns/%s", name.c_str(), nt, gmin, gmed, 1e9 * gmin / work, unit);
     for (std::size_t k = 0; k < alts.size(); ++k) {
       const double amin = *std::min_element(ta[k].begin(), ta[k].end());
@@ -317,7 +317,7 @@ void scf_case(Ctx& c, const std::string& name, std::size_t size, double work, co
       res.gt_min = gmin;
       res.gt_med = gmed;
       res.lc_min = amin;
-      res.lc_med = detail::median(ta[k]);
+      res.lc_med = bench::detail::median(ta[k]);
       res.ratio = gmin / amin;
       c.results.push_back(std::move(res));
     }
@@ -589,7 +589,7 @@ void suite_scf_jk_scaling(Ctx& c) {
       }
       const double nmin = *std::min_element(tn.begin(), tn.end()), nmax = *std::max_element(tn.begin(), tn.end());
       if (nt == 1) t1 = nmin;
-      std::printf("[scf  ] %-44s %7.3f s [med %7.3f max %7.3f]", name.c_str(), nmin, detail::median(tn), nmax);
+      std::printf("[scf  ] %-44s %7.3f s [med %7.3f max %7.3f]", name.c_str(), nmin, bench::detail::median(tn), nmax);
       if (t1 > 0.0) std::printf(" x%5.2f eff %3.0f%%", t1 / nmin, 100.0 * t1 / nmin / nt);
       std::printf("  N=5\n");
       std::fflush(stdout);
@@ -599,7 +599,7 @@ void suite_scf_jk_scaling(Ctx& c) {
       res.n_tuples = res.n_timed = 1;
       res.n_integrals = std::pow(static_cast<double>(o.nbf()), 4) / 8.0;
       res.gt_min = nmin;
-      res.gt_med = detail::median(tn);
+      res.gt_med = bench::detail::median(tn);
       c.results.push_back(std::move(res));
     }
   }
@@ -610,9 +610,11 @@ void suite_scf_jk_scaling(Ctx& c) {
 #include "scf_cases_ecp.hpp"
 #include "scf_cases_pnucp.hpp"
 #include "scf_cases_pointpot.hpp"
+#include "scf_cases_cosxgrid.hpp"
 #include "scf_cases_jengine.hpp"
 #include "scf_cases_moeri.hpp"
 #include "scf_cases_storedjk.hpp"
+#include "scf_cases_riexchange.hpp"
 #include "scf_cases_night.hpp"
 #include "scf_cases_rigrad.hpp"
 #include "scf_cases_hess3c.hpp"
@@ -621,6 +623,7 @@ void suite_scf_jk_scaling(Ctx& c) {
 #include "scf_cases_mphess.hpp"
 #include "scf_cases_buildjk.hpp"
 #include "scf_cases_jkmulti.hpp"
+#include "scf_cases_jkgrad.hpp"
 
 #include "scf_cases_vecfill.hpp"
 
@@ -637,8 +640,10 @@ void suite_scf(Ctx& c) {
   scf_cases_btensor(c);
   scf_cases_ecp(c);
   scf_cases_storedjk(c);
+  scf_cases_riexchange(c);
   scf_cases_moeri(c);
   scf_cases_pointpot(c);
+  scf_cases_cosxgrid(c);
   scf_cases_jengine(c);
   scf_cases_engine2c(c);
   scf_cases_night(c);
@@ -650,4 +655,6 @@ void suite_scf(Ctx& c) {
   scf_cases_buildjk_conv(c);
   scf_cases_buildjk_multi(c);
   scf_cases_buildjk_ndscan(c);
+  scf_cases_jkgrad_conv(c);
+  scf_cases_storedjk_create(c);
 }

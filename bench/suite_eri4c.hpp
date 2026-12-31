@@ -271,6 +271,205 @@ inline void highl_case(Ctx& c) {
   print_table(name, rows, qidx.size(), 0);
 }
 
+
+// "eri4c tiles <system>": the ket queues of build_jk's full-path quartets (K, converged density, threshold 1e-12: the
+// screening test, the pair order and the 32-pair ket tiles of jk_direct.cpp; chunk cuts ignored). Blocks of 8
+// consecutive bra rows on one tile are drawn uniformly over the (row block, tile) pairs; printed are the distribution
+// of the queue length (kets of one L per bra row and tile) and, for the quartets coulomb_4c_tile takes (both pairs
+// L <= 3), the time per quartet of coulomb_4c (one call per quartet, scaled by the degeneracy as build_jk does) and
+// of coulomb_4c_tile (one call per queue), warm: every block runs 4 times in a row, min of 3 passes. The quartets are
+// drawn as they occur, so the means are weighted by the class counts of the system.
+inline void tiles_case(Ctx& c, const std::string& name, const std::vector<Atom>& atoms, const char* basis,
+                       const std::string& label) {
+  (void)c;
+  const Basis o = load_basis(atoms, basis);
+  const std::size_t n = o.nbf(), ns = o.nshell();
+  const buildjk_conv::Dens dens = buildjk_conv::density(o, atoms, label);
+  std::vector<ShellView> v;
+  for (std::size_t i = 0; i < ns; ++i) v.push_back(o.shell(i));
+  Pairs P;
+  build_pairs(v, P, true);
+  std::vector<int> si, sj;
+  for (int i = 0; i < static_cast<int>(ns); ++i)
+    for (int j = 0; j <= i; ++j) si.push_back(i), sj.push_back(j);
+  std::vector<double> Dmax(ns * ns, 0.0);
+  double wglob = 0.0;
+  for (std::size_t i = 0; i < ns; ++i)
+    for (std::size_t j = 0; j < ns; ++j) {
+      double w = 0.0;
+      for (int a = 0; a < v[i].ncontr * (2 * v[i].l + 1); ++a)
+        for (int b = 0; b < v[j].ncontr * (2 * v[j].l + 1); ++b)
+          w = std::max(w, std::fabs(dens.D[(v[i].offset + static_cast<std::size_t>(a)) * n + v[j].offset + static_cast<std::size_t>(b)]));
+      Dmax[i * ns + j] = w;
+      wglob = std::max(wglob, w);
+    }
+  const double tau = 1e-12;
+  double qmax = 0.0;
+  for (double x : P.q) qmax = std::max(qmax, x);
+  std::vector<std::size_t> kept;
+  for (std::size_t p = 0; p < P.q.size(); ++p)
+    if (P.q[p] * qmax * std::min(1.0, wglob) >= tau) kept.push_back(p);
+  const std::size_t K = kept.size(), kT = 32, kR = 8;
+  struct Queue {
+    std::size_t p;
+    std::vector<std::size_t> q;
+  };
+  struct Block {
+    std::vector<Queue> queues;
+  };
+  std::mt19937_64 rng(20261229);
+  std::vector<Block> blocks;
+  std::map<int, std::size_t> hist;                     // queue length -> queues
+  std::size_t nq_all = 0, nq_tile = 0, nqueue = 0, prim_all = 0, prim_kept = 0, nel = 0;
+  auto deg = [&](std::size_t p, std::size_t q) {
+    return (si[p] != sj[p] ? 2.0 : 1.0) * (si[q] != sj[q] ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
+  };
+  std::size_t drawn = 0;
+  while (nq_tile < 150000 && drawn < 4000000) {
+    ++drawn;
+    const std::size_t pb = rng() % ((K + kR - 1) / kR) * kR, tb = rng() % ((K + kT - 1) / kT) * kT;
+    if (tb > pb + kR - 1) continue;
+    Block b;
+    for (std::size_t p0 = pb; p0 < std::min(K, pb + kR); ++p0) {
+      const std::size_t p = kept[p0], I = static_cast<std::size_t>(si[p]), J = static_cast<std::size_t>(sj[p]);
+      std::array<Queue, kernel::kTileMaxL + 1> qs;
+      for (std::size_t q0 = tb; q0 < std::min({K, tb + kT, p0 + 1}); ++q0) {
+        const std::size_t q = kept[q0], k = static_cast<std::size_t>(si[q]), l = static_cast<std::size_t>(sj[q]);
+        const double wk = std::max(std::max(Dmax[I * ns + k], Dmax[I * ns + l]), std::max(Dmax[J * ns + k], Dmax[J * ns + l]));
+        if (P.q[p] * P.q[q] * std::min(1.0, wk) < tau) continue;
+        ++nq_all;
+        if (!kernel::coulomb_4c_tile_takes(P.d[p]) || !kernel::coulomb_4c_tile_takes(P.d[q])) continue;
+        qs[static_cast<std::size_t>(P.d[q].L)].q.push_back(q);
+        nel = std::max(nel, static_cast<std::size_t>(P.d[p].nrows) * static_cast<std::size_t>(P.d[q].nrows));
+        // primitive quartets that coulomb_4c's own screening keeps
+        double em = 0.0;
+        for (int pass = 0; pass < 2; ++pass)
+          for (int x = 0; x < P.d[p].nprim; ++x)
+            for (int y = 0; y < P.d[q].nprim; ++y) {
+              const double e = P.d[p].bound[x] * P.d[q].bound[y] *
+                               std::sqrt(P.d[p].p[x] * P.d[q].p[y] / (P.d[p].p[x] + P.d[q].p[y]));
+              if (pass == 0) em = std::max(em, e), ++prim_all;
+              else if (e >= kernel::kQuartetThreshold * em) ++prim_kept;
+            }
+      }
+      for (Queue& qq : qs)
+        if (!qq.q.empty()) {
+          qq.p = p;
+          ++nqueue;
+          ++hist[static_cast<int>(qq.q.size())];
+          nq_tile += qq.q.size();
+          b.queues.push_back(std::move(qq));
+        }
+    }
+    if (!b.queues.empty()) blocks.push_back(std::move(b));
+  }
+  std::printf("[eri4c] %s: %zu kept pairs, %zu blocks drawn, %zu full-path quartets, %.1f %% for the tile kernel; mean queue %.2f kets, "
+              "%.1f primitive quartets per quartet (%.1f after the kernel's screening)\n",
+              name.c_str(), K, drawn, nq_all, 100.0 * static_cast<double>(nq_tile) / static_cast<double>(nq_all),
+              static_cast<double>(nq_tile) / static_cast<double>(nqueue),
+              static_cast<double>(prim_all) / static_cast<double>(nq_tile), static_cast<double>(prim_kept) / static_cast<double>(nq_tile));
+  {
+    std::size_t cq = 0;
+    const int edge[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
+    int lo = 0;
+    for (int e : edge) {
+      std::size_t h = 0, hq = 0;
+      for (const auto& kv : hist)
+        if (kv.first > lo && kv.first <= e) h += kv.second, hq += kv.second * static_cast<std::size_t>(kv.first);
+      cq += hq;
+      std::printf("[eri4c]   queue %2d-%2d kets: %5.1f %% of the queues, %5.1f %% of the quartets (cum. %5.1f %%)\n", lo + 1, e,
+                  100.0 * static_cast<double>(h) / static_cast<double>(nqueue), 100.0 * static_cast<double>(hq) / static_cast<double>(nq_tile),
+                  100.0 * static_cast<double>(cq) / static_cast<double>(nq_tile));
+      lo = e;
+    }
+  }
+  kernel::Workspace ws;
+  std::vector<double> out((nel + 16) * 40), ref((nel + 16) * 40);
+  std::vector<kernel::TileKet> tk;
+  auto run_old = [&](const Queue& qq, double* dst) {
+    const kernel::ShellPairData& a = P.d[qq.p];
+    for (std::size_t q : qq.q) {
+      const std::size_t m = static_cast<std::size_t>(a.nrows) * static_cast<std::size_t>(P.d[q].nrows);
+      kernel::coulomb_4c(a, P.d[q], 0.0, ws, dst);
+      const double f = deg(qq.p, q);
+      if (f != 1.0)
+        for (std::size_t e = 0; e < m; ++e) dst[e] *= f;
+      dst += (m + 3 + 7) & ~std::size_t{7};
+    }
+  };
+  auto run_new = [&](const Queue& qq, double* dst) {
+    const kernel::ShellPairData& a = P.d[qq.p];
+    tk.clear();
+    for (std::size_t q : qq.q) {
+      const std::size_t m = static_cast<std::size_t>(a.nrows) * static_cast<std::size_t>(P.d[q].nrows);
+      tk.push_back({&P.d[q], dst, deg(qq.p, q)});
+      dst += (m + 3 + 7) & ~std::size_t{7};
+    }
+    kernel::coulomb_4c_tile(a, tk, 0.0, ws);
+  };
+  // largest deviation of a block element relative to the block's Schwarz scale and to its largest element
+  double dev = 0.0, devs = 0.0;
+  for (const Block& b : blocks)
+    for (const Queue& qq : b.queues) {
+      run_old(qq, ref.data());
+      run_new(qq, out.data());
+      const double *r = ref.data(), *t = out.data();
+      for (std::size_t q : qq.q) {
+        const std::size_t m = static_cast<std::size_t>(P.d[qq.p].nrows) * static_cast<std::size_t>(P.d[q].nrows);
+        double mx = 0.0, d = 0.0;
+        for (std::size_t e = 0; e < m; ++e) mx = std::max(mx, std::fabs(r[e])), d = std::max(d, std::fabs(r[e] - t[e]));
+        if (mx > 0.0) dev = std::max(dev, d / mx);
+        devs = std::max(devs, d / (P.q[qq.p] * P.q[q]));
+        r += (m + 3 + 7) & ~std::size_t{7};
+        t += (m + 3 + 7) & ~std::size_t{7};
+      }
+    }
+  std::printf("[eri4c]   largest deviation tile - coulomb_4c: %.2e of the block's largest element, %.2e of its Schwarz bound\n", dev, devs);
+  // times: all, then per (bra class, ket L)
+  auto time_sel = [&](auto&& run, auto&& take) {
+    double best = 1e300;
+    for (int r = 0; r < 3; ++r) {
+      const double t0 = now_s();
+      for (const Block& b : blocks)
+        for (int rep = 0; rep < 4; ++rep)
+          for (const Queue& qq : b.queues)
+            if (take(qq)) run(qq, out.data());
+      best = std::min(best, now_s() - t0);
+    }
+    return best * 0.25e9;
+  };
+  auto all = [](const Queue&) { return true; };
+  run_old(blocks[0].queues[0], out.data());
+  if (const char* e = std::getenv("BITE_BENCH_ERI4C_TILE_ONLY"); e && *e && *e != '0') {  // for profiles
+    double t = 0.0;
+    for (int r = 0; r < 20; ++r) t = time_sel(run_new, all);
+    std::printf("[eri4c] %s: coulomb_4c_tile %.1f ns per quartet\n", name.c_str(), t / static_cast<double>(nq_tile));
+    return;
+  }
+  double to = time_sel(run_old, all), tn = time_sel(run_new, all);
+  to = std::min(to, time_sel(run_old, all));
+  tn = std::min(tn, time_sel(run_new, all));
+  std::printf("[eri4c] %s: coulomb_4c %.1f ns, coulomb_4c_tile %.1f ns per quartet, ratio %.3f\n", name.c_str(),
+              to / static_cast<double>(nq_tile), tn / static_cast<double>(nq_tile), tn / to);
+  std::printf("[eri4c]   bra  ket L  quartets%%  kets/queue  old ns   new ns  ratio\n");
+  for (int la = 0; la <= 3; ++la)
+    for (int lb = 0; la + lb <= 3; ++lb)
+      for (int L = 0; L <= 3; ++L) {
+        std::size_t cnt = 0, nqq = 0;
+        auto take = [&](const Queue& qq) { return P.la[qq.p] == la && P.lb[qq.p] == lb && P.d[qq.q[0]].L == L; };
+        for (const Block& b : blocks)
+          for (const Queue& qq : b.queues)
+            if (take(qq)) cnt += qq.q.size(), ++nqq;
+        if (cnt == 0) continue;
+        const double a = time_sel(run_old, take) / static_cast<double>(cnt), b = time_sel(run_new, take) / static_cast<double>(cnt);
+        std::printf("[eri4c]   (%c%c|   %d   %8.2f %10.2f %9.1f %8.1f  %.3f\n", "spdf"[la], "spdf"[lb], L,
+                    100.0 * static_cast<double>(cnt) / static_cast<double>(nq_tile), static_cast<double>(cnt) / static_cast<double>(nqq), a, b, b / a);
+      }
+  std::fflush(stdout);
+}
+
+#include "eri4c_gradtiles.hpp"
+
 }  // namespace eri4c_prof
 
 void suite_eri4c(Ctx& c) {
@@ -289,6 +488,10 @@ void suite_eri4c(Ctx& c) {
   for (const S& s : systems) {
     const std::string n = std::string("eri4c classes ") + s.label;
     if (sel(n)) eri4c_prof::classes_case(c, n, s.atoms, s.basis);
+    const std::string nt = std::string("eri4c tiles ") + s.label;
+    if (sel(nt)) eri4c_prof::tiles_case(c, nt, s.atoms, s.basis, s.label);
+    const std::string ng = std::string("eri4c gradtiles ") + s.label;
+    if (sel(ng)) eri4c_prof::gradtiles_case(ng, s.atoms, s.basis, s.label);
   }
   if (sel("eri4c highl")) eri4c_prof::highl_case(c);
 }

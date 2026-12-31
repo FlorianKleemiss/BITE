@@ -317,14 +317,15 @@ void scf_cases_buildjk_conv(Ctx& c) {
                                  {"decane/def2-TZVP", testing::decane(), "def2-tzvp"},
                                  {"C33H68/def2-SVP", testing::alkane(33), "def2-svp"},
                                  {"sucrose/def2-SVP", bench_sucrose(), "def2-svp"},
-                                 {"gly15/def2-SVP", bench_gly15(), "def2-svp"}};
+                                 {"gly15/def2-SVP", bench_gly15(), "def2-svp"},
+                                 {"sucrose/def2-TZVP", bench_sucrose(), "def2-tzvp"}};
   struct Mode {
     const char* name;
     bool j, k, diff;
   };
   const Mode modes[] = {
       {"J", true, false, false}, {"J+K", true, true, false}, {"dJ+dK", true, true, true}, {"K", false, true, false}};
-  const int nts[] = {1, 4, 8, 16, 32, 48};
+  const int nts[] = {1, 3, 4, 8, 16, 32, 48};
   auto selected = [&](const std::string& name) { return ("scf/" + name).find(c.opt.filter) != std::string::npos; };
   auto case_name = [](int nt, const Sys& s, const Mode& m) {
     return "build_jk conv @" + std::to_string(nt) + "t " + s.label + " " + m.name;
@@ -394,7 +395,7 @@ void scf_cases_buildjk_conv(Ctx& c) {
           if (r >= 2 && tsum > 20.0) break;
         }
         const double tmin = *std::min_element(tn.begin(), tn.end());
-        std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin, detail::median(tn),
+        std::printf("[scf  ] %-50s %8.4f s [med %8.4f]  hash J %016llx K %016llx  N=%zu\n", name.c_str(), tmin, bench::detail::median(tn),
                     static_cast<unsigned long long>(J ? buildjk_conv::fnv(J, nb2) : 0),
                     static_cast<unsigned long long>(K ? buildjk_conv::fnv(K, nb2) : 0), tn.size());
         if (const char* dump = std::getenv("BITE_BENCH_DUMP"); dump && *dump) {  // J then K of the last call, raw doubles
@@ -419,7 +420,7 @@ void scf_cases_buildjk_conv(Ctx& c) {
         res.n_tuples = res.n_timed = 1;
         res.n_integrals = std::pow(static_cast<double>(o.nbf()), 4) / 8.0;
         res.gt_min = tmin;
-        res.gt_med = detail::median(tn);
+        res.gt_med = bench::detail::median(tn);
         c.results.push_back(std::move(res));
       }
   }

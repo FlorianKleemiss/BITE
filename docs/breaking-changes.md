@@ -20,6 +20,145 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 
 ---
 
+**Everything from here down to the line "GitHub main e19d112" is newer than that commit.** If you built against it: recompile
+all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code needs no change.
+
+## Symmetry-unique shell quartets (`ShellSymmetry`, #56)
+
+- Additions: `bite::ShellSymmetry` and an optional last argument `const ShellSymmetry*` of `build_jk`, `StoredJK::bytes_needed`,
+  `create`, `load`, `open_streaming`, `min_stream_buffer_bytes` and both `create_streaming` (C++ only; `bite/fock.hpp`,
+  SYMMETRY). Without it results and files are bit-identical to before.
+- `StoredJK` files written with a symmetry carry its images in the basis fingerprint and are read only with the same one.
+- **On your side:** C++: recompile (the functions above have new mangled names). Code that takes the address of one of
+  them needs the new signature. C: nothing.
+
+---
+
+## W53 Q54 (memory of the ECP functions, branch claude/w53-q54)
+
+- `ecp`, `ecp_gradient`, `ecp_hessian` and `ecp_deriv_atoms` free their angular tables when they return. Before, every
+  thread kept them until `release_memory()`: 23 to 48 MB per thread for W(CO)6 / def2-TZVP, at most 64 MiB. Results are bit-identical.
+- During a call each thread reserves 64 MiB of address space, of which only the used part becomes resident. This matters
+  only under a limit on address space (`ulimit -v`) and for the commit charge on Windows. Under a tight limit a call can now
+  end with `std::bad_alloc` where it did not before: use fewer threads (numbers in `bite/ecp.hpp`).
+- **On your side:** nothing. A `release_memory()` called only because of the ECP functions is no longer needed.
+
+---
+
+## W53 M6 (`RiExchange::exchange_response`, branch claude/w53-m6)
+
+- Additions only: `RiExchange::exchange_response`, `response_thread_bytes`, `response_buffer_bytes`: exchange of the response densities
+  `C Y^T + Y C^T` of many perturbations, times `C` (`docs/guide.md`). C: `bite_ri_exchange_response`,
+  `bite_ri_exchange_response_bytes`. `exchange()` is unchanged.
+- `V` that overlaps `C`, `Y` or itself is refused with `std::invalid_argument` (first version of the branch: zeros without an error).
+- **On your side:** nothing.
+
+---
+
+## W53 Q52 (time limit for the file of `StoredJK::create_streaming`, branch claude/w53-q52)
+
+- Additions: `bite::StreamWrite` and an overload of `StoredJK::create_streaming` that takes it; C
+  `bite_stored_jk_create_streaming_limited`. No limit is set by default; results and files are unchanged.
+- `save` and `create_streaming` now throw at the first failed write (disk full) instead of after computing all integrals,
+  name the reason of the system, and remove their temporary file after every failure, also when an exception ends the
+  computation or the final rename fails.
+- The temporary file is a new one for every call, `<path>.<pid>-<n>.tmp` (before: `<path>.tmp`, which two writers of one
+  path shared). A file named `<path>.tmp` is no longer touched. A killed process leaves its temporary file behind, and the
+  next run does not overwrite it.
+- **On your side:** nothing.
+
+---
+
+## W53 M2 (`RiExchange`, branch claude/w53-m2-fixes)
+
+- Additions only: header `bite/ri_exchange.hpp` (included by `bite/bite.hpp`) with `RiExchange`, `RiExchangeOptions` and
+  `RiExchangeStats`: RI exchange matrices from a stored B tensor, with screening per orbital (`docs/guide.md`). C:
+  `bite_ri_exchange_create`, `bite_ri_exchange_destroy`, `bite_ri_exchange_compute`, `bite_ri_exchange_compute_if_screened`,
+  `bite_ri_exchange_thread_bytes`, `bite_ri_exchange_screened`.
+- **On your side:** nothing.
+
+---
+
+## W53 Q50 / Q50b, W52 Q47 (Coulomb Hessians), W53 M1 / M1b (ket batches)
+
+- **Three- and four-centre Coulomb Hessians change beyond rounding where the old ones had lost digits** (W53 Q50, Q50b): triples
+  and quartets on two atoms with one centre alone on its atom. The second derivative of that lone centre is now used directly instead
+  of a sum of large blocks that cancel. RI-J Hessians of molecules: old errors of 1.3e-12 Eh/bohr^2 (Br2 def2-SVP) and up to
+  8.5e-12 (ZnCl2, def2-SVP with added diffuse and tight shells); random blocks with wide exponents: up to 2.3e-6 of max|H| (3c).
+- **`coulomb_4c_hessian` with a tight and a diffuse function in one pair** (W52 Q47): old error 6.2e-11 of max|H| in the test case,
+  now 3.2e-14. Pairs with an exponent ratio up to 16 keep their bits.
+- **Bits only** (W53 M1, M1b): J and K of `build_jk`, `coulomb_4c_gradient` and the values of `StoredJK` change by rounding, because
+  quartets of segmented spherical shells (L <= 2; J, K and `StoredJK` up to L = 3) are computed in batches. At most 5e-15 relative for
+  molecules, 1.3e-14 for random bases with cancelling contractions. The bits still do not depend on the thread count.
+- **On your side:** nothing, unless you compare with stored reference values.
+
+---
+
+## W53 M5 (float blocks in `StoredJK`, branch claude/w53-m5-floatstore)
+
+- `StoredJK` keeps blocks with `Q_P Q_Q <= 2^24 x threshold` in single precision by default
+  (`ExecOptions::stored_precision = StoredPrecision::Mixed`). J and K change within the documented bound
+  `nbf^2 tau max(1, max|D|)`, which is unchanged (at 1e-12 on 23 atoms: J by 3.1e-11, K by 2.0e-11, energy terms by
+  2e-10 Eh). `bytes_needed`, `bytes()` and `min_stream_buffer_bytes` return the new, smaller sizes (0.64 to 0.76 for
+  larger molecules, never more than before).
+- File format version 2 (a precision field, float blocks). Files of version 1 are read only with
+  `StoredPrecision::Full`; otherwise `load` / `open_streaming` return `nullopt` with a reason that says so, as for any
+  file that does not match. A file of the other precision is rejected likewise.
+- Additions: `StoredPrecision`, `ExecOptions::stored_precision` (last member), C `bite_set_stored_jk_precision`,
+  `bite_get_stored_jk_precision`, `BITE_STORED_FULL`, `BITE_STORED_MIXED` (`bite_exec_options` is unchanged).
+- **C++ ABI: `ExecOptions` grew** from 64 to 72 bytes by the new last member, and `FitOptions`, which contains it, from 88 to 96.
+  The name of the shared library (`libbite.so.0`) is unchanged, so an old program loads the new library and passes the old layout.
+- **On your side:** C++: recompile everything that includes `bite/drivers.hpp`, against the new headers and the new library
+  together. Source code needs no change. C: binary-compatible, nothing to do. Nothing else if a rejected integral file is rebuilt
+  (DUSK does that). Set `StoredPrecision::Full` for the previous bits or to keep reading old files.
+
+---
+
+## W53 R14 (`workspace_bytes` is an upper bound)
+
+- `workspace_bytes` returns other values (R14; signatures, uncapped results and speed unchanged). It now counts the second
+  thread arena, the bounds of kernels that choose their layout, and for the per-atom drivers an upper bound in the listed
+  atoms, densities and charges, so a call capped at the estimate runs. The value is usually larger, for some workloads
+  smaller: do not store estimates or hard-code caps, ask again. A cap taken from an older version may give fewer threads
+  or `workspace_limit_error`. `pnucp_deriv_atoms` / `pnucp_gradient` with more point charges than atoms in `orb`
+  (external charges): pass `args.ndens` = number of charges (C: `ndens` of `bite_workspace_bytes_atoms`), 64 bytes per
+  charge and thread; otherwise the cap can be too small and the call throws.
+
+---
+
+## W52 Q27, Q33 to Q36, Q42 (W52 integration w10 to W53 integration w13)
+
+Q27 and Q36 are already in GitHub main e19d112 (without this entry); Q33, Q35 and Q42 are newer.
+
+- **`build_jk` with J and K of one density: K changes at screening level** (W52 Q27). When the J-engine is in use
+  (`bite/fock.hpp`: one density, the quartets only J needs carry at least 30 % of the estimated work, screening on), K
+  receives only the quartets whose K weight passes; before, it also received those kept only for J. The error against
+  the unscreened build stays the same size. H2 chain, 200 functions (def2-SVP), by screening threshold:
+
+  | threshold | change of K (relative) | K error against off, before / after (absolute) |
+  |---|---|---|
+  | 1e-12 | 2.3e-12 | 4.5e-12 / 5.6e-12 |
+  | 1e-10 | 3.8e-10 | 5.1e-10 / 5.9e-10 |
+  | 1e-8 | 2.2e-8 | 5.7e-8 / 5.7e-8 |
+  | 1e-6 | 2.5e-6 | 6.5e-6 / 6.3e-6 |
+
+  `StoredJK` still includes those quartets in K (`bite/stored_jk.hpp`).
+- **Accuracy fixes move results where the old ones had lost digits** (W52 Q33, Q35, Q36): overlap, kinetic, multipole
+  and three-centre overlap blocks of nearly coincident centres or tight / diffuse primitive pairs (old errors in the
+  audit sweeps up to 3.2e-6 of the block), their derivatives and Hessians (up to 3.0e-9 of the block), and the
+  (aa|bb) quartets of `coulomb_4c_hessian` with tight pairs (2.7e-10 of max|H|).
+- **C++ ABI: `PointPotentialPlan` grew** (W52 Q42): it holds a `shared_ptr` instead of a `unique_ptr`
+  (`sizeof` 8 -> 16 bytes). The C ABI is not affected.
+- **On your side:** recompile C++ code that uses `bite/point_potential.hpp`. Stored reference values of a J + K build
+  or of the integrals above can differ as listed.
+- Additions: `PointPotentialGrid` (`bite/point_potential.hpp`) and the six `bite_point_potential_grid_*` C functions.
+
+---
+
+**GitHub main e19d112 (2026-12-29, pull request #53) is here.** Everything below is contained in it.
+
+---
+
 ## W52 q29 (cross-review fixes, branch claude/w52-q29-xrevfix)
 
 Valid finite inputs give the same bits, except the portable clang build of the two per-atom 3c derivative drivers
@@ -63,7 +202,8 @@ Stricter validation only; valid inputs give the same bits.
   (every dropped term `left[g][mu] right[g][nu] d(mu nu|w_g)` below the threshold): benzene / def2-SVP, 18000
   points, by up to 3.3e-12 at 1e-14 and 1.1e-9 at 1e-12, against a largest gradient component of 24. What to change
   on your side: nothing, unless you need the old bits: pass `Screening::off()` or threshold 0, which give the
-  unscreened results bit for bit. DUSK (`src/cosx/cosx.cpp:477`) already passes its `integral_threshold` in these
+  unscreened results (bit for bit within one version; against the code before W52 Q24 equal to rounding, at most
+  7.8e-15 relative for hexane / def2-SVP, 512 points). DUSK (`src/cosx/cosx.cpp:477`) already passes its `integral_threshold` in these
   options, which is what issue #42 asked for.
 
 - New (BITE #45): `pnucp_deriv_atoms` and `pnucp_gradient` in `bite/relativistic.hpp` (C: `bite_pnucp_deriv_atoms`,

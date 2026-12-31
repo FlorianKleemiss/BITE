@@ -296,6 +296,87 @@ TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit")
   CHECK(same(expected, actual));
   CHECK(bite_fitter_b_tensor_pairs_range(cf.get(), cb.h, cpairs, 2, 2, 1, nullptr, 0) == BITE_ERR_INVALID_ARGUMENT);
 
+  {  // RI exchange from that B tensor, two densities, one with weights
+    REQUIRE(bite_fitter_b_tensor_pairs(cf.get(), cb.h, cpairs, 2, nullptr, 0) == BITE_ERR_BUFFER_TOO_SMALL);
+    Vec T(nvalues);
+    fitter.b_tensor_pairs(basis, pairs, T.data());
+    const std::size_t n = basis.nbf(), nc[2] = {2, 1};
+    const int64_t cnc[2] = {2, 1}, bad[2] = {2, -1};
+    Vec C(3 * n), w = {1.0, -0.5, 2.0}, Ke(2 * n * n), Ka(2 * n * n);
+    for (std::size_t i = 0; i < C.size(); ++i) C[i] = 0.3 * static_cast<double>(i % 5) - 0.4;
+    RiExchangeOptions op;
+    op.nthreads = 2;
+    RiExchange rik(basis, fitter, pairs, T.data(), op);
+    rik.exchange(2, nc, C.data(), Ke.data(), w.data());
+    bite_ri_exchange* raw = nullptr;
+    CHECK(bite_ri_exchange_create(&raw, cb.h, cf.get(), cpairs, 2, T.data(), len(T) - 1, 2, 1e-10, 0) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_ri_exchange_create(&raw, cb.h, nullptr, cpairs, 2, T.data(), len(T), 2, 1e-10, 0) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(raw == nullptr);
+    REQUIRE(bite_ri_exchange_create(&raw, cb.h, cf.get(), cpairs, 2, T.data(), len(T), 2, 1e-10, 0) == BITE_OK);
+    const std::unique_ptr<bite_ri_exchange, decltype(&bite_ri_exchange_destroy)> cr(raw, bite_ri_exchange_destroy);
+    REQUIRE(bite_ri_exchange_compute(cr.get(), 2, cnc, C.data(), len(C), w.data(), 3, Ka.data(), len(Ka)) == BITE_OK);
+    CHECK(same(Ke, Ka));
+    CHECK(bite_ri_exchange_compute(cr.get(), 2, bad, C.data(), len(C), nullptr, 0, Ka.data(), len(Ka)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_ri_exchange_compute(cr.get(), 2, cnc, C.data(), len(C), nullptr, 0, Ka.data(), len(Ka) - 1) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_ri_exchange_compute(cr.get(), 2, cnc, C.data(), len(C) - 1, nullptr, 0, Ka.data(), len(Ka)) == BITE_ERR_INVALID_ARGUMENT);
+    int scr = -1;
+    int64_t tb = 0;
+    CHECK(bite_ri_exchange_screened(cr.get(), &scr, nullptr, nullptr) == BITE_OK);
+    CHECK(scr == 0);
+    int done = 7;
+    Ka[0] = -3.0;
+    CHECK(bite_ri_exchange_compute_if_screened(cr.get(), 2, cnc, C.data(), len(C), w.data(), 3, Ka.data(), len(Ka), &done) == BITE_OK);
+    CHECK(done == 0);  // compact: K untouched
+    CHECK(Ka[0] == -3.0);
+    CHECK(bite_ri_exchange_compute_if_screened(cr.get(), 2, cnc, C.data(), len(C), w.data(), 3, Ka.data(), len(Ka), nullptr) ==
+          BITE_ERR_INVALID_ARGUMENT);
+    CHECK(bite_ri_exchange_thread_bytes(cr.get(), 3, &tb) == BITE_OK);
+    CHECK(tb == static_cast<int64_t>(rik.thread_bytes(3)));
+
+    Vec Y(2 * 3 * n), Ve(2 * 3 * n), Va(2 * 3 * n);  // response of two perturbations
+    for (std::size_t i = 0; i < Y.size(); ++i) Y[i] = 0.2 * static_cast<double>(i % 7) - 0.5;
+    const double* y[2] = {Y.data(), Y.data() + 3 * n};
+    double* v[4] = {Ve.data(), Ve.data() + 2 * n, Ve.data() + 3 * n, Ve.data() + 5 * n};
+    rik.exchange_response(2, nc, C.data(), 2, y, v);
+    const auto response = [&](const int64_t* c, int64_t nC, int64_t np, int64_t nY, int64_t nV) {
+      return bite_ri_exchange_response(cr.get(), 2, c, C.data(), nC, np, Y.data(), nY, Va.data(), nV);
+    };
+    REQUIRE(response(cnc, len(C), 2, len(Y), len(Va)) == BITE_OK);
+    CHECK(Va[0] != 0.0);
+    CHECK(same(Ve, Va));
+    CHECK(response(bad, len(C), 2, len(Y), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C) - 1, 2, len(Y), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C), 2, len(Y) - 1, len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C), -1, len(Y), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    CHECK(response(cnc, len(C), 2, len(Y), len(Va) - 1) == BITE_ERR_BUFFER_TOO_SMALL);
+    CHECK(bite_ri_exchange_response(cr.get(), 2, cnc, C.data(), len(C), 0, nullptr, 0, nullptr, 0) == BITE_OK);
+    CHECK(bite_ri_exchange_response(nullptr, 2, cnc, C.data(), len(C), 2, Y.data(), len(Y), Va.data(), len(Va)) == BITE_ERR_INVALID_ARGUMENT);
+    {  // V must not overlap Y or C, not even in one element; blocks that touch are fine
+      const Vec keep = Y;
+      const auto into = [&](const double* c, const double* yy, double* vv) {
+        return bite_ri_exchange_response(cr.get(), 2, cnc, c, len(C), 2, yy, len(Y), vv, len(Va));
+      };
+      CHECK(into(C.data(), Y.data(), Y.data()) == BITE_ERR_INVALID_ARGUMENT);
+      CHECK(std::string(bite_last_error()).find("overlap") != std::string::npos);
+      CHECK(same(Y, keep));
+      for (const Vec* in : {&C, &Y}) {
+        Vec m = *in;
+        m.resize(in->size() + Va.size(), 7.0);
+        const Vec before = m;
+        const double *c = in == &C ? m.data() : C.data(), *yy = in == &Y ? m.data() : Y.data();
+        CHECK(into(c, yy, m.data() + in->size() - 1) == BITE_ERR_INVALID_ARGUMENT);
+        CHECK(same(m, before));
+        CHECK(into(c, yy, m.data() + in->size()) == BITE_OK);
+        CHECK(same(Vec(m.begin() + static_cast<std::ptrdiff_t>(in->size()), m.end()), Ve));
+      }
+    }
+    int64_t bb = 0;
+    CHECK(bite_ri_exchange_response_bytes(cr.get(), 3, 2, &tb, &bb) == BITE_OK);
+    CHECK(tb == static_cast<int64_t>(rik.response_thread_bytes(3)));
+    CHECK(bb == static_cast<int64_t>(rik.response_buffer_bytes(3, 2)));
+    CHECK(bite_ri_exchange_response_bytes(cr.get(), 3, 2, nullptr, nullptr) == BITE_OK);
+  }
+
   int64_t bytes = 0;
   REQUIRE(bite_stored_jk_bytes_needed(cb.h, &bytes, nullptr) == BITE_OK);
   CHECK(bytes == static_cast<int64_t>(StoredJK::bytes_needed(basis)));
@@ -350,6 +431,75 @@ TEST_CASE("capi: density-fitting B tensors and stored JK match C++ bit for bit")
     CHECK(same(J, wantJ));
     CHECK(same(K, wantK));
   }
+}
+
+TEST_CASE("capi: stored JK streaming with a write limit") {
+  const Basis basis = small_basis();
+  CBasis cb;
+  REQUIRE(create_basis(cb, basis) == BITE_OK);
+  const auto blk = static_cast<int64_t>(StoredJK::min_stream_buffer_bytes(basis));
+  const auto file = std::filesystem::temp_directory_path() / "bite_capi_limit.jk";
+  const std::string path = file.string();
+  std::filesystem::remove(file);
+  bite_stored_jk* raw = nullptr;
+  int hit = -1;
+  // no disk writes a file within 1e-12 s
+  CHECK(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk, 1e-12, &hit, nullptr) == BITE_ERR_IO);
+  CHECK(raw == nullptr);
+  CHECK(hit == 1);
+  CHECK(std::string(bite_last_error()).find("limit") != std::string::npos);
+  CHECK_FALSE(std::filesystem::exists(file));
+  CHECK_FALSE(std::filesystem::exists(path + ".tmp"));
+  CHECK(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk, -1.0, &hit, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(hit == 0);
+  CHECK(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk - 1, 1.0, &hit, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(hit == 0);
+  for (const double limit : {0.0, 1e5}) {
+    REQUIRE(bite_stored_jk_create_streaming_limited(&raw, path.c_str(), cb.h, blk, limit, nullptr, nullptr) == BITE_OK);
+    CHECK(raw != nullptr);
+    CHECK(bite_stored_jk_destroy(raw) == BITE_OK);
+    CHECK(std::filesystem::exists(file));
+    std::filesystem::remove(file);
+  }
+}
+
+TEST_CASE("capi: stored JK precision is a per-thread setting of the build calls") {
+  const Basis basis = small_basis();
+  CBasis cb;
+  REQUIRE(create_basis(cb, basis) == BITE_OK);
+  int p = -1;
+  REQUIRE(bite_get_stored_jk_precision(&p) == BITE_OK);
+  CHECK(p == (ExecOptions{}.stored_precision == StoredPrecision::Mixed ? BITE_STORED_MIXED : BITE_STORED_FULL));
+  const int initial = p;
+  CHECK(bite_set_stored_jk_precision(2) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_get_stored_jk_precision(nullptr) == BITE_ERR_INVALID_ARGUMENT);
+  bite_exec_options o;
+  REQUIRE(bite_exec_options_init(&o) == BITE_OK);
+  o.threshold = 1e-6;  // every block of this small basis below 16.8 is a float
+  ExecOptions x;
+  x.screening.threshold = 1e-6;
+  int64_t bytes[2] = {0, 0};
+  for (const int which : {BITE_STORED_FULL, BITE_STORED_MIXED}) {
+    REQUIRE(bite_set_stored_jk_precision(which) == BITE_OK);
+    REQUIRE(bite_get_stored_jk_precision(&p) == BITE_OK);
+    CHECK(p == which);
+    x.stored_precision = which == BITE_STORED_MIXED ? StoredPrecision::Mixed : StoredPrecision::Full;
+    REQUIRE(bite_stored_jk_bytes_needed(cb.h, &bytes[which], &o) == BITE_OK);
+    CHECK(bytes[which] == static_cast<int64_t>(StoredJK::bytes_needed(basis, x)));
+    bite_stored_jk* raw = nullptr;
+    REQUIRE(bite_stored_jk_create(&raw, cb.h, bytes[which], &o) == BITE_OK);
+    const std::unique_ptr<bite_stored_jk, decltype(&bite_stored_jk_destroy)> h(raw, bite_stored_jk_destroy);
+    const auto cpp = StoredJK::create(basis, x, std::size_t{1} << 24);
+    REQUIRE(cpp.has_value());
+    const Vec D(basis.nbf() * basis.nbf(), 0.3);
+    Vec J(D.size()), K(D.size()), wantJ(D.size()), wantK(D.size());
+    cpp->contract(1, D.data(), wantJ.data(), wantK.data(), x);
+    REQUIRE(bite_stored_jk_contract(h.get(), 1, D.data(), len(D), J.data(), len(J), K.data(), len(K), 0, &o) == BITE_OK);
+    CHECK(same(J, wantJ));
+    CHECK(same(K, wantK));
+  }
+  CHECK(bytes[BITE_STORED_MIXED] < bytes[BITE_STORED_FULL]);
+  REQUIRE(bite_set_stored_jk_precision(initial) == BITE_OK);
 }
 
 TEST_CASE("capi: version and build info") {
@@ -962,6 +1112,77 @@ TEST_CASE("capi: point-potential plan with a budget is bit-identical to the unli
   CHECK(bite_point_potential_plan_create_with_budget(&raw, cb.h, -1, nullptr) == BITE_ERR_INVALID_ARGUMENT);
   CHECK(raw == nullptr);
   CHECK(bite_point_potential_plan_create_with_budget(nullptr, cb.h, 0, nullptr) == BITE_ERR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("capi: point-potential grid equals the plan contraction bit for bit (W52 Q42); error paths") {
+  const BasisSet svp = load("def2-svp");
+  const Basis basis = make_basis(water(), svp, Angular::Spherical);
+  const std::size_t nbf = basis.nbf();
+  constexpr int64_t npts = 200;
+  Vec xyz(3 * npts), F(npts * nbf), F2(2 * npts * nbf);
+  for (int64_t i = 0; i < npts; ++i) {
+    const double t = 0.37 * static_cast<double>(i), r = 0.3 + 4.0 * static_cast<double>(i) / npts;
+    xyz[3 * i] = r * std::cos(t), xyz[3 * i + 1] = r * std::sin(t), xyz[3 * i + 2] = 0.4 * std::sin(1.3 * t);
+  }
+  for (std::size_t i = 0; i < F.size(); ++i) F[i] = static_cast<double>(i % 17) / 7.0 - 0.9;
+  for (std::size_t i = 0; i < F2.size(); ++i) F2[i] = static_cast<double>(i % 11) / 5.0 - 1.1;
+  CBasis cb;
+  REQUIRE(create_basis(cb, basis) == BITE_OK);
+  bite_point_potential_plan* praw = nullptr;
+  REQUIRE(bite_point_potential_plan_create(&praw, cb.h, nullptr) == BITE_OK);
+  const std::unique_ptr<bite_point_potential_plan, decltype(&bite_point_potential_plan_destroy)> plan(
+      praw, bite_point_potential_plan_destroy);
+  bite_exec_options co;
+  REQUIRE(bite_exec_options_init(&co) == BITE_OK);
+  co.nthreads = 3;
+  co.threshold = 1e-10;
+  Vec G0(F.size()), G20(F2.size());
+  REQUIRE(bite_point_potential_plan_contract(plan.get(), npts, xyz.data(), F.data(), len(F), G0.data(), len(G0), &co) == BITE_OK);
+  REQUIRE(bite_point_potential_plan_contract_multi(plan.get(), npts, xyz.data(), 2, F2.data(), len(F2), G20.data(), len(G20),
+                                                   &co) == BITE_OK);
+  for (int64_t budget : {INT64_MAX, int64_t{0}, int64_t{20000}}) {
+    for (bool hint : {true, false}) {
+      CAPTURE(budget);
+      CAPTURE(hint);
+      bite_point_potential_grid* graw = nullptr;
+      REQUIRE(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), hint ? F.data() : nullptr,
+                                               hint ? len(F) : 0, budget, &co) == BITE_OK);
+      const std::unique_ptr<bite_point_potential_grid, decltype(&bite_point_potential_grid_destroy)> grid(
+          graw, bite_point_potential_grid_destroy);
+      int64_t np = -1, bytes = -1;
+      REQUIRE(bite_point_potential_grid_npts(grid.get(), &np) == BITE_OK);
+      CHECK(np == npts);
+      REQUIRE(bite_point_potential_grid_memory_bytes(grid.get(), &bytes) == BITE_OK);
+      CHECK(bytes > 0);
+      Vec G(F.size()), G2(F2.size());
+      REQUIRE(bite_point_potential_grid_contract(grid.get(), F.data(), len(F), G.data(), len(G), &co) == BITE_OK);
+      REQUIRE(bite_point_potential_grid_contract_multi(grid.get(), 2, F2.data(), len(F2), G2.data(), len(G2), &co) == BITE_OK);
+      CHECK(std::memcmp(G.data(), G0.data(), G.size() * sizeof(double)) == 0);
+      CHECK(std::memcmp(G2.data(), G20.data(), G2.size() * sizeof(double)) == 0);
+      // another omega than the grid's
+      bite_exec_options cw = co;
+      cw.omega = 0.3;
+      CHECK(bite_point_potential_grid_contract(grid.get(), F.data(), len(F), G.data(), len(G), &cw) ==
+            BITE_ERR_INVALID_ARGUMENT);
+      CHECK(bite_point_potential_grid_contract(grid.get(), F.data(), len(F) - 1, G.data(), len(G), &co) ==
+            BITE_ERR_INVALID_ARGUMENT);
+    }
+  }
+  bite_point_potential_grid* graw = reinterpret_cast<bite_point_potential_grid*>(0x1);
+  CHECK(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), nullptr, 0, -1, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(graw == nullptr);
+  CHECK(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), F.data(), len(F) - 1, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_create(&graw, plan.get(), npts, xyz.data(), nullptr, 5, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_create(&graw, nullptr, npts, xyz.data(), nullptr, 0, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_create(nullptr, plan.get(), npts, xyz.data(), nullptr, 0, INT64_MAX, &co) ==
+        BITE_ERR_INVALID_ARGUMENT);
+  int64_t np = 0;
+  CHECK(bite_point_potential_grid_npts(nullptr, &np) == BITE_ERR_INVALID_ARGUMENT);
+  CHECK(bite_point_potential_grid_destroy(nullptr) == BITE_OK);
 }
 
 TEST_CASE("capi: point-potential plan equals the C++ plan and the basis calls bit for bit; error paths") {

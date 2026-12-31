@@ -106,6 +106,29 @@ void scf_cases_pointpot(Ctx& c) {
              [&](int nt, double* A) { point_potential(b, np, P.data(), A, opt_nt(nt)); },
              {});
   }
+  // Two shells of one primitive each (W52 Q44): l = 2 gives 25 x 35 products, l = 1 9 x 10 (the small-product path of
+  // the contracted values, tgemm), 2560 points, 1 thread: the shape of a basis of single-primitive polarisation shells.
+  for (int l : {1, 2}) {
+    std::vector<Shell> sh;
+    for (int a = 0; a < 2; ++a) {
+      Shell s;
+      s.l = l;
+      s.exponents = {0.3 * (1 + 0.1 * a)};
+      s.coefficients = {1.0};
+      s.center = {1.7 * a, 0.3 * a, -0.4 * a};
+      s.atom = a;
+      sh.push_back(s);
+    }
+    const Basis b(std::move(sh), Angular::Spherical, Normalization::Unit);
+    const std::size_t n = b.nbf(), np = 2560;
+    std::vector<double> P(3 * np), F(np * n);
+    for (std::size_t i = 0; i < np; ++i)
+      for (int k = 0; k < 3; ++k) P[3 * i + k] = -3.0 + 6.0 * std::fmod(static_cast<double>(i) * (0.61803398875 + 0.1 * k), 1.0);
+    for (std::size_t i = 0; i < F.size(); ++i) F[i] = std::sin(0.37 * static_cast<double>(i) + 0.1);
+    scf_case(c, std::string("pointpot contract two ") + (l == 1 ? "p" : "d") + " shells, 1 primitive, 2560pt", np * n,
+             static_cast<double>(np), "pt", {1},
+             [&](int nt, double* G) { contract_point_potential(b, np, P.data(), F.data(), G, opt_nt(nt)); }, {});
+  }
   // Many small calls (issue #29): 512 points per timed run in calls of k points, as a COSX build in small batches or
   // an electrostatic potential point by point. The PointPotentialPlan is built once, outside the timed run.
   {
@@ -213,7 +236,7 @@ void scf_cases_pointpot(Ctx& c) {
                o.nthreads = nt;
                grad(np, o, out);
              }, {});
-    scf_case(c, cosx_off, 3 * natom + 3 * np_off, static_cast<double>(np_off), "pt", {16}, [&](int nt, double* out) {
+    scf_case(c, cosx_off, 3 * natom + 3 * np_off, static_cast<double>(np_off), "pt", {1, 16}, [&](int nt, double* out) {
                ExecOptions o = opt_nt(nt);
                o.screening = Screening::off();
                grad(np_off, o, out);

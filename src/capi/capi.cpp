@@ -167,6 +167,18 @@ int bite_get_workspace_bytes_max(int64_t* bytes) {
     *bytes = static_cast<int64_t>(c_workspace_bytes_max());
   });
 }
+int bite_set_stored_jk_precision(int precision) {
+  return guard([&] {
+    require(precision == BITE_STORED_FULL || precision == BITE_STORED_MIXED, "invalid stored J/K precision");
+    c_stored_precision() = precision == BITE_STORED_MIXED ? bite::StoredPrecision::Mixed : bite::StoredPrecision::Full;
+  });
+}
+int bite_get_stored_jk_precision(int* precision) {
+  return guard([&] {
+    require(precision != nullptr, "precision is NULL");
+    *precision = c_stored_precision() == bite::StoredPrecision::Mixed ? BITE_STORED_MIXED : BITE_STORED_FULL;
+  });
+}
 
 // ---- basis --------------------------------------------------------------------------------------
 int bite_basis_create(bite_basis** out, int64_t nshell, const int* l, const double* centers, const int* nprim,

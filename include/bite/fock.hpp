@@ -17,10 +17,13 @@
 // J and K and screening on: Q_ab Q_cd min(1, max(|D_ac|,|D_ad|,|D_bc|,|D_bd|)) < threshold) takes the J-engine
 // path only for a single density (ndens = 1; with more densities the AO path is faster) whose Hermite densities
 // fit in 512 MiB, and with J and K only if such quartets carry at least 30 % of the estimated work: a decision from
-// the basis, densities and threshold alone, never from the thread count. The J-engine forms no AO integral block,
+// the basis, densities and threshold alone, never from the thread count. Of these quartets the ones with two segmented
+// spherical pairs of L <= 2 are computed in ket batches with a J update alone instead (faster for them, the same
+// screening; K does not receive them). The J-engine forms no AO integral block,
 // only the Coulomb interaction of the pairs' Hermite densities (McMurchie-Davidson; per pair built once per call,
 // 8 sum_pairs nprim_pair nherm bytes, e.g. <= 16 MiB for polyglycine-15 def2-SVP, 1089 functions; counted in
-// workspace_bytes(Workload::BuildJK) once, not per thread). J equals the full path's to rounding (measured <= 6e-15 relative).
+// workspace_bytes(Workload::BuildJK) once, not per thread). J equals the full path's to rounding (measured <= 6e-15
+// relative to max|J| for molecules, 1.3e-14 for random bases with cancelling contractions).
 //
 // SCREENING (ExecOptions::screening; Estimate treated as Rigorous). A quartet is skipped if
 //     Q_ab Q_cd < threshold                          (rigorous Schwarz, as coulomb_4c)

@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <type_traits>
 #include <utility>
 #include <cstring>
 #include <limits>
@@ -70,6 +71,36 @@ inline vd vipow(vd a, int n) noexcept {
   vd r = simd::set1(1.0);
   for (int i = 0; i < n; ++i) r = r * a;
   return r;
+}
+
+// Paired nodes (as one_body_gh.cpp): the rule is symmetric, every factor (d + u)^k = E + Ou (Ou = u O, the odd
+// part) and a node pair +-u contributes 2 w * (even part of the product), formed from the parts; the odd powers of
+// dA, dB, dC are then carried explicitly instead of cancelling between the nodes +u and -u (for an odd total
+// power and sqrt(s) |dA|, |dB|, |dC| << 1 the plain node sum lost accuracy like 1e-16 / (sqrt(s) d): W52 Q33
+// audit F1). E[k], Ou[k] of w (X + u)^k, k < M; Z: the node r = 0 (Ou = 0, neither formed nor read).
+template <bool Z>
+inline void eo_powers(vd X, vd u, vd w, int M, vd* E, vd* Ou) noexcept {
+  E[0] = w;
+  if constexpr (Z) {
+    for (int k = 1; k < M; ++k) E[k] = E[k - 1] * X;
+  } else {
+    Ou[0] = simd::set1(0.0);
+    for (int k = 1; k < M; ++k) {
+      E[k] = X * E[k - 1] + u * Ou[k - 1];
+      Ou[k] = X * Ou[k - 1] + u * E[k - 1];
+    }
+  }
+}
+
+// Calls f(std::true_type / std::false_type, n) for the non-negative nodes n of the N-point rule (true: r_n = 0).
+template <class F>
+inline void for_node_pairs(int N, F&& f) {
+  for (int n = N / 2; n < N; ++n) {
+    if ((N & 1) && n == N / 2)
+      f(std::true_type{}, n);
+    else
+      f(std::false_type{}, n);
+  }
 }
 
 int* alloc_int(Workspace& ws, int n) { return reinterpret_cast<int*>(ws.alloc(sz((n + 1) / 2 + 1))); }
@@ -150,22 +181,26 @@ void pass2_fixed(const Pass2& x) noexcept {
       const vd dB = simd::load(R + (5 + d) * x.ntp);
       const vd dC = simd::load(R + (8 + d) * x.ntp);
       vd tt[NT] = {};
-      for (int n = 0; n < N; ++n) {
+      for_node_pairs(N, [&](auto ztag, int n) {
+        constexpr bool Z = decltype(ztag)::value;
         const vd u = sig * simd::set1(r[n]);
-        const vd xa = dA + u, xb = dB + u, xc = dC + u;
-        vd qa[NA], qb[NB], qc[NC];
-        qa[0] = d == 0 ? simd::set1(wq[n]) * scale : simd::set1(wq[n]);
-        for (int i = 1; i < NA; ++i) qa[i] = qa[i - 1] * xa;
-        qb[0] = simd::set1(1.0);
-        for (int j = 1; j < NB; ++j) qb[j] = qb[j - 1] * xb;
-        qc[0] = simd::set1(1.0);
-        for (int k = 1; k < NC; ++k) qc[k] = qc[k - 1] * xc;
+        const vd wn = simd::set1(Z ? wq[n] : 2.0 * wq[n]);
+        vd ea[NA], oa[NA], eb[NB], ob[NB], ec[NC], oc[NC];
+        eo_powers<Z>(dA, u, d == 0 ? wn * scale : wn, NA, ea, oa);
+        eo_powers<Z>(dB, u, simd::set1(1.0), NB, eb, ob);
+        eo_powers<Z>(dC, u, simd::set1(1.0), NC, ec, oc);
         for (int i = 0; i < NA; ++i)
           for (int j = 0; j < NB; ++j) {
-            const vd abv = qa[i] * qb[j];
-            for (int k = 0; k < NC; ++k) tt[(i * NB + j) * NC + k] = tt[(i * NB + j) * NC + k] + abv * qc[k];
+            if constexpr (Z) {
+              const vd abv = ea[i] * eb[j];
+              for (int k = 0; k < NC; ++k) tt[(i * NB + j) * NC + k] = tt[(i * NB + j) * NC + k] + abv * ec[k];
+            } else {
+              const vd abe = ea[i] * eb[j] + oa[i] * ob[j], abo = ea[i] * ob[j] + oa[i] * eb[j];
+              for (int k = 0; k < NC; ++k)
+                tt[(i * NB + j) * NC + k] = tt[(i * NB + j) * NC + k] + (abe * ec[k] + abo * oc[k]);
+            }
           }
-      }
+      });
       for (int q = 0; q < NT; ++q) T[d][q] = tt[q];
     }
     if (x.seg) {
@@ -330,7 +365,9 @@ void overlap_3c(const OverlapPairData& ab, const ShellView& c, Workspace& ws, do
   const bool fixed = lane_acc && la <= 2 && lb <= 2 && lc <= 4;
   const int rowlen = L + 3;
   double* T = fixed ? nullptr : ws.alloc(sz(3 * nt) * sz(W));
-  double* Pw = fixed ? nullptr : ws.alloc(sz(N) * sz(rowlen) * sz(W));  // node powers [n][a | b | c][W]
+  // node parts [h][even a | b | c, odd a | b | c][W] and pair parts [h][even, odd][W] (h: non-negative nodes)
+  double* Pw = fixed ? nullptr : ws.alloc(sz(N) * sz(2 * rowlen) * sz(W));
+  double* ABw = fixed ? nullptr : ws.alloc(sz(2 * N) * sz(W));
   double* wv = seg ? nullptr : ws.alloc(sz(Kall) * sz(W));
   if (fixed) {
     const Pass2 x{R, sz(ntp), live_vec, nlive, &pa, &pb, &pc, accv, seg, Ka, Kb, Kc, npad, c.nprim, ab.w, c.coefs, wv};
@@ -344,48 +381,47 @@ void overlap_3c(const OverlapPairData& ab, const ShellView& c, Workspace& ws, do
       const vd dA = simd::load(field(2 + d) + t0);
       const vd dB = simd::load(field(5 + d) + t0);
       const vd dC = simd::load(field(8 + d) + t0);
-      // powers at every node
-      for (int n = 0; n < N; ++n) {
-        double* pn = Pw + sz(n) * sz(rowlen) * W;
+      // parts at the non-negative nodes h = 0 .. H-1 (node N/2 + h): [h][Ea | Eb | Ec | Oa | Ob | Oc][W]
+      for_node_pairs(N, [&](auto ztag, int n) {
+        constexpr bool Z = decltype(ztag)::value;
+        double* pn = Pw + sz(n - N / 2) * sz(2 * rowlen) * W;
         const vd u = sig * simd::set1(r[n]);
-        const vd xa = dA + u, xb = dB + u, xc = dC + u;
-        vd v = simd::set1(wq[n]);
+        vd v = simd::set1(Z ? wq[n] : 2.0 * wq[n]);
         if (d == 0) v = v * scale;
-        simd::store(pn, v);
-        for (int i = 1; i <= la; ++i) simd::store(pn + sz(i) * W, v = v * xa);
-        double* qb = pn + sz(la + 1) * W;
-        v = simd::set1(1.0);
-        simd::store(qb, v);
-        for (int j = 1; j <= lb; ++j) simd::store(qb + sz(j) * W, v = v * xb);
-        double* qc = qb + sz(lb + 1) * W;
-        v = simd::set1(1.0);
-        simd::store(qc, v);
-        for (int k = 1; k <= lc; ++k) simd::store(qc + sz(k) * W, v = v * xc);
-      }
-      // T[i][j][k] = sum_n pa_i pb_j pc_k  (node order fixed)
+        vd E[kMaxL + 1], O[kMaxL + 1];
+        const int lo[3] = {0, la + 1, la + lb + 2}, ll[3] = {la, lb, lc};
+        const vd dd[3] = {dA, dB, dC};
+        for (int f = 0; f < 3; ++f) {
+          eo_powers<Z>(dd[f], u, f == 0 ? v : simd::set1(1.0), ll[f] + 1, E, O);
+          for (int k = 0; k <= ll[f]; ++k) {
+            simd::store(pn + sz(lo[f] + k) * W, E[k]);
+            simd::store(pn + sz(rowlen + lo[f] + k) * W, Z ? simd::set1(0.0) : O[k]);
+          }
+        }
+      });
+      // T[i][j][k] = sum_h (even part of pa_i pb_j pc_k) (node order fixed)
       double* Td = T + sz(d) * sz(nt) * W;
-      if (N == 1) {
-        for (int i = 0; i <= la; ++i)
-          for (int j = 0; j <= lb; ++j) {
-            const vd ab_ = simd::load(Pw + sz(i) * W) * simd::load(Pw + sz(la + 1 + j) * W);
-            double* trow = Td + sz((i * (lb + 1) + j) * (lc + 1)) * W;
-            for (int k = 0; k <= lc; ++k) simd::store(trow + sz(k) * W, ab_ * simd::load(Pw + sz(la + lb + 2 + k) * W));
+      const int H = N - N / 2;
+      for (int i = 0; i <= la; ++i)
+        for (int j = 0; j <= lb; ++j) {
+          for (int h = 0; h < H; ++h) {  // parts of pa_i pb_j
+            const double* pn = Pw + sz(h) * sz(2 * rowlen) * W;
+            const vd ae = simd::load(pn + sz(i) * W), ao = simd::load(pn + sz(rowlen + i) * W);
+            const vd be = simd::load(pn + sz(la + 1 + j) * W), bo = simd::load(pn + sz(rowlen + la + 1 + j) * W);
+            simd::store(ABw + sz(2 * h) * W, ae * be + ao * bo);
+            simd::store(ABw + sz(2 * h + 1) * W, ae * bo + ao * be);
           }
-      } else {
-        for (int i = 0; i <= la; ++i)
-          for (int j = 0; j <= lb; ++j) {
-            double* trow = Td + sz((i * (lb + 1) + j) * (lc + 1)) * W;
-            for (int k = 0; k <= lc; ++k) {
-              vd s = simd::set1(0.0);
-              for (int n = 0; n < N; ++n) {
-                const double* pn = Pw + sz(n) * sz(rowlen) * W;
-                s = s + simd::load(pn + sz(i) * W) * simd::load(pn + sz(la + 1 + j) * W) *
-                            simd::load(pn + sz(la + lb + 2 + k) * W);
-              }
-              simd::store(trow + sz(k) * W, s);
+          double* trow = Td + sz((i * (lb + 1) + j) * (lc + 1)) * W;
+          for (int k = 0; k <= lc; ++k) {
+            vd s = simd::set1(0.0);
+            for (int h = 0; h < H; ++h) {
+              const double* pn = Pw + sz(h) * sz(2 * rowlen) * W;
+              s = s + (simd::load(ABw + sz(2 * h) * W) * simd::load(pn + sz(la + lb + 2 + k) * W) +
+                       simd::load(ABw + sz(2 * h + 1) * W) * simd::load(pn + sz(rowlen + la + lb + 2 + k) * W));
             }
+            simd::store(trow + sz(k) * W, s);
           }
-      }
+        }
     }
     if (!seg) {
       // per-lane contraction weights of this vector (t = m * npad + k)

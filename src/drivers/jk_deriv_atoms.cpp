@@ -57,6 +57,7 @@
 #include "drivers/jk_update.hpp"
 #include "drivers/options_check.hpp"
 #include "drivers/parallel.hpp"
+#include "drivers/quartet_common.hpp"
 #include "integrals/deriv_kernels.hpp"
 #include "integrals/kernels.hpp"
 
@@ -68,6 +69,9 @@ using drv::parallel_for;
 using drv::parallel_tasks;
 using drv::ThreadState;
 using kernel::Workspace;
+using drv::row_of;
+using drv::tri;
+using drv::view_schwarz;
 using std::size_t;
 
 constexpr std::uint64_t kMaxChunks = 512;
@@ -75,27 +79,6 @@ constexpr std::uint64_t kMinChunks = 64;     // lower end of the fold-traffic ca
 constexpr double kFoldDoubles = 134217728.0;  // 2^27: chunk count x buffer length (zeroed and folded once per chunk)
 constexpr std::uint64_t kTile = 32;          // ket pairs per cache tile inside a chunk
 constexpr size_t kStripe = size_t{1} << 15;  // doubles per fold stripe (at most 256 stripes)
-
-inline std::uint64_t tri(std::uint64_t p) { return p * (p + 1) / 2; }
-
-/// row p of linear quartet index L = p(p+1)/2 + q, q <= p
-inline std::uint64_t row_of(std::uint64_t L) {
-  auto p = static_cast<std::uint64_t>((std::sqrt(8.0 * static_cast<double>(L) + 1.0) - 1.0) / 2.0);
-  while (tri(p) > L) --p;
-  while (tri(p + 1) <= L) ++p;
-  return p;
-}
-
-/// sqrt(max diagonal of (v|v)) of a pair-data view (plain pair or derivative view): exact Schwarz factor
-double view_schwarz(const kernel::ShellPairData& v, double omega, Workspace& ws) {
-  if (v.nprim == 0 || v.E == nullptr) return 0.0;
-  Workspace::Scope sc(ws);
-  double* dg = ws.alloc(static_cast<size_t>(v.nrows));
-  kernel::coulomb_4c_diag(v, omega, ws, dg);
-  double m = 0.0;
-  for (int r = 0; r < v.nrows; ++r) m = std::max(m, std::fabs(dg[r]));
-  return std::sqrt(m);
-}
 
 /// Ordered reduction of per-chunk buffers (len doubles) into target, folded per stripe (see the head comment), with
 /// the memory window: admit(c) blocks until chunk c - window has been folded completely. Chunks must be handed out

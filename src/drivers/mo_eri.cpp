@@ -45,7 +45,7 @@ void transform_fourth(const Shells& shells, const PairTable& table, size_t a, si
   const size_t na = shells.dim[a], nb = shells.dim[b], n = shells.nbf, ns = c4.nmo, nsh = shells.size();
   const size_t p = packed_pair_index(std::max(a, b), std::min(a, b));
   const size_t bra_size = product(na, nb);
-  st.tmp.assign(product(product(bra_size, n), ns), 0.0);
+  st.fit_zero(st.tmp, product(product(bra_size, n), ns));
   if (table.d[p].nprim == 0) return;
   const int m4 = blas_size(ns);
   const double* const C4 = c4.values.data();
@@ -63,7 +63,7 @@ void transform_fourth(const Shells& shells, const PairTable& table, size_t a, si
       for (size_t c = cs; c < ce; ++c) {
         const size_t q = packed_pair_index(c, dsh);
         if (table.d[q].nprim == 0 || (threshold > 0.0 && table.q[p] * table.q[q] < threshold)) continue;
-        if (!any) st.buf.assign(product(bra_size, slab_row), 0.0);
+        if (!any) st.fit_zero(st.buf, product(bra_size, slab_row));
         any = true;
         const size_t nc = shells.dim[c], ket_size = product(nc, nd), c0 = shells.v[c].offset;
         st.fit(st.blk, product(bra_size, ket_size));

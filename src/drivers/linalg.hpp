@@ -98,6 +98,10 @@ void trsv_lower(int n, const double* L, bool trans, double* b);
 void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda, const double* B,
           int ldb, double beta, double* C, int ldc, int nthreads = 0);
 
+/// C = A A^T, the upper triangle (j >= i) only, row-major; A is n x k. The strict lower triangle of C is not touched with a
+/// BLAS and unspecified without one (gemm on row tiles).
+void syrk_upper(int n, int k, const double* A, int lda, double* C, int ldc, int nthreads = 0);
+
 /// y = alpha op(A) x + beta y, A row-major m x n (op(A) = A: y has m entries; A^T: n entries).
 void gemv(bool trans, int m, int n, double alpha, const double* A, int lda, const double* x, double beta, double* y,
           int nthreads = 0);

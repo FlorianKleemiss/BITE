@@ -36,7 +36,7 @@
 //   * Memory kept between calls (to avoid re-faulting fresh pages in every call): each OS thread that ran
 //     a driver keeps its scratch workspace (released after a call if it grew beyond 64 MiB), and the
 //     pair-data arenas are recycled through a process-wide pool (at most 256 MiB). release_memory()
-//     (end of this header) frees all of it.
+//     (end of this header) frees all of it. The angular tables of the ECP functions are not kept (bite/ecp.hpp).
 //   * coulomb_4c computes the unique quartet blocks into a packed scratch buffer (about nbf^4 / 8
 //     doubles; one buffer of up to 512 MiB is kept for the next call) and then writes the dense tensor
 //     row by row; if the scratch buffer cannot be allocated it scatters the blocks directly (slower).
@@ -131,6 +131,9 @@ inline constexpr double max_abs_omega = 1e100;
 /// process ("OMP: Error #34") instead of returning an error. Zero and negative values keep meaning "OpenMP default".
 inline constexpr int max_nthreads = 4096;
 
+/// How StoredJK (stored_jk.hpp) keeps its integrals; see ExecOptions::stored_precision.
+enum class StoredPrecision : std::uint8_t { Full, Mixed };
+
 struct ExecOptions {
   int nthreads = 0;       ///< threads of the team, <= max_nthreads; <= 0: the OpenMP default (omp_get_max_threads)
   /// range separation of the Coulomb classes: 0 = 1/r, >0 erf(w r)/r, <0 erfc(|w| r)/r; finite, |w| <= max_abs_omega
@@ -168,12 +171,18 @@ struct ExecOptions {
   /// |A| |F| in a block of points is below it (relative error about 1e-7 of their part of G; infinity: all pairs), and
   /// leaves out primitive pairs below 0.3 x the screening threshold. For K on a grid (COSX) this takes a third to a half
   /// of the time. Default 0: everything in double precision, results as documented at contract_point_potential.
+  /// With workspace_bytes_max it is ignored, and so is pp_store.
   double single_below = 0.0;
   /// contract_point_potential with single_below: potentials kept between calls for the SAME points (null: none kept).
   class PointPotentialStore* pp_store = nullptr;
   /// contract_3c_coefficients: one byte per orbital shell pair i >= j (index i (i + 1) / 2 + j), the pairs with 0 are left
   /// out (their J is zero). Empty: all pairs. (contract_3c_density leaves out a pair whose density is zero by itself.)
   std::span<const unsigned char> pair_mask{};
+  /// StoredJK only, fixed when the object is built: Mixed keeps every shell-quartet block whose Schwarz bound is at most
+  /// 2^24 x the storage threshold in single precision (rounding error per integral <= the threshold, so the error bound
+  /// of the store is unchanged), Full keeps doubles. Without screening both are the same. C ABI:
+  /// bite_set_stored_jk_precision (not a bite_exec_options field).
+  StoredPrecision stored_precision = StoredPrecision::Mixed;
 };
 
 /// A driver's per-thread scratch does not fit ExecOptions::workspace_bytes_max (C ABI: BITE_ERR_OUT_OF_MEMORY with
@@ -321,8 +330,9 @@ std::unique_ptr<double[]> make_buffer(std::size_t n, int nthreads = 0);
 void release_memory();
 
 /// Bytes held now by the buffers release_memory() frees (thread workspaces, pair-data arena pool, coulomb_4c scratch
-/// buffer; not MKL's). Approximate while drivers run. Engine / DerivEngine and PointPotentialPlan hold their own
-/// memory (Engine::workspace_bytes(), PointPotentialPlan::memory_bytes()). C: bite_retained_bytes.
+/// buffer; not MKL's). Approximate while drivers run. Engine / DerivEngine, PointPotentialPlan and
+/// PointPotentialGrid hold their own memory (Engine::workspace_bytes(), PointPotentialPlan::memory_bytes(),
+/// PointPotentialGrid::memory_bytes()). C: bite_retained_bytes.
 std::size_t retained_bytes();
 
 // ---- scratch estimate -------------------------------------------------------------------------------------------
@@ -341,7 +351,8 @@ enum class Workload : int {
   MoEri = 8,                ///< mo_eri and mo_eri_half with args.nmo = {nmo1, nmo2, nmo3, nmo4}
   // 9 is the C-only B_TENSOR_Q_SLICE (BITE_WORKLOAD_B_TENSOR_Q_SLICE)
   NuclearDerivAtoms = 10,   ///< nuclear_deriv_atoms, multipole_deriv_atoms (args.order), pnucp_deriv_atoms, pnucp_gradient
-                            ///< (args.natoms listed atoms)
+                            ///< (args.natoms listed atoms; the pnucp ones with more point charges than atoms in orb:
+                            ///< args.ndens = number of charges)
   CoulombDerivAtoms = 11,   ///< coulomb_3c_deriv_atoms_density / _coefficients (args.aux, args.ndens densities or vectors,
                             ///< args.natoms); without args.aux: coulomb_2c_deriv_atoms of orb as auxiliary basis
   CoulombDerivAtomsMo = 12, ///< coulomb_3c_deriv_atoms_mo / _half (args.aux, args.natoms, args.nmo = {nmo1, nmo2}; _half:

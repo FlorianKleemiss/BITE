@@ -6,6 +6,9 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -34,9 +37,12 @@ struct PointPotentialStore::Impl {
     bool all = false;          // nothing else to compute
     std::vector<std::size_t> need;  // bytes of the pairs of each number of rows
     bool other = false;             // pairs that are never stored
+    double tau = 0.0;               // screening threshold the stored pairs are complete for
+    void clear() { e0.clear(), r0.clear(), e.reset(), a.reset(), scale.reset(), all = false, rows_max = 0; }
     std::size_t bytes() const { return e0.empty() ? 0 : sizeof(Entry) * e0.back() + 20 * std::size_t{r0.back()}; }
   };
   std::vector<Block> blk;
+  std::uint64_t key = 0;  // hash of the points and shells of the first call
   std::size_t max_bytes = 0;
   bool collect = true;  // only the largest |F| are taken, nothing is stored yet
   bool off = false;     // too little memory: not used
@@ -62,6 +68,38 @@ struct PointPotentialPlan::Impl {
   const kernel::ShellPairData* deriv_at(std::size_t k) const noexcept { return k < deriv.size() ? &deriv[k] : nullptr; }
 };
 
+/// PointPotentialGrid's state (W52 Q42): the points and, per point block (drv::kPointPotentialBlock points from the
+/// first), the cached transposed potentials At[row][point] of some shell pairs, for all points of the block.
+struct PointPotentialGrid::Impl {
+  const PointPotentialPlan::Impl* plan = nullptr;     // == keep.get()
+  std::shared_ptr<const PointPotentialPlan::Impl> keep;  // shared with the plan: valid after the plan is destroyed
+  std::vector<double> pts;                          // 3 npts, as given
+  std::size_t npts = 0;
+  double omega = 0.0;  // the operator the entries were evaluated for (calls must use the same)
+  // The entries of block b are [bstart[b], bstart[b + 1]), packed pair indices epair (i (i + 1) / 2 + j) increasing;
+  // entry e holds nrows (= da db) rows of ld(b) doubles at data + eoff[e], ld(b) = the block's points rounded up to 8
+  // (the columns beyond the points are not read).
+  std::vector<std::size_t> bstart;
+  std::vector<std::size_t> epair;
+  std::vector<std::size_t> eoff;
+  std::unique_ptr<double[]> data;
+  std::size_t ndata = 0;      // doubles in data
+  std::size_t requested = 0;  // entries the factor hint selected (before the budget)
+
+  Impl(std::shared_ptr<const PointPotentialPlan::Impl> sp, std::size_t n, const double* points, const double* hint,
+       const ExecOptions& opt, std::size_t budget_bytes);
+  std::size_t nblocks() const noexcept { return bstart.empty() ? 0 : bstart.size() - 1; }
+};
+
+namespace drv::pp {
+/// grid_count's result: per point block the packed indices of the (pair, block)s to cache (unsorted; the tasks of
+/// one block append under its mutex).
+struct GridCount {
+  std::vector<std::vector<std::size_t>> blk;
+  std::unique_ptr<std::mutex[]> m;
+};
+}  // namespace drv::pp
+
 namespace drv::pp {
 /// Test hooks of the drivers (drv::set_point_potential_chunk_doubles, set_point_potential_block_tests,
 /// point_potential_block_stats): one set for the baseline and the AVX2 copy, defined in the baseline object.
@@ -84,6 +122,16 @@ void contracted_hessian(const Basis& basis, std::size_t npts, const double* poin
 void gradient(const Basis& basis, std::span<const double> points, std::span<const double> left,
               std::span<const double> right, std::span<double> basis_gradient, std::span<double> point_gradient,
               const ExecOptions& opt, const PointPotentialPlan::Impl* plan, std::size_t nd);
+/// contract_point_potential (ndens >= 1 densities) on the grid's points with its plan, taking the cached potentials
+/// of the grid where it holds them (bit-identical to the call without the grid)
+void potential_grid(const PointPotentialGrid::Impl& grid, const double* F, double* out, const ExecOptions& opt,
+                    std::size_t ndens);
+/// the (pair, block)s of the grid's points a contract call with the factors F (npts x nbf) would evaluate at one
+/// point or more, those of the small-product (tgemm) path only (the run() code with every output step left out)
+void grid_count(const PointPotentialGrid::Impl& grid, const double* F, const ExecOptions& opt, GridCount& gc);
+/// evaluates the grid's entries (bstart, epair, eoff and data set up): At of every point of the block, by the code of
+/// run() (the same Hermite and product calls)
+void grid_fill(PointPotentialGrid::Impl& grid, const ExecOptions& opt);
 BITE_ISA_END
 }  // namespace drv::pp
 

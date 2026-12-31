@@ -1,5 +1,5 @@
 // Shared internals of the C API translation units (capi.cpp, capi_deriv.cpp, capi_contracted.cpp, capi_ecp.cpp,
-// capi_grid.cpp, capi_stored_jk.cpp):
+// capi_grid.cpp, capi_stored_jk.cpp, capi_ri_exchange.cpp):
 // handle definitions, the single thread-local error message returned by bite_last_error(), the status-code
 // guard and the argument-checking helpers. Internal header, not installed.
 #pragma once
@@ -163,9 +163,16 @@ inline std::size_t& c_workspace_bytes_max() {
   return cap;
 }
 
+/// bite_set_stored_jk_precision: likewise per thread
+inline bite::StoredPrecision& c_stored_precision() {
+  static thread_local bite::StoredPrecision p = bite::ExecOptions{}.stored_precision;
+  return p;
+}
+
 inline bite::ExecOptions exec_of(const bite_exec_options* o) {
   bite::ExecOptions r;
   r.workspace_bytes_max = c_workspace_bytes_max();
+  r.stored_precision = c_stored_precision();
   if (!o) return r;
   r.nthreads = o->nthreads;
   r.omega = o->omega;

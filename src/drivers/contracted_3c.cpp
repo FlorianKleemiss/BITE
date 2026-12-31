@@ -255,7 +255,7 @@ struct Contract3 {
         have = true;
       }
       const size_t dk = X.dim[k];
-      st.blk.resize(drow * dk);
+      st.fit(st.blk, drow * dk);
       kernel::overlap_3c(opd, X.v[k], st.ws, st.blk.data());
       const size_t zero = 0;
       f(&k, &zero, size_t{1}, st.blk.data(), dk);
@@ -317,7 +317,7 @@ struct Contract3 {
         const size_t di = O.dim[pr.i], dj = O.dim[pr.j], drow = di * dj;
         const bool diag = pr.i == pr.j;
         // pair density Dp[d][row]: D_ab + D_ba off the diagonal (both orders of the pair), D_ab on it
-        st.tmp.resize(nd * drow);
+        st.fit(st.tmp, nd * drow);
         for (size_t d = 0; d < nd; ++d) {
           const double* Dd = in + d * n * n;
           for (size_t x = 0; x < di; ++x)
@@ -329,7 +329,7 @@ struct Contract3 {
         const double* Dp = st.tmp.data();
         for_blocks(r, st, [&](const size_t* kidx, const size_t* coff, size_t nl, const double* blk, size_t ld) {
           // gpart[col] = sum_row Dp[row] blk[row][col] over the whole list width, then scattered
-          st.buf.resize(ld);
+          st.fit(st.buf, ld);
           double* gp = st.buf.data();
           for (size_t d = 0; d < nd; ++d) {
             std::fill(gp, gp + ld, 0.0);
@@ -463,11 +463,11 @@ struct Contract3 {
       for (size_t r = cb[c]; r < cb[c + 1]; ++r) {
         const PairIJ pr = pairs[r];
         const size_t drow = O.dim[pr.i] * O.dim[pr.j];
-        st.buf.assign(nd * drow, 0.0);
+        st.fit_zero(st.buf, nd * drow);
         double* acc = st.buf.data();
         for_blocks(r, st, [&](const size_t* kidx, const size_t* coff, size_t nl, const double* blk, size_t ld) {
           // coefficients of the listed shells gathered to the list's column order, then one dot per row
-          st.tmp.resize(nd * ld);
+          st.fit(st.tmp, nd * ld);
           for (size_t d = 0; d < nd; ++d)
             for (size_t i = 0; i < nl; ++i) {
               const size_t k = kidx[i];

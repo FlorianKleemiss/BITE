@@ -6,6 +6,10 @@ struct bite_point_potential_plan {
   bite::PointPotentialPlan plan;
 };
 
+struct bite_point_potential_grid {
+  bite::PointPotentialGrid grid;
+};
+
 using namespace bite::capi;
 
 namespace {
@@ -146,6 +150,26 @@ int plan_create(bite_point_potential_plan** out, const bite_basis* basis, const 
   *out = new bite_point_potential_plan{bite::PointPotentialPlan(b, false, op, budget)};
   return BITE_OK;
 }
+const bite::PointPotentialGrid& grid_of(const bite_point_potential_grid* handle) {
+  require(handle != nullptr, "point-potential grid handle is NULL");
+  return handle->grid;
+}
+int grid_create(bite_point_potential_grid** out, const bite_point_potential_plan* plan, int64_t npts,
+                const double* xyz, const double* factor_hint, int64_t nhint, int64_t budget_bytes,
+                const bite_exec_options* opts) {
+  const bite::PointPotentialPlan& p = plan_of(plan);
+  const std::size_t n = grid_size(npts, xyz);
+  if (factor_hint)
+    check_in(factor_hint, nhint, mul(n, p.basis().nbf()), "factor_hint");
+  else
+    require(nhint == 0, "nhint must be 0 without factor_hint");
+  require(budget_bytes >= 0, "budget_bytes is negative");
+  const bite::ExecOptions op = exec_of(opts);
+  require(op.nthreads <= bite::max_nthreads, "nthreads exceeds bite::max_nthreads");
+  *out = new bite_point_potential_grid{
+      bite::PointPotentialGrid(p, n, xyz, static_cast<std::size_t>(budget_bytes), factor_hint, op)};
+  return BITE_OK;
+}
 }  // namespace
 
 extern "C" {
@@ -224,6 +248,61 @@ int bite_point_potential_plan_contract_multi(const bite_point_potential_plan* pl
     check_in(F, nF, needed, "F");
     check_out(G, nG, needed, "G buffer");
     if (needed != 0) bite::contract_point_potential(p, n, xyz, nd, F, G, op);
+  });
+}
+
+int bite_point_potential_grid_create(bite_point_potential_grid** out, const bite_point_potential_plan* plan,
+                                     int64_t npts, const double* xyz, const double* factor_hint, int64_t nhint,
+                                     int64_t budget_bytes, const bite_exec_options* opts) {
+  if (out) *out = nullptr;
+  return guard([&] {
+    require(out != nullptr, "out is NULL");
+    grid_create(out, plan, npts, xyz, factor_hint, nhint, budget_bytes, opts);
+  });
+}
+
+int bite_point_potential_grid_destroy(bite_point_potential_grid* grid) {
+  delete grid;
+  return BITE_OK;
+}
+
+int bite_point_potential_grid_npts(const bite_point_potential_grid* grid, int64_t* npts) {
+  return guard([&] {
+    require(npts != nullptr, "npts is NULL");
+    *npts = static_cast<int64_t>(grid_of(grid).npts());
+  });
+}
+
+int bite_point_potential_grid_memory_bytes(const bite_point_potential_grid* grid, int64_t* bytes) {
+  return guard([&] {
+    require(bytes != nullptr, "bytes is NULL");
+    const std::size_t n = grid_of(grid).memory_bytes();
+    require(n <= static_cast<std::uint64_t>(std::numeric_limits<int64_t>::max()), "byte count exceeds int64_t");
+    *bytes = static_cast<int64_t>(n);
+  });
+}
+
+int bite_point_potential_grid_contract(const bite_point_potential_grid* grid, const double* F, int64_t nF, double* G,
+                                       int64_t nG, const bite_exec_options* opts) {
+  return guard([&] {
+    const bite::PointPotentialGrid& g = grid_of(grid);
+    const std::size_t needed = mul(g.npts(), g.nbf());
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(F, nF, needed, "F");
+    check_out(G, nG, needed, "G buffer");
+    if (needed != 0) bite::contract_point_potential(g, F, G, op);
+  });
+}
+
+int bite_point_potential_grid_contract_multi(const bite_point_potential_grid* grid, int64_t ndens, const double* F,
+                                             int64_t nF, double* G, int64_t nG, const bite_exec_options* opts) {
+  return guard([&] {
+    const bite::PointPotentialGrid& g = grid_of(grid);
+    const std::size_t nd = count(ndens, "ndens"), needed = mul(nd, g.npts(), g.nbf());
+    const bite::ExecOptions op = exec_of(opts);
+    check_in(F, nF, needed, "F");
+    check_out(G, nG, needed, "G buffer");
+    if (needed != 0) bite::contract_point_potential(g, nd, F, G, op);
   });
 }
 

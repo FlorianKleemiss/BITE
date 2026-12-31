@@ -555,7 +555,7 @@ $$W_k[h][r_Y] = (-1)^{|h|}\sum_{l}\sum_{h'}\tilde R_{kl}[h + h']\,E_Y[l][h'][r_Y
 
 with $\tilde R_{kl}$ the $R$ table of quartet $(k,l)$ scaled by $2\pi^{5/2}/(p_kq_l\sqrt{p_k+q_l})$. $R$ is evaluated at $\mathbf P_Y - \mathbf P_X$; then $R_{h+h'}(\mathbf P_Y - \mathbf P_X) = (-1)^{|h|+|h'|}R_{h+h'}(\mathbf P_X - \mathbf P_Y)$, so the ket sign reduces to $(-1)^{|h|}$ on the outer index for either orientation. The inner pair is contracted over $l$ inside $W_k$ before the outer $E$ product. That product therefore runs once per outer primitive pair, not once per quartet. Both $E$ matrices are already contracted and spherical.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 1058–1063
+Source: `src/integrals/coulomb_4c.cpp` lines 833–838
 ```cpp
   auto cost = [](const ShellPairData& X, const ShellPairData& Y) {
     const double nX = X.nprim, nY = Y.nprim, hX = X.nherm, hY = Y.nherm;
@@ -567,7 +567,7 @@ Source: `src/integrals/coulomb_4c.cpp` lines 1058–1063
 
 The orientation is the one with the smaller flop model: inner product $n_Xn_Yh_Xh_Y(n_{rY}+2)$ plus outer product $n_Xh_Xn_{rX}n_{rY}$.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 1246–1367
+Source: `src/integrals/coulomb_4c.cpp` lines 1022–1143
 ```cpp
         if (ys1) {
           for (int h = 0; h < nhX; ++h) {
@@ -664,7 +664,7 @@ The scaled variant (`hermite_scaled_batch.cpp`) multiplies the per-lane scale in
 
 The lane set-up (`lane_tables`, lines 399–412) is itself vectorised over the auxiliary slots: $\alpha = pq/(p+q)$, $\mathbf{PC} = \mathbf P_k - \mathbf C_s$ and the scale for $W$ slots per instruction. $R$ then comes from `hermite_r_batch_scaled` ($\omega = 0$) or `hermite_r_batch` plus scaling ($\omega \ne 0$).
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 517–525
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 548–556
 ```cpp
       for (int h = 0; h < nhb; ++h) {
         const double* __restrict r = Rs + sz(idx[h]) * ldrs + roff;
@@ -679,7 +679,7 @@ Source: `src/integrals/coulomb_3c_batch.cpp` lines 517–525
 
 The ket step's inner loop runs over the $n_I$ shells of the chunk (contiguous in the reduced $R$ rows).
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 1646–1656
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 1703–1713
 ```cpp
     while (i < e) {
       int nI = 0, S = 0;
@@ -727,7 +727,7 @@ $$W_k[h][r] = (-1)^{|h|}\sum_{l\ge k}\sum_{h'}w_{kl}\tilde R_{kl}[h+h']\,E[l][h'
 
 The second (outer) product of the full block becomes an elementwise product. No primitive-quartet screening is applied.
 
-Source: `src/integrals/coulomb_4c.cpp` lines 819–842
+Source: `src/integrals/coulomb_4c.cpp` lines 562–585
 ```cpp
     for (int k = k0; k < k1; ++k) {
       const double pk = ab.p[k], xk = ab.Px[k], yk = ab.Py[k], zk = ab.Pz[k];
@@ -761,35 +761,69 @@ Source: `src/integrals/coulomb_4c.cpp` lines 819–842
 
 $$D^e_{ij} = \int x_A^i x_B^j x_O^e\,e^{-ax_A^2-bx_B^2}dx = e^{-\mu X_{AB}^2}\sqrt{\pi/p}\sum_{n=1}^{N}w_n(X_{PA}+u_n)^i(X_{PB}+u_n)^j(X_{PO}+u_n)^e, \qquad u_n = r_n/\sqrt p .$$
 
-The $N$-node rule is exact for polynomial degree $\le 2N-1$; the code uses $N = \lfloor(i+j+e)/2\rfloor + 1$, so the result is exact, not approximate. $X_{PA}$, $X_{PB}$ come from centre differences and $X_{PO} = X_{PA} + (A - O)$. Overlap is $D^0D^0D^0$, a multipole $x_O^{e_x}y_O^{e_y}z_O^{e_z}$ is $D^{e_x}D^{e_y}D^{e_z}$. Kinetic energy uses the symmetric form $\tfrac12\int\nabla a\cdot\nabla b$:
+The $N$-node rule is exact for polynomial degree $\le 2N-1$; the code uses $N = \lfloor(i+j+e)/2\rfloor + 1$, so the result is exact, not approximate. $X_{PA}$, $X_{PB}$ come from centre differences and $X_{PO} = X_{PA} + (A - O)$. Overlap is $D^0D^0D^0$, a multipole $x_O^{e_x}y_O^{e_y}z_O^{e_z}$ is $D^{e_x}D^{e_y}D^{e_z}$.
 
-$$T^x_{ij} = \tfrac12\int g^A_i g^B_j\,e^{(\ldots)}dx, \quad g^A_i = i\,x_A^{i-1} - 2a\,x_A^{i+1}, \qquad T = T^xS^yS^z + S^xT^yS^z + S^xS^yT^z .$$
+**Paired nodes.** The rule is symmetric ($r_{N-1-n} = -r_n$, equal weights) and every factor is a polynomial $q(u) = E(u^2) + u\,O(u^2)$, so a node pair contributes $w\,q_1(u)q_2(u) + w\,q_1(-u)q_2(-u) = 2w\,(E_1E_2 + \tilde O_1\tilde O_2)$ with $\tilde O = uO$. The code sums over the non-negative nodes only (weight $2w$; $w$ for the node $r = 0$ of an odd rule, where $\tilde O = 0$) and forms the parts of $(X+u)^k$ by $E' = XE + u\tilde O$, $\tilde O' = X\tilde O + uE$, whose two terms always have the same sign. Summing the plain products over all nodes cancels the odd-$u$ terms numerically: for an odd total power with $\sqrt p\,|X_{PA}|, \sqrt p\,|X_{PB}| \ll 1$ (near-coincident centres, or a tight / diffuse pair with $X_{PA} = -(b/p)X_{AB}$) the exact value is $\sim\sqrt p\,X$ times the terms, and before W52 Q34 the error relative to the block maximum grew like $10^{-16}/(\sqrt p\,X)$ (audit Q33, finding F1: 1e-6 at $X = 10^{-10}$; relative to the natural scale $\sqrt{S_{aa}S_{bb}}$ it stayed $\le 2\cdot10^{-16}$). The paired parts carry the odd powers of $X$ explicitly. The three-centre overlap uses the same parts (three factors).
 
-The `one_body_gh.cpp` header explains why: in the ket-only form $b(2j+1)S_{ij} - 2b^2S_{i,j+2} - \ldots$ the terms are of size $bS$ and cancel down to about $(ab/p)S$ for a tight ket, losing $\log_{10}(p/a)$ digits. The symmetric form has no artificial cancellation, and $T(a,b) = T(b,a)^T$ by construction.
-
-Source: `src/integrals/one_body_gh.cpp` lines 128–145
+Source: `src/integrals/one_body_gh.cpp` lines 118–130
 ```cpp
-      for (int n = 0; n < N; ++n) {
-        const vd u = sig * simd::set1(r[n]);
-        const vd xa = xpa + u, xb = xpb + u;
-        vd qa[MA], qb[MB], qo[NE];
-        qa[0] = d == 0 ? simd::set1(wq[n]) * scale : simd::set1(wq[n]);
-        for (int i = 1; i < MA; ++i) qa[i] = qa[i - 1] * xa;
-        qb[0] = simd::set1(1.0);
-        for (int j = 1; j < MB; ++j) qb[j] = qb[j - 1] * xb;
-        qo[0] = simd::set1(1.0);
-        if constexpr (NE > 1) {
-          const vd xo = simd::load(R + (fPO + d) * x.stride) + u;
-          for (int e = 1; e < NE; ++e) qo[e] = qo[e - 1] * xo;
-        }
-        for (int e = 0; e < NE; ++e)
-          for (int i = 0; i < NA; ++i) {
-            const vd oa = qo[e] * qa[i];
-            for (int j = 0; j < NB; ++j) tt[(e * NA + i) * NB + j] = tt[(e * NA + i) * NB + j] + oa * qb[j];
-          }
+template <bool Z>
+inline void eo_powers(vd X, vd u, vd w, int M, vd* E, vd* Ou) noexcept {
+  E[0] = w;
+  if constexpr (Z) {
+    for (int k = 1; k < M; ++k) E[k] = E[k - 1] * X;
+  } else {
+    Ou[0] = simd::set1(0.0);
+    for (int k = 1; k < M; ++k) {
+      E[k] = X * E[k - 1] + u * Ou[k - 1];
+      Ou[k] = X * Ou[k - 1] + u * E[k - 1];
+    }
+  }
+}
 ```
 
-Lanes are primitive pairs. Pass 1 computes the SoA geometry with a vector `exp`: scale $= w\,K\,\pi^{3/2}p^{-3/2}$ (the segmented coefficient product and, for $l \le 1$ spherical indices, the cart→sph factor folded in), $p^{-1/2}$, $X_{PA}$, $X_{PB}$, $X_{PO}$. Pass 2 builds the three 1-D tables at the nodes; the node weight and the scale enter through `qa[0]` of the $x$ direction only. The products are accumulated per lane, with one horizontal sum per element at the end (fixed order, deterministic). The kinetic tables (lines 146–159) use the node powers already in `qa`/`qb`: `ga` holds half of $g^A$ ($\tfrac12 i\,x^{i-1} - a\,x^{i+1}$), `gb` the full $g^B$, so `ga*gb` accumulates $\tfrac12 g^Ag^B$; the node count includes the two extra powers. General contractions are accumulated with per-lane weights.
+**Kinetic energy.** $T = T^xS^yS^z + S^xT^yS^z + S^xS^yT^z$ with the 1-D factor $T^x_{ij} = -\tfrac12\int f_i\,g_j''$ taken with the second derivative on the *more diffuse* function of each primitive pair (lane select):
+
+$$a \ge b:\ T^x_{ij} = b(2j+1)S_{ij} - 2b^2S_{i,j+2} - \tfrac{j(j-1)}2S_{i,j-2}, \qquad a < b:\ T^x_{ij} = a(2i+1)S_{ij} - 2a^2S_{i+2,j} - \tfrac{i(i-1)}2S_{i-2,j},$$
+
+from one extended overlap table ($S_{ij}$ with $i \le l_a+2, j \le l_b$ or $i \le l_a, j \le l_b+2$: degree $\le l_a+l_b+2$, exact with the kinetic node count). The terms are of size $\min(a,b)\,S$ and the result $\sim(ab/p)S \ge \min(a,b)S/2$: no cancellation. Differentiating the tight function cancels by $\sim\max(a,b)/\min(a,b)$ — the ket form for a tight ket, and also the symmetric gradient form $\tfrac12\int\nabla a\cdot\nabla b$ used before W52 Q34 (e.g. $\tfrac12\int(1 - 2bx^2)e^{-px^2} \propto a/p$ for a tight $b$; audit Q33 cases 742 / 751: 5e-10 / 8e-10 of the block for $p/a \approx 10^7$).
+
+Pass 1 orders the primitive pairs of the kinds with a side choice (kinetic energy, centre derivatives) by side so nearly every vector of $W$ pairs lies on one side: pass 2 then forms only that side's powers and table entries and one form of the factor (`side`; mixed vectors build both and select per lane). The order depends only on the two shells, not on which is the bra: the pairs whose more diffuse function belongs to the lower-ranked shell (key $(l, K, \alpha_1, \mathbf{C})$) come first, with that shell's primitive as the outer index. Because the Laplacian acts on the more diffuse function of each pair, $T(a,b)$ and $T(b,a)^{\mathsf T}$ (and $T_{ij}$, $T_{ji}$ in the block of a shell with itself) still round differently, by up to $10^{-14}\max|T|$ for $l = 8$ with general contractions; `one_body_gh` therefore computes the kinetic block for one fixed order of the two shells (`shell_order`) and transposes it for the other, and symmetrises the block of a shell with itself, so the kinetic matrix is exactly symmetric (unit test "Gauss-Hermite kinetic energy is exactly symmetric ...").
+
+Source: `src/integrals/one_body_gh.cpp` lines 244–272
+```cpp
+      for_node_pairs(N, [&](auto ztag, int n) {
+        constexpr bool Z = decltype(ztag)::value;
+        const vd u = sig * simd::set1(r[n]);
+        const vd wn = simd::set1(Z ? wq[n] : 2.0 * wq[n]);
+        vd ea[MA], oa[MA], eb[MB], ob[MB], eo[NE], oo[NE];
+        if constexpr (SD) {
+          // only the powers and table entries the side(s) of this vector read (compile-time extents per side)
+          auto acc = [&](auto stag) {
+            constexpr int SV = decltype(stag)::value;
+            constexpr int ma = SV == 2 ? NA : MA, mb = SV == 1 ? NB : MB;
+            eo_powers<Z>(xpa, u, d == 0 ? wn * scale : wn, ma, ea, oa);
+            eo_powers<Z>(xpb, u, simd::set1(1.0), mb, eb, ob);
+            for (int i = 0; i < ma; ++i)
+              for (int j = 0; j < (i < NA ? mb : NB); ++j) {
+                vd& t = tx[i * XB + j];
+                if constexpr (Z)
+                  t = t + ea[i] * eb[j];
+                else
+                  t = t + (ea[i] * eb[j] + oa[i] * ob[j]);
+              }
+          };
+          if (side == 1)
+            acc(std::integral_constant<int, 1>{});
+          else if (side == 2)
+            acc(std::integral_constant<int, 2>{});
+          else
+            acc(std::integral_constant<int, 0>{});
+          return;
+        }
+```
+
+Lanes are primitive pairs. Pass 1 computes the SoA geometry with a vector `exp`: scale $= w\,K\,\pi^{3/2}p^{-3/2}$ (the segmented coefficient product and, for $l \le 1$ spherical indices, the cart→sph factor folded in), $p^{-1/2}$, $X_{PA}$, $X_{PB}$, $X_{PO}$. Pass 2 builds the three 1-D tables at the node pairs; the node weight and the scale enter through `ea[0]` of the $x$ direction only. The products are accumulated per lane, with one horizontal sum per element at the end (fixed order, deterministic). The kinetic factor is formed from the extended table after the node loop (`kin_factor`, the side chosen per lane by `simd::lt(a, b)`). General contractions are accumulated with per-lane weights. The derivative kinds use the same paired-node table with the derivatives on the diffuse side (section 11, "One-body centre derivatives on the diffuse side").
 
 **Error.** Exact quadrature; rounding only. `verification.md` table: overlap at most 7e-12, kinetic at most 1e-11, multipoles (order $\le 4$, far origins) at most 6e-13 relative to the natural scale.
 
@@ -806,7 +840,7 @@ $$W-A = \tfrac{p(P-A) + c(C-A)}{s},\quad W-B = \tfrac{p(P-B)+c(C-B)}{s},\quad W-
 The polynomial $(x-A)^i(x-B)^j(x-C)^k$ has degree $\le L = l_a+l_b+l_c$, so the $\lfloor L/2\rfloor+1$-node GH rule about $W$ is exact:
 $S_{ijk} = \sqrt{\pi/s}\sum_n w_n(d_A+u_n)^i(d_B+u_n)^j(d_C+u_n)^k$, $u_n = r_n/\sqrt s$, and $\langle abc\rangle = K_{ab}e^{-\alpha|PC|^2}(\pi/s)^{3/2}\prod_d S^d$. Every term is a product of directly evaluated factors. The only cancellation left is the sign change of the integrand itself.
 
-Source: `src/integrals/overlap_3c.cpp` lines 253–260
+Source: `src/integrals/overlap_3c.cpp` lines 297–304
 ```cpp
       for (int d = 0; d < 3; ++d) {
         const vd pa_ = simd::load(ab.PA + sz(d) * st + sz(k0));
@@ -916,25 +950,35 @@ The recipe of the derivative block (`DerivPlan`) is cached per (Angular, side, $
 #### Block build order and the single-use pair
 `build_block` of `deriv_fast_bra.cpp` writes the derivative block one Hermite row $h'$ at a time: the plan stores its points and updates sorted (stably) by $h'$, with the update range of every row, so all updates of a row hit the row just zeroed in L1. In cartesian-pair order every update landed in another row of the whole block (nherm$(L+1)\times 3n_\mathrm{rows}$ doubles, 142 KB for $(ff)$) and missed L1. The per-destination summation order is unchanged, so the blocks are bit-identical to the old order. The single-use entry `coulomb_3c_deriv(a, b, c, ...)` with only A or only B selected passes `kPairNoBaseE`: `core3` then reads just the derivative view (no Hermite shift for C, no translational invariance), so the plain Hermite $\to$ AO block of the base pair is not built (`make_shell_pair_data(..., with_e = false)`).
 
-#### Overlap derivative as one quadrature pass
+#### One-body centre derivatives on the diffuse side
 
-$\partial_{A}\langle a|b\rangle$ is computed by GH quadrature of the differentiated 1-D factor $2a\,x_A^{i+1} - i\,x_A^{i-1}$ (kind `kOverlapDeriv` of `one_body_gh`), with no $l\pm1$ shells. $\partial_B = -\partial_A$.
+$\partial_A\langle a|b\rangle$ (kind `kOverlapDeriv`), $\partial_A\langle a|T|b\rangle$ (`kKineticDeriv`), $\partial_A$ and $\partial_B$ of the multipoles (`kMultipoleDeriv`), and the second derivatives of the overlap, kinetic energy and multipoles (`kOverlapHess`, `kKineticHess`, `kMultipoleHess`) are computed by GH quadrature in one pass, with no $l\pm1$ shells; $\partial_B = -\partial_A$ for overlap and kinetic energy. Every 1-D factor is a mixed derivative $Q^{(p,q)} = \partial_A^p\partial_B^q\int f_i\,g_j\,x_O^e$, formed per primitive pair with *all* derivatives on the more diffuse function: with $\partial_A + \partial_B + \partial_O = 0$ ($\partial_O$ only for multipoles) and $\partial_O x_O^e = -e\,x_O^{e-1}$,
 
-Source: `src/integrals/one_body_gh.cpp` lines 160–167
+$$a \ge b:\quad Q^{(p,q)} = (-1)^q\sum_r \binom{p}{r}\frac{e!}{(e-r)!}\sum_m c^{(p+q-r)}_{jm}(b)\,D^{e-r}_{im},$$
+
+and the mirror form in $i$ for $a < b$, where $\partial_x^s(x^je^{-bx^2}) = \sum_m c^{(s)}_{jm}x^me^{-bx^2}$ and $D^e_{ij}$ is the extended table of $\int f_i g_j x_O^e$ (up to $K$ extra powers on either side, $K$ the derivative order of the kind; the 1-D kinetic factor is $-\tfrac12 Q^{(2,0)}$ of the overlap). Differentiating the tight function instead cancels by about $\sqrt{\max/\min}$ to $\max/\min$ of the exponents: before W52 Q34 the balanced forms ($-\int f_1g_1$ etc.) and the auxiliary-shell kinetic and multipole first derivatives reached 3e-9 of the block (audit Q35, finding G1). For $l_a, l_b \le 3$ the overlap derivative stays in the compile-time pass (`der_factor`, the same choice with one extra power).
+
+Source: `src/integrals/one_body_gh.cpp` lines 622–635
 ```cpp
-        if constexpr (DER) {
-          // d/dA_x of x_A^i e^{-a x_A^2}: g_i = 2a x^(i+1) - i x^(i-1) (weights inside qa)
-          for (int i = 0; i < NA; ++i) {
-            vd g = a1 * qa[i + 1];
-            if (i > 0) g = g - simd::set1(1.0 * i) * qa[i - 1];
-            for (int j = 0; j < NB; ++j) tk[i * NB + j] = tk[i * NB + j] + g * qb[j];
-          }
-        }
+            for (int k = 0; k < nq; ++k) {
+              const int p = qs[k].p, q = qs[k].q;
+              vd va = simd::set1(0.0), vb = va;
+              double ff = 1.0;  // e! / (e - r)!
+              for (int rr = 0; rr <= std::max(p, q) && rr <= e; ++rr) {
+                if (rr <= q) va = va + simd::set1(kBin[q][rr] * ff) * FA(p + q - rr, e - rr);
+                if (rr <= p) vb = vb + simd::set1(kBin[p][rr] * ff) * FB(p + q - rr, e - rr);
+                ff *= e - rr;
+              }
+              if (p & 1) va = -va;
+              if (q & 1) vb = -vb;
+              simd::store(Q + ((sz(d) * sz(nq) + sz(k)) * sz(NT) + sz((e * NA + i) * NB + j)) * W,
+                          simd::select(sideA, va, vb));
+            }
 ```
 
 **Error.** All formulas are exact. A centre obtained by translational invariance carries the absolute rounding of the computed centres (about $10^{-16}(|\partial_A| + |\partial_C|)$ elementwise, never amplified); elements far below the natural scale have no relative accuracy (`verification.md`, limitations). Measured: first derivatives, one-electron at most 2e-11; Coulomb and int abc at most 1e-11 (`verification.md` table).
 
-**Effect.** `benchmarks.md` "d/E" (derivative time over energy time, same library): bite 1.7 (`int1e_ipovlp`), 2.0 (`int2e_ip1` water/cc-pVTZ), 1.8–1.9 (`int3c2e_ip1`/`ip2`), against libcint 1.7, 2.2, 2.2. bite's d/E is higher than libcint's for `ipkin` (3.8 vs 1.9) and `ipnuc` (3.9 vs 2.2), which use the auxiliary-shell method.
+**Effect.** `benchmarks.md` "d/E" (derivative time over energy time, same library): bite 1.7 (`int1e_ipovlp`), 2.0 (`int2e_ip1` water/cc-pVTZ), 1.8–1.9 (`int3c2e_ip1`/`ip2`), against libcint 1.7, 2.2, 2.2. bite's d/E is higher than libcint's for `ipkin` (3.8 vs 1.9; measured with the auxiliary-shell method that kinetic_deriv used before W52 Q34) and `ipnuc` (3.9 vs 2.2, auxiliary-shell method).
 
 ### 12. Workspaces and memory layout inside the kernels
 
@@ -1339,7 +1383,7 @@ $$ w = \max\big(D^{\max}_{ab}, D^{\max}_{cd}\ [J];\ D^{\max}_{ac}, D^{\max}_{ad}
 
 **Code.** The struct `Bra` and the lambdas `bra` and `path` in `jk_direct.cpp` implement this formula. The test runs twice per quartet (cost model and chunk loop, about $1.5\times10^8$ times each for 430 functions), so the bra part ($Q_{ab}$, $D^{\max}_{ab}$, the two rows of $D^{\max}$ of the bra shells) is formed once per bra row and the per-pair data are kept in contiguous arrays; the maxima are exact, so the decisions are those of the plain formula. Pairs are pre-filtered: a pair $p$ is kept only if $Q_p \max_q Q_q \min(1, \max D^{\max}) \ge \tau$ (line 103). All $Q$ values here are exact (`PairTable` with `want_q`).
 
-**Paths (W52 Q27, 2026-12-25).** `path` also decides how a computed quartet is formed: the full path (integral block, $J$ and $K$ update) if $K$ is requested and $Q_{ab}Q_{cd}\min(1, w_K) \ge \tau$ (or without screening), else the J-engine path (section 10, $J$ only). Rounding is monotone, so $Q_{ab}Q_{cd}\min(1, \max(w_J, w_K)) \ge \tau$ holds exactly when one of the two separate tests holds: the computed quartets are those of the single test. The J-engine is used only for a single density ($n_d = 1$, `kJEngineMaxDensities` in `src/drivers/jk_rule.hpp`) whose Hermite densities fit in `kJEngineMaxHermite` = $2^{26}$ doubles: its contraction costs $2 n_d n_{herm,ab} n_{herm,cd}$ per primitive quartet (the R tables are shared by all densities), while the full path forms a block once and digests every density per contracted quartet; review R30 measured $J$ alone 0.6–0.8 at $n_d = 1$ but 0.9–1.2 at $n_d = 2$, 1.7 at 4, 3.1 at 12 and 9.7 at 69 (new / old, 8–12 threads), $J$+$K$ alike. With $J$ and $K$ requested the J-engine is moreover used only if the J-only quartets carry at least `kJengMinShare` = 0.3 of the cost model's work ($\sum w_p w_q$ over J-only against all computed quartets, taken over the quartets with $(p+q) \bmod 32 = 0$ from 1024 kept pairs on (per row in $q$ order, then in row order; within 0.001 of the full sum on the systems below, about 0.1 % of a J+K call), so the decision depends on the basis, densities and threshold only, never on $n_t$); below it every quartet takes the full path, bit for bit as before. Measured shares (def2-SVP, converged densities, $\tau = 10^{-12}$, J+K / dJ+dK): decane 0.023 / 0.062, sucrose 0.036 / 0.099, C$_{33}$H$_{68}$ 0.193 / 0.428, polyglycine-15 0.407 / 0.640; up to about 0.2 (C$_{33}$H$_{68}$ J+K: no gain at 16 threads, not reliably faster at 1 thread; decane and sucrose 1–3 % slower) the J-engine's fixed costs (Hermite densities, the second split test, short ket lists) outweighed the few, cheap J-only quartets (`docs/benchmarks.md`, 2026-12-25). When the J-engine is used, $K$ receives only the quartets whose $K$ test passes (before, also those kept only for $J$); each omitted one is inside the per-quartet bound below.
+**Paths (W52 Q27, 2026-12-25).** `path` also decides how a computed quartet is formed: the full path (integral block, $J$ and $K$ update) if $K$ is requested and $Q_{ab}Q_{cd}\min(1, w_K) \ge \tau$ (or without screening), else it is $J$ only: if the ket batches (`coulomb_4c_tile`, section 10) take both of its pairs and both have $L \le 2$ (`kJOnlyTileMaxL`) it is computed there with a $J$ update alone (`kJtile`, W53), otherwise it takes the J-engine path (section 10). Since the ket batches exist this per-quartet rule is faster than the J-engine for every J-only quartet and than the J-engine switched off (`docs/benchmarks.md`, 2026-12-29); it depends on the two pairs only. Rounding is monotone, so $Q_{ab}Q_{cd}\min(1, \max(w_J, w_K)) \ge \tau$ holds exactly when one of the two separate tests holds: the computed quartets are those of the single test. The J-engine is used only for a single density ($n_d = 1$, `kJEngineMaxDensities` in `src/drivers/jk_rule.hpp`) whose Hermite densities fit in `kJEngineMaxHermite` = $2^{26}$ doubles: its contraction costs $2 n_d n_{herm,ab} n_{herm,cd}$ per primitive quartet (the R tables are shared by all densities), while the full path forms a block once and digests every density per contracted quartet; review R30 measured $J$ alone 0.6–0.8 at $n_d = 1$ but 0.9–1.2 at $n_d = 2$, 1.7 at 4, 3.1 at 12 and 9.7 at 69 (new / old, 8–12 threads), $J$+$K$ alike. With $J$ and $K$ requested the J-engine is moreover used only if the J-only quartets carry at least `kJengMinShare` = 0.3 of the cost model's work ($\sum w_p w_q$ over J-only against all computed quartets, taken over the quartets with $(p+q) \bmod 32 = 0$ from 1024 kept pairs on (per row in $q$ order, then in row order; within 0.001 of the full sum on the systems below, about 0.1 % of a J+K call), so the decision depends on the basis, densities and threshold only, never on $n_t$); below it every quartet takes the full path, bit for bit as before. Measured shares (def2-SVP, converged densities, $\tau = 10^{-12}$, J+K / dJ+dK): decane 0.023 / 0.062, sucrose 0.036 / 0.099, C$_{33}$H$_{68}$ 0.193 / 0.428, polyglycine-15 0.407 / 0.640; up to about 0.2 (C$_{33}$H$_{68}$ J+K: no gain at 16 threads, not reliably faster at 1 thread; decane and sucrose 1–3 % slower) the J-engine's fixed costs (Hermite densities, the second split test, short ket lists) outweighed the few, cheap J-only quartets (`docs/benchmarks.md`, 2026-12-25). When the J-engine is used, $K$ receives only the quartets whose $K$ test passes (before, also those kept only for $J$); each omitted one is inside the per-quartet bound below.
 
 **Error.** `fock.hpp` states that each skipped quartet changes an element of $J$ or $K$ by at most $n_{\mathrm{func}}^2\,\tau\max(1,\max|D|)$, and gives the measured deviation from the unscreened build: $\le 10^{-15}$ relative to $\max|J|$, $\max|K|$ at the default threshold; at 1e-12 / 1e-9 the absolute error is $\le 8\times10^{-13}$ / $8\times10^{-10}$ (`tests/ref/test_contracted_jk.cpp`, water dimer 10 Å apart).
 
@@ -1405,11 +1449,12 @@ and the triple is skipped if $B_{abP} < \tau$ ($w$: symmetrised density of the p
 
 **Code.** Per auxiliary shell the three factors $Q_P|c|_1$, $2Q^d_P|c|_1$, $Q^{dd}_P|c|_1$ and their maxima over all shells are formed once; per orbital shell the envelopes of the shell and of its $P_{\pm}$, $P_{++}$, $P_{+-}$, $P_{--}$ shells. A pair is dropped before its bra is built when the bound with the three maxima is below $\tau$ (every per-triple test would skip, so the decisions are those of the per-triple test):
 
-Source: `src/drivers/hessians_3c.cpp` lines 187–203
+Source: `src/drivers/hessians_3c.cpp` lines 196–217
 ```cpp
           // symmetrised density weights of the pair block; an all-zero block contributes nothing
           const double wsum = pair_weights(i, j, st, st.w);
           if (wsum == 0.0) continue;
+          if (cc) cc->visited += A == B ? nx - nx_atom[static_cast<size_t>(A)] : nx;
           PairQ q{0.0, 0.0, 0.0};
           if (tau > 0.0) {
             q = pair_q(i, j);
@@ -1418,7 +1463,12 @@ Source: `src/drivers/hessians_3c.cpp` lines 187–203
           kernel::Workspace::Scope scope(st.pair_ws);
           const kernel::ShellPairData base =
               kernel::make_shell_pair_data(sa, sb, ang, st.pair_ws, kernel::kPairThreshold, false);
-          const kernel::ContractedHessBra cb = kernel::contract_hess_bra(base, sa, sb, st.w.data(), st.pair_ws);
+          // a, c on atom A and b elsewhere needs d^2 / dB^2 (kLoneBExponent)
+          const bool tight = A != B && std::max(detail::max_exponent(sa), xmax[static_cast<size_t>(A)]) > detail::kLoneBExponent;
+          const kernel::ContractedHessBra cb =
+              kernel::contract_hess_bra(base, sa, sb, st.w.data(), st.pair_ws, tight);
+          kernel::ContractedHessBra cb_b = cb;
+          cb_b.DEAA = cb.DEBB;
           for (size_t k = 0; k < nx; ++k) {
             const int C = vx[k].atom;
             if (A == B && B == C) continue;  // all centres on one atom: zero by translational invariance
@@ -1430,6 +1480,8 @@ The accumulator's fixed chunks (section 6) are cut by the row costs; with screen
 **Error.** Rigorous up to rounding and underflow (section 5.4): below $\tau$ per skipped triple and Hessian element; the Hessian changes by at most (skipped triples) $\times\,\tau$. Measured (`tests/properties/test_hessian_3c_screening.cpp`): butane def2-SVP + jkfit, core density, random $c$, spherical / cartesian, $\omega$ = 0 / $-0.3$: 0.5 % / 1.1 % / 3.1 % / 8.5 % of the triples skipped at $\tau$ = 1e-14 / 1e-10 / 1e-7 / 1e-4, max $|H - H_{\text{off}}|$ = 0.002 to 1.9 $\tau$ (max $|H|$ 21 to 57); single random triples (shells $l \le 4$ / auxiliary $l \le 6$, three atoms or the pair on one atom, $\omega$ = 0, $\pm 0.3$): max $|H|/B_{abP}$ between 5e-21 and 1.9e-5 (far, tight shells make the envelope and Schwarz bounds loose). Decane / eicosane def2-SVP + def2-universal-jkfit at the default $10^{-14}$ (core density, fitted $c$): 19.8 % / 49.5 % of the triples skipped, max $|H - H_{\text{off}}|$ = 1.4e-14 / 4.1e-13 against max $|H|$ = 73 / 97; for eicosane the summation order alone (chunks cut by the screened cost model, $\tau = 10^{-300}$) gives 4.2e-13. Random $D$ and $c$ on decane: 14.2 %, 1.4e-14.
 
 **Cost.** Per auxiliary shell up to six one-centre $(P|P)$-type evaluations, per orbital shell six envelopes, per pair seven envelope Schwarz bounds (twice: cost pass and main loop), all negligible against the triples.
+
+**Two atoms (W53 Q50).** A triple or quartet with all centres but one on one atom has $H = X \bigl(\begin{smallmatrix}1 & -1\\ -1 & 1\end{smallmatrix}\bigr)$ with $X$ the second derivative of the lone centre. The 3c drivers (all three forms) and `coulomb_4c_hessian` take $X$ directly and derive no block: the same-atom blocks of the other centres are of size exponent times integral and cancel only in exact arithmetic (before: up to 1.3e-12 $E_h/a_0^2$ in the RI-J Hessian of Br$_2$ def2-SVP, up to 3e-8 relative in random cases). For $(\mu\nu|P)$ with $\mu$ and $P$ on one atom, $X$ is $\partial^2_{BB}$ of the pair, built next to the A blocks (`contract_hess_bra` `need_bb` / `kHessNeedBB`) and passed to the unchanged kernels as their AA block. It is built only if shell $\mu$ or an auxiliary shell of that atom has an exponent above 100 (`kLoneBExponent`); below that the block is derived by invariance, whose rounding is then negligible.
 
 **General weights (BITE #50: `coulomb_3c_hessian_general`, `src/drivers/hessians_3c_general.cpp`).** The RI-K term $\sum \Gamma^P_{\mu\nu}\,\partial^2(\mu\nu|P)$ with $\Gamma^P_{\mu\nu} = \sum_{ij} C_{\mu i} C_{\nu j} d^P_{ij}$ does not factorise into $D_{\mu\nu} c_P$; through the factorised driver it takes $n_\mathrm{occ}(n_\mathrm{occ}+1)/2$ calls. The general driver keeps the work items, the accumulator, the one-atom skip and the translational-invariance blocks of the factorised one. The weight can no longer be folded into the bra once per pair, so per pair it forms the symmetrised block $W_{rP}$ ($\Gamma^P_{\mu\nu} + \Gamma^P_{\nu\mu}$ off the diagonal, $r$ the pair row) over every $P$ once and builds the uncontracted views of the pair (`make_hess_pair`: $\partial_A$, $\partial^2_{AA}$ and the plain E); per auxiliary shell `kernel::coulomb_3c_hess_general` evaluates R once per bra primitive pair, gathers the ket per auxiliary function $f$ into $W2_{fh}$, forms $V_{hr} = \sum_f W_{rf} W2_{fh}$ and contracts it with the views as the contracted kernel does with its single bra (AA: $E^{AA}\cdot V$, AC: $-E^A_x\cdot V[h + e_y]$, CC: $E\cdot V[h + e_x + e_y]$, now also summed over $r$). Per triple and bra primitive pair that is $n_r n_f n_h(L+2)$ multiply-adds for V and $n_r(6 n_h(L+2) + 9 n_h(L+1) + 6 n_h(L))$ for the products, against $6 n_h(L+2) + 9 n_h(L+1) + 6 n_h(L)$ in the factorised kernel: one call costs about 6.6 factorised calls on (H2O)6 def2-SVP / def2-universal-jkfit.
 
@@ -1446,6 +1498,7 @@ With $\Gamma = D \otimes c$ the result equals `coulomb_3c_hessian` to rounding, 
 **Mathematics.** Every second derivative is an energy-kernel call on pair views (section 4: rows $[x][\text{row}]$, the ket sign inside the kernel). `kernel::make_hess_pair` (`hess_bra.cpp`) builds besides the plain pair, $\partial_A$ and $\partial^2_{AA}$ (piece 3) the 6-component view $d_1 = [\partial_A \mid \partial_B]$ and the 21-component view $d_2 = [\partial^2_{AA}\ (6) \mid \partial^2_{AB}\ (9) \mid \partial^2_{BB}\ (6)]$ of a pair, so that $(d_2|cd)$ gives AA, AB, BB, $(ab|d_2)$ gives CC, CD, DD and $(d_1|d_1)$ the mixed blocks; `kernel::coulomb_4c_hess` (`hess_4c.cpp`) returns all 78 that way and is the block reference of the tests. The driver forms per unique quartet (8-fold permutational symmetry, degeneracy $f$, $W$ image-averaged and contracted in the kernel output stage as in the gradient) only what invariance does not give, with the centres on one atom treated together:
 
 * $A$, $B$ on one atom and $C$, $D$ on one atom: $(ab|r_2\,cd)$ (6 components), the second derivative of the ket under a rigid shift of its atom; the other three blocks by invariance. `kHessNeedR2` builds $r_2$ as the plain $E$ with the Hermite index raised by $e_x + e_y$ (a rigid shift moves $P$ and leaves $E$ unchanged), copied without arithmetic. Until W52 Q36 this case summed CC + 2 CD + DD of $(ab|d_2\,cd)$: for a pair on one atom each of the three carries terms of order $\mu E$ ($\mu = cd/(c+d)$) that cancel only in exact arithmetic, a relative error of about $\varepsilon$ times the largest exponent of the pair (2.7e-10 for s functions with exponents $10^6$ and 1; now below 1e-15, `properties.test_hessian_coulomb_4c` "exponent disparity").
+* Tight / diffuse primitive pairs (W52 Q47): in the 1-D factor tables of `fill_tables` (`hess_bra.cpp`, all second-derivative views) the direct factors of the tighter centre ($4 a^2 E_{i+2} - 2 a (2i+1) E_i + \dots$) cancel to $O(b)$ when $a/b$ is large (relative rounding about $\varepsilon a/b$, the G1 of the one-electron integrals). When $a > 16 b$ (or $b > 16 a$) the tight side is built from the diffuse centre and the rigid shift $R$ ($E$ index $t \to t-1$, $\partial_A + \partial_B = R$): $\partial_A = R - \partial_B$, $\partial_A^2 = R^2 - 2R\,\partial_B + \partial_B^2$, $\partial_A\partial_B = R\,\partial_B - \partial_B^2$ (and mirrored). Pairs with ratio $\le 16$ are unchanged bit for bit. Reproducer of a $(aa|ab)$ quartet (exponents $0.0034 \dots 7396$ against $777 \dots 790$): 6.2e-11 -> 3.2e-14 of max|H|.
 * else $A$, $B$ on one atom: $(ab|d_2\,cd)$ (21 contracted components: CC, CD, DD; $C$, $D$ on two atoms); the bra group by invariance.
 * else $C$, $D$ on one atom: $(d_2\,ab|cd)$ (AA, AB, BB); the ket group by invariance.
 * else $(d_2\,ab|cd)$ (21), $(d_1\,ab|\partial_C\,cd)$ (18: AC, BC, both derivative indices contracted) and $(ab|\partial^2_{CC}\,cd)$ (6): 45 components; centre $D$ by invariance.
@@ -1504,7 +1557,7 @@ $$ w(s) = (K_s + 0.5\, n^{\mathrm{contr}}_s)\cdot 1.7^{\,l_s}, $$
 
 with $K_s$ primitives and $n^{\mathrm{contr}}_s$ contractions. The estimated cost of a pair, triple or quartet is the product of its shells' weights. A screened block (only zero-filled) costs $10^{-3}$ of its full cost in the tensor drivers and $10^{-2}$ in `build_jk`.
 
-Source: `src/drivers/parallel.hpp` lines 396–403
+Source: `src/drivers/parallel.hpp` lines 421–428
 ```cpp
 /// Relative cost weight of a shell for task planning: the cost of a shell tuple (pair, triple, quartet) is
 /// estimated as the product of its shells' weights. Fitted to measured times of the Hermite kernels (one
@@ -1520,11 +1573,13 @@ The comment says the model was fitted to measured kernel times (one shell pair a
 
 #### 6.2 Task granularity, ordering and dispatch
 
-`plan_tasks` (`parallel.hpp` lines 567–618) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
+`plan_tasks` (`parallel.hpp` lines 631–682) takes "rows" (a bra pair with its range of items: partner shells, segments of auxiliary shells, ket pairs) and cuts them into contiguous item ranges. The target task cost is total$/(16\,n_t)$ (`tasks_per_thread = 16`). A row cheaper than the target is one task; a more expensive row is cut where the accumulated cost reaches the target. Row costs, task counts and the task list are computed in parallel (three `parallel_for` passes). By default the list is then sorted by decreasing cost (`std::stable_sort`, so equal costs keep row order), so the most expensive tasks start first and the small ones fill the end. The 4c drivers keep row order instead (section 7.3).
+
+The RI Hessian drivers (`coulomb_2c_hessian`, `coulomb_3c_hessian`, their `_general` forms and the fused `_lowrank` driver) cannot cut their rows by the thread count: the chunks of `HessianAccumulator` fix the summation order. They hand the fixed chunks out by decreasing estimated cost instead (`HessianAccumulator::chunk`, W52 Q49). With fewer than 128 shells every row is one chunk and the row costs grow with the row index, so index order would start the largest chunks last. Slots and the final sum are indexed by the chunk, so the order changes no bit.
 
 Tasks are handed out by one atomic counter inside an OpenMP `parallel` region; there is no `omp for` and no OpenMP `schedule` clause:
 
-Source: `src/drivers/parallel.hpp` lines 559–576
+Source: `src/drivers/parallel.hpp` lines 576–593
 ```cpp
   auto work = [&]() {
     try {
@@ -1595,7 +1650,7 @@ The one exception is the factorisation of the fitting metric in `DensityFitter` 
 
 **Code.** `kernel::Workspace` (`src/integrals/workspace.hpp`) is a stack arena: 64-byte aligned allocations rounded to 8 doubles, blocks grown by doubling (at least 128 KiB), merged into one block when the arena is released completely, so that after warm-up no heap allocation happens. A `ThreadState` holds two workspaces and some vectors. One `ThreadState` per OS thread is kept between calls:
 
-Source: `src/drivers/parallel.hpp` lines 158–188
+Source: `src/drivers/parallel.hpp` lines 179–211
 ```cpp
   explicit StateLease(ProbeRecord* probe) : probe_(probe) {
     StateSlot& s = state_slot();
@@ -1623,7 +1678,7 @@ Source: `src/drivers/parallel.hpp` lines 158–188
 
 The slot is `thread_local`; the `busy` flag lends the state to one `parallel_tasks` call at a time (a nested call on the same thread gets a fresh state). After a call, a state holding more than `kKeepDoubles` $= 2^{23}$ doubles (64 MiB) is freed. All slots are registered in a process-wide list so that `release_memory()` can free the states of all threads; it takes the same `busy` flag atomically and skips states in use.
 
-Scratch estimate and cap (issue #44, `src/drivers/workspace.cpp`). `bite::workspace_bytes` installs a thread-local `ProbeRecord` and runs the entry point on one thread for an envelope basis (per l the shell with the most primitives and the one with the most contractions, on two centres); every `StateLease` of the probe uses the probe's own state and records its high-water marks (`ThreadState::peak()`: arena peaks plus the largest vector sizes) in its destructor. The parts that grow with `nbf`, `naux` or `nmo` (point-potential row buffers, `mo_eri` slabs, the B-tensor transform block, `ao_values` of the real basis) are added by formula; results are cached by a hash of basis and options. A covered entry point with `ExecOptions::workspace_bytes_max` installs a thread-local `WorkspaceBudget` (an enclosing one stays in force): `resolve_threads` then returns at most `cap / need` threads, and `BudgetedState` in `parallel_tasks` replaces a kept state larger than the share, reserves the estimated arena in one block, limits the arena to what the thread's other buffers leave of the share, sizes vectors exactly (`ThreadState::fit`), and checks the share after every task.
+Scratch estimate and cap (issue #44, `src/drivers/workspace.cpp`). `bite::workspace_bytes` installs a thread-local `ProbeRecord` and runs the entry point on one thread for an envelope basis (per l the shell with the most primitives and the one with the most contractions, on two centres 1e-4 bohr apart, all coefficients 1, so that no primitive pair is dropped); every `StateLease` of the probe uses the probe's own state and records its high-water marks (`ThreadState::peak()`: arena peaks plus the largest vector sizes) in its destructor. The parts that grow with `nbf`, `naux` or `nmo` (point-potential row buffers, `mo_eri` slabs, the B-tensor transform block, `ao_values` of the real basis) are added by formula; results are cached by a hash of basis and options. A covered entry point with `ExecOptions::workspace_bytes_max` installs a thread-local `WorkspaceBudget` (an enclosing one stays in force): `resolve_threads` then returns at most `cap / need` threads, and `BudgetedState` in `parallel_tasks` replaces a kept state larger than the share, reserves the estimated need of both arenas (`ws` and `pair_ws`) in one block each, limits each arena to what the thread's other buffers leave of the share, sizes vectors exactly (`ThreadState::fit`), and checks the share after every task.
 
 Estimate and cap of the per-atom derivative drivers, the general Hessians and `multipole_hessian` (W52 Q22). The same
 probe (`ThreadNeed`), plus `ThreadNeed::shared`: doubles the call holds once whatever the thread count (the fixed
@@ -1635,15 +1690,33 @@ buffers; the driver then calls `WorkspaceBudget::reserve(bytes)` and the team is
 the buffer an uncapped call would take, reduced to `min_unit + frac * spare`. Batched: the accumulation window of
 `coulomb_4c_deriv_jk` (chunks fold in order: bit-identical), the 256 MiB pair-data phases of the density form (each
 output element is summed over the pairs in a fixed order: bit-identical) and the blocks and phases of the MO forms
-(rounding level). The probes of the newer workloads add the capacity of `pair_ws` (it is neither reserved nor limited
-under a cap: one minimum block of 128 KiB on top of the arena) and list one charge per listed atom (the charge-group
-buffers grow with them); `coulomb_4c_deriv_jk` is probed on a four-centre envelope (`envelope_basis(b, 4)`) because a
+(rounding level). A probe records the peaks of `ws`, of `pair_ws` and of everything else a thread holds separately,
+and probes are combined and extended part by part (`tmax`, `grown`): both arenas are reserved at their estimate, so
+the largest total of several drivers would not cover the largest of each part. The `NuclearDerivAtoms` probe has one charge group per listed atom; `coulomb_4c_deriv_jk` is probed on a four-centre envelope (`envelope_basis(b, 4)`) because a
 quartet on four atoms uses the three-centre kernel set. Every `ThreadState` vector of these drivers is sized with
 `ThreadState::fit` / `fit_zero` (exact capacity under a limit, plain `resize` / `assign` without).
 The shell-pair data that `coulomb_4c_deriv_jk` holds for the whole call are in `shared`: `deriv_pair_doubles` builds one
 `DerivPair` per shell class combination (l, primitives, contractions), reads its arena peak and multiplies by the
-number of pairs of the combination. The probes use at most two densities (and ranks up to 11 for the low-rank Hessian);
-the need is taken linear beyond (`per_dens`). All arithmetic on `natoms` / `ndens` saturates, and
+number of pairs of the combination. Some kernels choose
+their layout by cost or by a budget (`coulomb_4c`: which pair is the outer one; `contract_coulomb_4c_hess`: the roles per
+block; the 3c batches: lanes per batch), so their size does not grow with the primitives; in a probe they note the bound
+over all layouts of at most their primitives (`Workspace::note`). The primitive-screening lists of `coulomb_4c` are
+allocated whether or not they are used, so no size depends on exponents or coefficients. The point-potential drivers add
+a bound over the shell classes of the real basis (`point_potential_pair_need`: buffers of partly kept blocks, and for
+`PointPotentialGrid` the pair data that the plan does not hold). Counts of the call (listed atoms $U$,
+densities or vectors, point charges) enter by an upper bound, not by extrapolation. Buffer $i$ of a thread has
+$b_i(n, s)$ doubles for the counts $n$ and the shell tuple $s$; with small counts $n_0$ of the probe,
+$\max_s \sum_i b_i(n, s) \le \max_s \sum_i b_i(n_0, s) + \sum_i \max_s [b_i(n, s) - b_i(n_0, s)]$. The driver is probed at
+$n_0$ (at most two listed atoms, one density, 64 charges) and `grown` adds the growth of every count-dependent buffer from its
+size formula at the largest shells (a line through two probes is no bound: the maximum over $s$ is convex in $n$). The probe
+lists the atoms of the envelope, so that every pair on two atoms takes the A and C derivatives of every auxiliary shell;
+the two-index form is probed on the envelope of the auxiliary basis for the same reason.
+The envelope can hide a kernel that takes only small shells: `build_jk` computes segmented $s$ / $p$ pairs with
+`coulomb_4c_tile` (section 10), but next to a generally contracted or long shell of the same $l$ the envelope has no such pair. Its
+arena is therefore bounded by formula, $m_{held} + \max(m_{probe}, m_{tile})$: the block buffer a chunk holds (32 x 232 doubles, `kJKTile`, `kJKTileBlock`)
+and the larger of the probe's arena and the kernel's need over the $(l_a, l_b, L_{cd})$ of the real basis (`ket_batch_need`). `coulomb_4c_deriv_jk` has no
+per-thread buffer that grows with a count; the low-rank Hessian is probed at the rank itself up to
+`kLowRankFusedMaxRank`, above that only four rows of coefficients (`4 rank` doubles) depend on the rank. All arithmetic on `natoms` / `ndens` saturates, and
 `workspace_bytes` throws `std::length_error` (C: `BITE_ERR_INVALID_ARGUMENT`) if the estimate does not fit; an `order`
 outside 0..4 is `std::invalid_argument`.
 
@@ -1673,7 +1746,7 @@ The packed buffer is cached for the next call (`ScratchCache`, one per process) 
 
 #### 7.5 `release_memory()` and `buffer_bytes`
 
-`release_memory()` frees the kept thread states, the arena pool and the $(ab|cd)$ scratch buffer (`drivers.cpp` lines 1076–1081), and in MKL builds calls `mkl_free_buffers()` (`la::release_buffers`, `linalg.cpp`): MKL's memory manager keeps the packing buffers of its level-3 routines (about 4 MiB per thread that ran a `trsm`/`trmm`/`gemm` in the density fitting) until then. Which pool threads hold such a buffer depends on the scheduling, so without this the process heap after `release_memory()` drifted upwards under CPU load (the heap check of `unit.test_release_memory` failed under `ctest -j8`, i55). It is thread-safe; buffers in use by a concurrent call are skipped. The per-thread scratch of `ecp` (with its cache of angular tables) and the two batch buffers of `ao_values` are part of the thread state (`ThreadState::ecp`, `ThreadState::ao`) and are freed with it. With 32 threads the kept memory is at most about 2.8 GiB (`docs/guide.md` §11.1). `ExecOptions::buffer_bytes` (default 4 GiB) limits the chunk buffers of `build_jk` (section 10) and the derivative pair views of `coulomb_4c_hessian` (part 2, section 5.6). Per-call buffers (outputs, `build_jk` accumulators, `coulomb_4c_hessian` pair views, the partial sums of the contracted drivers) are freed before a driver returns.
+`release_memory()` frees the kept thread states, the arena pool and the $(ab|cd)$ scratch buffer (`drivers.cpp` lines 1076–1081), and in MKL builds calls `mkl_free_buffers()` (`la::release_buffers`, `linalg.cpp`): MKL's memory manager keeps the packing buffers of its level-3 routines (about 4 MiB per thread that ran a `trsm`/`trmm`/`gemm` in the density fitting) until then. Which pool threads hold such a buffer depends on the scheduling, so without this the process heap after `release_memory()` drifted upwards under CPU load (the heap check of `unit.test_release_memory` failed under `ctest -j8`, i55). It is thread-safe; buffers in use by a concurrent call are skipped. The two batch buffers of `ao_values` are part of the thread state (`ThreadState::ao`) and are freed with it. The scratch of the ECP functions (`ThreadState::ecp`) is freed at the end of every call (`~StateLease`, W53 Q54): its angular tables depend on the geometry and take tens of MB per thread. They lie in one uninitialised block of 64 MiB per thread (`ecpk::Scratch::ang_buf`), of which only the pages in use are resident (16 or 4 MiB if the system refuses it; a full block is emptied and refilled). The size matters: glibc maps every request above 32 MiB separately and unmaps it on `free`, while the thousands of 10 KB vectors used before stayed in the heaps of the threads even after they were freed (W(CO)6, 8 threads: 180 MB resident). With 32 threads the kept memory is at most about 2.8 GiB (`docs/guide.md` §11.1). `ExecOptions::buffer_bytes` (default 4 GiB) limits the chunk buffers of `build_jk` (section 10) and the derivative pair views of `coulomb_4c_hessian` (part 2, section 5.6). Per-call buffers (outputs, `build_jk` accumulators, `coulomb_4c_hessian` pair views, the partial sums of the contracted drivers) are freed before a driver returns.
 
 ### 8. J-engine for the density-contracted three-index drivers
 
@@ -1732,7 +1805,7 @@ Source: `src/drivers/contracted_3c.cpp` lines 372–386
 
 The Hermite density itself:
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 1666–1686
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 1723–1743
 ```cpp
 void hermite_density(const ShellPairData& ab, std::size_t nd, const double* Dp, std::size_t ldh, double* Dh) {
   BITE_ISA_TRY_AVX2(hermite_density(ab, nd, Dp, ldh, Dh));
@@ -1761,7 +1834,7 @@ $E$ is stored as `E[k*nherm + h][row]` with padded rows, so each $(k,h)$ is a do
 
 The potential side, coefficient folding into the ket (inside `jpot_chunk`):
 
-Source: `src/integrals/coulomb_3c_batch.cpp` lines 1385–1395
+Source: `src/integrals/coulomb_3c_batch.cpp` lines 1416–1426
 ```cpp
     const double* fv = cx.fold ? cx.fold + d * cx.ldf : nullptr;
     for (int gi = 0; gi < ng; ++gi) {
@@ -1891,24 +1964,31 @@ Check for a quartet with four different shells ($f = 8$): the true contribution 
 
 **Code.** The update of one quartet:
 
-Source: `src/drivers/jk_direct.cpp` lines 614–629
+Source: `src/drivers/jk_direct.cpp` lines 617–639
 ```cpp
-        const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
-        if (deg != 1.0)
-          for (size_t e = 0; e < nel; ++e) v[e] *= deg;
-        // updates go straight into the chunk buffer (rows of length n; the d loop runs along rows)
-        if (inter) {
-          UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, Dt.data(), wantJ ? buf : nullptr, wantK ? buf + lenJ : nullptr};
-          quartet_update_multi(u, ndens, ndk, st.tmp.data());
-          return;
-        }
-        const UpdateFn update = update_for(dk, dl);
-        UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, nullptr, nullptr, nullptr};
-        for (size_t d = 0; d < ndk; ++d) {
-          u.D = Ds.data() + d * n2;
-          u.Ja = wantJ && d < ndens ? buf + d * n2 : nullptr;
-          u.Ka = wantK ? buf + lenJ + d * n2 : nullptr;
-          update(u);
+    // J / K update with the block v of quartet (p, q), degeneracy included; withK only if wantK, false for a kJtile quartet
+    // (these exist for a single density only, never with interleaved planes)
+    auto digest = [&](size_t p, size_t q, const double* v, bool withK) {
+      const size_t I = ki[p], Jn = kj[p], Kn = ki[q], Ln = kj[q];
+      const size_t di = O.dim[I], dj = O.dim[Jn], dk = O.dim[Kn], dl = O.dim[Ln];
+      const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, ok = O.v[Kn].offset, ol = O.v[Ln].offset;
+      if (wantJ) rowJ[I] = 1, rowJ[Kn] = 1;  // J[ab] (rows of I), J[cd] (rows of K)
+      if (withK) rowK[I] = 1, rowK[Jn] = 1;  // K[a.], K[b.]
+      // updates go straight into the chunk buffer (rows of length n; the d loop runs along rows)
+      if (inter) {
+        UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, Dt.data(), wantJ ? buf : nullptr, wantK ? buf + lenJ : nullptr};
+        quartet_update_multi(u, ndens, ndk, st.tmp.data());
+        return;
+      }
+      const UpdateFn update = update_for(dk, dl);
+      UpdateArgs u{n, di, dj, dk, dl, oi, oj, ok, ol, v, nullptr, nullptr, nullptr};
+      for (size_t d = 0; d < ndk; ++d) {
+        u.D = Ds.data() + d * n2;
+        u.Ja = wantJ && d < ndens ? buf + d * n2 : nullptr;
+        u.Ka = withK ? buf + lenJ + d * n2 : nullptr;
+        update(u);
+      }
+    };
 ```
 
 and, per density plane, `quartet_update` (the $J$ half; the ket dims `dk`, `dl` are compile-time constants for 1, 3, 5 and 6 functions):
@@ -1942,11 +2022,25 @@ void quartet_update(const UpdateArgs& u) {
         Ja[ia * n + ib] += s;
 ```
 
-Each quartet block comes from `kernel::coulomb_4c` on pair data built once per call (`PairTable`). The innermost loop runs along rows of length $n$ of $D$ and of the accumulator, so loads and stores are contiguous. The $K$ part (lines 52–72) does the same with the four cross terms. `update_for` picks an instantiation with fixed ket dims (s, p, spherical and cartesian d; any other dims take the run-time form `quartet_update<0, 0>`): with run-time trip counts the loops of one to six iterations were dominated by loop overhead and mispredicted loop exits. All instantiations perform the same operations in the same order, so the results are bit-identical to the run-time form (`docs/benchmarks.md`, 2026-12-10). With `ExecOptions::nonsymmetric_k` the antisymmetric parts $D^a = (D - D^T)/2$ are appended as $n_d$ further densities that only the $K$ part sees (`ndk` $= 2 n_d$), and the result is $K = 	frac18(K^{\mathrm{acc}}[D^s] + K^{\mathrm{acc}}[D^s]^T) + 	frac18(K^{\mathrm{acc}}[D^a] - K^{\mathrm{acc}}[D^a]^T)$: the four mirror images of a quartet contribute $K^{\mathrm{acc}}[D^T]^T$, which is $+K^{\mathrm{acc}}[D^s]^T$ for the symmetric and $-K^{\mathrm{acc}}[D^a]^T$ for the antisymmetric part.
+Each quartet block comes from `kernel::coulomb_4c_tile` (ket batches, below) or `kernel::coulomb_4c`, on pair data built once per call (`PairTable`). The innermost loop runs along rows of length $n$ of $D$ and of the accumulator, so loads and stores are contiguous. The $K$ part (lines 52–72) does the same with the four cross terms. `update_for` picks an instantiation with fixed ket dims (s, p, spherical and cartesian d; any other dims take the run-time form `quartet_update<0, 0>`): with run-time trip counts the loops of one to six iterations were dominated by loop overhead and mispredicted loop exits. All instantiations perform the same operations in the same order, so the results are bit-identical to the run-time form (`docs/benchmarks.md`, 2026-12-10). With `ExecOptions::nonsymmetric_k` the antisymmetric parts $D^a = (D - D^T)/2$ are appended as $n_d$ further densities that only the $K$ part sees (`ndk` $= 2 n_d$), and the result is $K = 	frac18(K^{\mathrm{acc}}[D^s] + K^{\mathrm{acc}}[D^s]^T) + 	frac18(K^{\mathrm{acc}}[D^a] - K^{\mathrm{acc}}[D^a]^T)$: the four mirror images of a quartet contribute $K^{\mathrm{acc}}[D^T]^T$, which is $+K^{\mathrm{acc}}[D^s]^T$ for the symmetric and $-K^{\mathrm{acc}}[D^a]^T$ for the antisymmetric part.
 
 **Quartet loop and chunking.** The kept pairs (section 5.2) are in natural order; quartets are numbered linearly $L = p(p+1)/2 + q$, $q \le p$. The number of chunks is $\mathrm{clamp}(N_Q/64, 1, 512)$; chunk boundaries are placed where the accumulated quartet cost reaches total$/n_{\mathrm{chunk}}$ (cost $w_p w_q$, $\times 0.01$ for screened quartets). The boundaries do not depend on $n_t$. Inside a chunk, quartets are visited in tiles of `kTile` = 32 ket pairs: for each tile all bra rows of the chunk pass over it, so the ket pair data stay in cache. The tiles are grouped in blocks of `kJBlock` = 256 ket pairs; after the full-path quartets of a block come its J-engine quartets (below). The order depends only on the chunk. In the cost model a J-engine quartet counts $0.25\,w_p w_q$ (a `shortcut:` estimate; it moves only chunk boundaries).
 
-**J-engine (W52 Q27, 2026-12-25).** A quartet that only $J$ needs (section 5.2) does not form its AO block. With the McMurchie-Davidson pair expansion $\phi_a\phi_b = \sum_{k,h} E^{ab}_{k,h}\,\Lambda_h(P_k)$ (contraction and cart-to-sph folded into $E$, `ShellPairData`), the Hermite density of a pair is $\tilde D^{ab}_{k,h} = \sum_{r} E^{ab}_{k,h,r} D^s_r$ ($r$ the rows of the pair block; `hermite_density`, built once per call for every kept pair: $8 n_d \sum_p n^{\mathrm{prim}}_p n^{\mathrm{herm}}_p$ bytes). With $G_{kl}[h][h'] = \frac{2\pi^{5/2}}{p_k q_l\sqrt{p_k+q_l}}(-1)^{|h'|}R_{h+h'}(\alpha_{kl}, P_k - Q_l)$, the formula of `coulomb_4c`,
+**Ket batches (W53 M1, 2026-12-29).** A def2 quartet has only about 7 primitive quartets, too few to fill the SIMD lanes of the Boys function, the $R$ recursion and the lane set-up, and with one kernel call per quartet the fixed cost of a call is a large part of the time. For a bra pair and kets with $L \le 3$ each ($L \le 2$ until W53 M1b; spherical, segmented, at most 128 primitive pairs: `coulomb_4c_tile_takes`) `build_jk` therefore collects the full-path kets of one bra row in one ket tile (at most 32) and calls `kernel::coulomb_4c_tile` once per ket $L$. Its lanes $s = (j, l)$ are the primitive pairs of all kets $j$. For each bra primitive $k$ it forms $\tilde R_{n}[k, s]$, the $R$ tables with the prefactor and the degeneracy $f$ folded into the seeds, and contracts the bra side first, vectorised over $s$:
+
+$$ W_r[h'][s] = \sum_k \sum_{h \in \mathrm{nz}(r)} E^{ab}_{k,h,r}\,\tilde R_{h+h'}[k, s], \qquad f\,(ab|cd_j)_{r c} = \sum_{l,h'} (-1)^{|h'|}\, W_r[h'][(j,l)]\, E^{cd_j}_{l,h',c}. $$
+
+$\mathrm{nz}(r)$ are the Hermite components which the product of the two harmonics of row $r$ can have (a compile-time table; on average 3.7 of 10 for a $pp$ pair); the other elements of $E^{ab}$ are structural zeros. The kernel applies no primitive-quartet screening (the $10^{-18}$ test of `coulomb_4c` would only mask lanes). The lane arithmetic does not depend on the neighbouring lanes and the second sum runs over one ket's lanes, so a block has the same bits whatever other kets are in the call (`tests/unit/test_coulomb_4c_tile.cpp`): chunk cuts through a row change nothing. The blocks of a row are buffered (32 × 232 doubles per thread, from the arena) and digested together with the row's other quartets in ket order. The screening decisions are untouched; $J$ and $K$ differ from the unbatched build by rounding.
+
+Classes with $L_{ab} = 3$ or $L_{cd} = 3$ use the same two steps with run-time Hermite counts (`coulomb_4c_tile_l3.cpp`; fully unrolled, their code would dominate the build time): 2 × 4-vector register tiles over $(h', s)$ and the non-zeros of a row, and the rows of $W$ packed as closely as the lanes in use allow. `StoredJK::create` and `create_streaming` fill their blocks with the same calls (`compute_row` in `stored_jk.cpp`), at most 32 kets each, through a buffer, because the kernel writes up to three doubles behind a block and the neighbour may belong to another thread.
+
+**Ket batches of the gradient (W53 M1b, 2026-12-29).** `coulomb_4c_gradient` queues its quartets in the same way for pairs with $L \le 2$ and calls `kernel::coulomb_4c_tile_grad`. With the weights of a ket contracted with its $E^{cd}$ beforehand, $G_r[h', s]$, the energy-like sum of one ket is $S = \sum_{r,h,h'} E^{ab}_{r h}\,\tilde R_{h+h'}\,G_r[h']$. One pass over the lanes forms three partial contractions, from which all centre derivatives follow with $\mathbf P$ and $\mathbf A - \mathbf B$ (bra) and $\mathbf Q$ and $\mathbf C - \mathbf D$ (ket) as independent variables:
+
+$$ \mathbf F_A = \frac{a}{p}\,\frac{\partial S}{\partial \mathbf P} + \frac{\partial E^{ab}}{\partial(\mathbf A-\mathbf B)}\cdot V, \qquad \mathbf F_C = -\frac{c}{q}\,\frac{\partial S}{\partial \mathbf P} + \frac{\partial E^{cd}}{\partial(\mathbf C-\mathbf D)}\cdot I, $$
+
+where $V = \tilde R G$ and $I = E^{ab} \tilde R$, $\mathbf F_B = \partial S/\partial\mathbf P - \mathbf F_A$ and $\mathbf F_D = -(\mathbf F_A + \mathbf F_B + \mathbf F_C)$. The screening tests are those of the unbatched gradient, and a ket's result does not depend on the other kets of the call, so the gradient has the same bits for every thread count. Quartets with a pair of $L \ge 3$ still go one by one through `contract_coulomb_4c_deriv`.
+
+**J-engine (W52 Q27, 2026-12-25).** A quartet that only $J$ needs (section 5.2) and that the ket batches do not take does not form its AO block. With the McMurchie-Davidson pair expansion $\phi_a\phi_b = \sum_{k,h} E^{ab}_{k,h}\,\Lambda_h(P_k)$ (contraction and cart-to-sph folded into $E$, `ShellPairData`), the Hermite density of a pair is $\tilde D^{ab}_{k,h} = \sum_{r} E^{ab}_{k,h,r} D^s_r$ ($r$ the rows of the pair block; `hermite_density`, built once per call for every kept pair: $8 n_d \sum_p n^{\mathrm{prim}}_p n^{\mathrm{herm}}_p$ bytes). With $G_{kl}[h][h'] = \frac{2\pi^{5/2}}{p_k q_l\sqrt{p_k+q_l}}(-1)^{|h'|}R_{h+h'}(\alpha_{kl}, P_k - Q_l)$, the formula of `coulomb_4c`,
 
 $$ (ab|cd)\,D^s_{cd}\ \text{summed over } cd = \sum_{k,h} E^{ab}_{k,h}\,V^{ab}_{k,h}, \qquad V^{ab}_{k,h} = \sum_{l,h'} G_{kl}[h][h']\,\tilde D^{cd}_{l,h'}, $$
 
@@ -1954,7 +2048,7 @@ and symmetrically $V^{cd}_{l,h'} = \sum_{k,h} G_{kl}[h][h']\,\tilde D^{ab}_{k,h}
 
 **Ordered fold and the memory cap (defect D8).** Every chunk has a buffer of $n_d n^2$ doubles per requested matrix, folded in chunk order by `SlicedFold` (`jk_direct.cpp`; the order of `OrderedFold`, section 6.3, see "Many densities" below). Before defect D8 was fixed, the number of buffers was unbounded (one per chunk in flight, up to 512). Now a chunk may start only when the chunk `window` places earlier has been folded:
 
-Source: `src/drivers/jk_direct.cpp` lines 510–515
+Source: `src/drivers/jk_direct.cpp` lines 525–530
 ```cpp
   // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
   // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
@@ -1964,7 +2058,7 @@ Source: `src/drivers/jk_direct.cpp` lines 510–515
   const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
 ```
 
-Source: `src/drivers/jk_direct.cpp` lines 669–677
+Source: `src/drivers/jk_direct.cpp` lines 722–730
 ```cpp
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
     // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);
@@ -2081,8 +2175,8 @@ function(bite_apply_options tgt)
 - **No `-ffast-math`** (comment above). No reassociation, so fixed summation orders (`dot4`, four partial sums in `hermite_density`, fixed horizontal sums in `jp_tile`) stay fixed.
 - **`BITE_AVX2`** (default `OFF`, `cmake/Avx2Option.cmake`, W52 q11): `ON` replaces `BITE_ARCH` `portable` by `x86-64-v3` through a normal variable (the cache keeps the user's value, so switching `OFF` again restores portable), keeps `v3` / `v4` / `native` and stops with `FATAL_ERROR` for other values; the dispatch copies are off because `BITE_AVX2_DISPATCH` needs `BITE_ARCH=portable`. Only when `ON`: `check_cxx_source_compiles` with the flags (`__AVX2__` and `__FMA__` must be defined) and `try_run` of `cmake/avx2_host_check.cpp` (built without AVX flags: cpuid leaf 1 / 7, xgetbv XCR0 bits 1 + 2) on the build machine (warning, `BITE_AVX2_STRICT=ON`: error, cross-compiling: skipped). `tests/avx2_option_matrix.cmake` (`unit.avx2_option_matrix`) configures the cases OFF / ON / ON + `x86-64` / `v2` / `v3` / `v4` / `native` / STRICT. The usage requirements of the exported target are unchanged (ISA flags are PRIVATE; the load-time guard reads `BITE_ARCH_KIND` from `config.hpp`).
 - **`BITE_ARCH`**: `portable` (no `-march`), `x86-64-v2`, `x86-64-v3` (AVX2 + FMA, opt-in), `x86-64-v4` or `native`; `portable` is the default on every platform since issue #52 (a hard `-march` would override a parent project's ISA choice). A library compiled for any extension of the table `src/core/cpu_isa_table.txt` (SSE3 ... SSE4.2, POPCNT, CX16, SAHF, AVX, AVX2, FMA, BMI, F16C, LZCNT, MOVBE, XSAVE, AVX-512 F/CD/BW/DQ/VL/IFMA/VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ/BF16/FP16, GFNI, VAES, VPCLMULQDQ, AES, PCLMUL, ADX, SHA, RDRND, RDSEED, SSE4A, AMX, ...; from `BITE_ARCH`, a parent's `-march=...` or `-mavx2`) is checked when it is loaded. The table is the single source: one row per extension with the compiler macro, the CPUID leaf / sub-leaf / register / bit and the XCR0 state it needs (none, ymm, opmask + zmm, AMX tile). `cmake/CpuIsa.cmake` generates `core/cpu_isa_detect.inc` (the CPUID tests, used by `cpu_guard.cpp`) and `core/cpu_isa_compiled.inc` (`#if defined(<macro>)` per row, used by `cpu_features.cpp`, so the mask is that of the real build flags, data only); extensions the compiler defines but never emits for ordinary code (SGX, PCONFIG, RTM, PKU, CET, Key Locker, ...) are `ignore` rows with a reason. `unit.cpu_isa_table` (`tests/cpu_isa_table.cmake`) asks the compiler for `-march=X -dM -E` of 16 values plus `native` (x86-64, v2/v3/v4, haswell ... znver4, sapphirerapids, alderlake) and fails when it defines an ISA macro that is not in the table (a new `-march`, a newer compiler or a new build host), when the generated mask differs from the macros read through the table, or when the mask of x86-64, v2, v3, v4 is not exactly the expected set. `core/cpu_guard.cpp` has a `constructor(101)` (`.CRT$XCAA` with MSVC) that reads CPUID and XCR0 (`<cpuid.h>` / `<intrin.h>`, plain C, no `std::string`) and, if an extension or the OS state for it is missing, writes ONE line to stderr (`bite: this CPU or OS lacks <names>, which this build of BITE (BITE_ARCH=<arch>, and the compiler flags of the project that built it) was compiled for. Rebuild ...`) and calls `abort()`. CMake compiles that file with `-mno-sse3 -mno-avx ... -mno-avx512f` after the parent's flags (`/arch:SSE2` for cl.exe), `unit.cpu_guard_isa` disassembles its object and fails on any VEX/EVEX/BMI/LZCNT/MOVBE/POPCNT/CRC32 instruction, and `basis.cpp`, `basis_io.cpp`, `ecp.cpp`, `engine.cpp`, `deriv_engine.cpp`, `version.cpp`, `capi.cpp` carry an anchor symbol that makes a static link pull the guard in. The test hook (`BITE_CPU_GUARD_TEST_HIDE=AVX2,FMA` makes the guard behave as if those were required and missing) is compiled only into a second copy of the guard, `generated/core/cpu_guard_hook.cpp` (defines `BITE_CPU_GUARD_TEST_HOOK`, includes `cpu_guard.cpp`), that is linked into the unit-test executable alone: libbite, an installed library and any consumer never contain the string, so no environment of an end user can enable it. A per-call check could not cover free functions such as `parse_gaussian94`, whose AVX2 code runs on entry. With AVX the SIMD width is 4 doubles, with SSE2 or NEON 2, else 1 (`simd.hpp`); AVX-512 is not used unless the width is forced, except for the `StoredJK::contract` row kernels: on x86-64 with clang or GCC they also exist as an x86-64-v4 clone (256-bit vectors), chosen at run time by CPUID, with the same operations and results (`BITE_AVX512_DISPATCH`, default `ON`).
-- **`BITE_ARCH`**: `portable` (no `-march`), `x86-64-v3` (AVX2 + FMA, opt-in) or `native`; `portable` is the default on every platform since issue #52 (a hard `-march` would override a parent project's ISA choice). A library compiled for AVX/AVX2/FMA/BMI/F16C/LZCNT/MOVBE/AVX-512 (from `x86-64-v3`, `native` or a parent's flags; mask from the compiler macros in `core/cpu_features.cpp`, data only) is checked when it is loaded: `core/cpu_guard.cpp` has a `constructor(101)` (`.CRT$XCT` with MSVC) that reads CPUID and XCR0 (`<cpuid.h>` / `<intrin.h>`, plain C, no `std::string`) and, if a feature or the OS state for it (ymm, zmm/opmask) is missing, writes one line to stderr and calls `abort()`. CMake compiles that file with `-mno-avx -mno-avx2 ... -mno-avx512f` after the parent's flags (`/arch:SSE2` for cl.exe), `unit.cpu_guard_isa` disassembles its object and fails on any VEX/EVEX/BMI/LZCNT/MOVBE instruction, and `basis.cpp`, `basis_io.cpp`, `ecp.cpp`, `engine.cpp`, `deriv_engine.cpp`, `version.cpp`, `capi.cpp` carry an anchor symbol that makes a static link pull the guard in. A per-call check could not cover free functions such as `parse_gaussian94`, whose AVX2 code runs on entry. With AVX the SIMD width is 4 doubles, with SSE2 or NEON 2, else 1 (`simd.hpp`); AVX-512 is not used unless the width is forced, except for the `StoredJK::contract` row kernels: on x86-64 with clang or GCC they also exist as an x86-64-v4 clone (256-bit vectors), chosen at run time by CPUID, with the same operations and results (`BITE_AVX512_DISPATCH`, default `ON`).
   Since W52 Q2 five more sources have copies: `integrals/ecp_kernel` (the semi-local ECP kernel), `md/hermite_point_batch` (the R tables of the point potentials), `drivers/point_potential` and `drivers/stored_jk`, and `drivers/linalg` in builds with `BITE_BLAS=NONE` only (the built-in Cholesky, triangular, gemm and eigen code; with a BLAS the time is in the BLAS and the `BITE_LA_*` macros of `linalg.hpp` are empty). Not copied: `jk_direct` (portable + dispatch within 1 % of x86-64-v3 on build_jk) and `ao_values`. Two rules make driver sources copyable. (1) Pre-include: `BITE_AVX2_PRE_<stem>` in CMakeLists.txt lists internal headers that the wrapper includes before the target region, so their inline functions and class members (`StoredJK::Impl`, `PointPotentialPlan::Impl`, `Scratch`, `ThreadState`, the parallel helpers) stay baseline code shared by both copies; the two `Impl` structs moved into `stored_jk_impl.hpp` / `point_potential_impl.hpp` for that. (2) Selective copy: the public members, planning, file I/O and test hooks of these drivers are compiled in the baseline only (`#if !defined(BITE_ISA_AVX2_TU)`) and call the hot internals through entry functions in `drv::sjk` / `drv::pp` (inside `BITE_ISA_BEGIN/END`), so there is one public symbol per function; globals the hooks set (`g_chunk_doubles`, `g_block_tests`, `g_block_stats`, `la::detail::g_avx512_products`) are declared `extern` and defined in the baseline. A `target("arch=x86-64-v4")` on a function inside the region wins over the pragma, so the AVX-512 clones of `StoredJK` and of the no-BLAS products (i41b) exist in the AVX2 copies too and fuse like those of an x86-64-v3 build (the baseline's clones have no FMA in their source); `set_avx512_products` switches the clone of whichever copy runs. Per-thread caches whose layout depends on the vector width remember the copy that filled them: the ECP angular tables (`Scratch::ang_copy`) are cleared when `isa::set_mode` switches copies within a process (without that the AVX2 copy read the baseline's 2-wide padded tables and its radial quadrature did not converge). OpenMP in a copied source (W52 q29, review XREV_W8 F1): clang outlines a `#pragma omp parallel` region into a function of its own, and that function does not get the `target("avx2,fma")` of the wrapper's pragma region, so code written directly in the region is baseline code inside the AVX2 copy, and a 256-bit `sd::vd` passed or returned there is a compile error (the default clang Linux build, portable + `BITE_BLAS=NONE` + OpenMP, did not compile after Q15). A parallel region in a copied source therefore only calls a lambda defined in the source (the blocked eigh's team in `sytrd_blocked`); the `drv::parallel_*` helpers do the same. `tests/isa_dispatch_objs.sh` fails on an SSE (non-VEX) instruction in an outlined region of a copy, and on a global `avx2::` function of a copy that no object references, i.e. a copy whose baseline does not start with `BITE_ISA_TRY_AVX2` (XREV_W8 F2: the #51 kernels `contract_deriv_pair_rows` and `coulomb_3c_deriv_ket_contracted` were defined inside `BITE_ISA_BEGIN/END` but declared outside, so portable builds always ran their SSE2 code).
+  Since W52 Q43 the fused small-class steps of the four-centre kernel (`small_step`, `small_step_s1`, W52 Q31) are explicitly instantiated in `integrals/coulomb_4c_small_x0.cpp` ... `_x3.cpp`, one source per outer pair L, each with its own copy (definitions in `coulomb_4c_small.hpp`, declared between `BITE_ISA_BEGIN/END`), instead of implicitly in `coulomb_4c.cpp`, whose object (and copy) took five to six times as long to compile as before Q31 (clang), 15 to 30 times with GCC. The machine code is the same instruction for instruction; the grouping by the outer pair's L is what keeps it so (clang's optimisation of a function depends on the other users of shared helpers in its module: a split by the inner pair's L, or of the LX = 3 group, changes register assignments).
 - **OpenMP runtime** (`BITE_OPENMP`): `IOMP` (Intel runtime from the project environment; default on Windows), `SYSTEM` (the compiler's own; default on Linux), `LLVM`, or `OFF` (default on macOS; drivers run serially and ignore `nthreads`). One interface target carries the single runtime to link. MKL uses `intel_thread` threading with IOMP and the sequential variant with `LLVM` or `OFF`, to keep a single OpenMP runtime in the process. GCC has no `-fopenmp=<runtime>`: with `IOMP` it compiles with `-fopenmp` and links only libiomp5, which provides the `GOMP_*` entry points.
 - **Aliasing.** Hot loops keep bounds in locals and use `__restrict` because clang-cl compiles with `-fno-strict-aliasing` (comments in `coulomb_3c_batch.cpp` and other kernels).
 

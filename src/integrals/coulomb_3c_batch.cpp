@@ -476,6 +476,37 @@ LaneTables lane_tables(const ShellPairData& ab, const AuxChunk& ch, int lc, doub
   return LaneTables{Rs, ldrs, qp, S, so, PCx, PCy, PCz};
 }
 
+// Bounds for a probe (Workspace::note). The batches are filled greedily up to a budget of lanes, so their sizes depend on
+// the primitives of the bra pair, on the screening and on the order of the shells: the probe's pair (the most
+// primitives) need not have the largest batch. GroupTotals: the batchable shells of one l of a call; ChunkBound: over
+// every batch of such shells and every bra pair of at most ab.nprim primitives.
+struct GroupTotals {
+  std::size_t n = 0, S = 0, K = 0;  // shells, primitives in all, most primitives of a shell
+  int nj = 1;
+  void add(std::size_t k, int j) noexcept {
+    ++n;
+    S += k;
+    K = std::max(K, k);
+    nj = std::max(nj, j);
+  }
+};
+struct ChunkBound {
+  std::size_t nI, S;    // shells, primitives of a batch
+  std::size_t doubles;  // gather_chunk / view_chunk and lane_tables
+};
+ChunkBound chunk_bound(const ShellPairData& ab, int lc, const GroupTotals& g, std::size_t budget, std::size_t max_lanes,
+                       bool reduce) {
+  const std::size_t npp = sz(ab.nprim), nh0 = sz(md::nherm(ab.L + lc)), cap = std::min(budget / nh0, max_lanes);
+  ChunkBound b;
+  b.S = std::min(g.S, std::max(g.K, cap));
+  b.nI = std::min(g.n, b.S);
+  const std::size_t lanes = std::min(npp * g.S, std::max(npp * g.K, cap)), ldr = r8(lanes + 7);
+  b.doubles = r8(b.nI / 2 + 1) + r8(5 * r8(b.S) + 2 * r8(b.nI)) + 5 * (ldr + 8) + nh0 * ldr +
+              r8(std::max(md::hermite_r_batch_scratch_size(ab.L + lc), md::hermite_r_batch_scaled_sorted_scratch(ab.L + lc, lanes))) +
+              (reduce && g.K > 1 ? nh0 * r8(lanes) : 0) + (g.nj > 1 ? r8(sz(g.nj) * b.nI) : 0);
+  return b;
+}
+
 void run_chunk(const ChunkCtx& cx, int lc, const int* shells, int nI, Workspace& ws) {
   const ShellPairData& ab = *cx.ab;
   const ShellPairData& c0 = *cx.cs[shells[0]];
@@ -1410,6 +1441,23 @@ void jpot_chunk(const JCtx& cx, int lc, const int* shells, int nI, Workspace& ws
   }
 }
 
+// A probe: the bound over the batches of for_jchunks (list[0..m), sorted by l) and what jdens_chunk, jpot_chunk and their
+// Hobson forms allocate for one.
+void note_jchunks(const ShellPairData& ab, const JAuxView& v, const int* list, int m, Workspace& ws) {
+  for (int i = 0; i < m;) {
+    const int lc = v.l[list[i]];
+    GroupTotals g;
+    for (; i < m && v.l[list[i]] == lc; ++i) g.add(sz(v.so[list[i] + 1] - v.so[list[i]]), v.cs[list[i]]->nj);
+    const ChunkBound b = chunk_bound(ab, lc, g, kJRBudget, kJMaxLanes, false);
+    std::size_t n = sz(plan3(ab.ang, lc, ab.L).ngroups) * r8(b.S) + r8(b.nI);
+    if (hobson_ok(ab.L, lc) && ab.ang == Angular::Spherical)
+      if (const PlanH* P = planh(lc, ab.L))
+        n = std::max(n, sz(P->na) * r8(b.S) + r8(b.nI) + r8(sz(ab.nprim) * sz(P->nt)) +
+                            8 * (sz(P->nw) + sz(P->nx) + sz(P->nb) + 3 * sz(lc + 1)));
+    ws.note(b.doubles + n);
+  }
+}
+
 // Groups the batched shells sel[0..n) of a view by angular momentum (stable; a selection already sorted by
 // l, as the drivers pass it, needs no reordering) and runs fn(lc, shells, nI) per chunk (shells: view
 // indices); the others go to other(t) first, in selection order. Chunk size: R table and lane budgets.
@@ -1444,6 +1492,7 @@ void for_jchunks(const ShellPairData& ab, const JAuxView& v, const std::uint32_t
   }
   const int npp = ab.nprim;
   const int* __restrict so = v.so;
+  if (ws.tracking()) [[unlikely]] note_jchunks(ab, v, list, m, ws);
   int i = 0;
   while (i < m) {
     const int lc = lv[list[i]];
@@ -1641,6 +1690,14 @@ void coulomb_3c(const ShellPairData& ab, std::span<const ShellPairData* const> c
     const int nf = cs[sz(list[start[lc]])]->nfa;
     // chunk size: R tables (nh0 x lanes) and W (npp*nhb x nf*nI) within soft budgets
     constexpr std::size_t kRBudget = 24576, kWBudget = 32768;
+    if (ws.tracking()) [[unlikely]] {
+      GroupTotals g;
+      for (int t = start[lc]; t < start[lc + 1]; ++t) g.add(sz(cs[sz(list[t])]->nprim), cs[sz(list[t])]->nj);
+      const ChunkBound b = chunk_bound(ab, lc, g, kRBudget, 512, true);
+      const std::size_t kh = sz(npp) * sz(nhb);  // W (its rows padded to 4) and C of run_chunk
+      ws.note(b.doubles + r8(std::min(kh * sz(nf) * b.nI, std::max(kWBudget, kh * sz(nf))) + 3 * kh) +
+              r8(sz(nrows) * (sz(nf) * b.nI + 3)) + 8);
+    }
     int i = start[lc];
     const int e = start[lc + 1];
     while (i < e) {

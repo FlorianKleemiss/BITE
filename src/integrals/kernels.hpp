@@ -26,6 +26,7 @@
 // the Coulomb / three-centre kernels live in other translation units and use md/hermite.hpp.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -36,6 +37,8 @@
 #include "integrals/overlap_pair.hpp"
 #include "integrals/pair_data.hpp"
 #include "integrals/workspace.hpp"
+#include "md/hermite_batch.hpp"
+#include "md/hermite_scaled_batch.hpp"
 
 namespace bite::kernel {
 
@@ -231,6 +234,37 @@ BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
 void coulomb_4c_jengine(const ShellPairData& ab, std::span<const JEngineKet> kets, double omega, Workspace& ws,
                         std::size_t nd, const double* Dab, std::size_t ldab, double* Vab,
                         double threshold = kQuartetThreshold);
+BITE_ISA_END
+
+/// (ab|cd_j) for one bra pair and a list of ket pairs of the same L (integrals/coulomb_4c_tile.cpp): the blocks of
+/// coulomb_4c times TileKet::scale, equal up to rounding, but with the SIMD lanes over the primitive pairs of all kets.
+/// Spherical, segmented pairs with L <= kTileMaxL and at most kTileLanes primitive pairs only (coulomb_4c_tile_takes).
+/// No primitive-quartet screening. A block does not depend on the other kets of the list. Workspace: fixed per
+/// (la + lb, nrows_ab, L_cd), independent of the length of the list (coulomb_4c_tile_workspace). Exported from the
+/// shared library like the other kernels: the unit test and the bench call it.
+struct TileKet {
+  const ShellPairData* cd;  ///< two-centre pair data
+  double* out;              ///< [nrows_ab][nrows_cd]; needs 3 doubles of slack behind the block (overwritten)
+  double scale;             ///< factor of the block (exact for powers of two)
+};
+inline constexpr int kTileMaxL = 3;
+inline constexpr int kTileLanes = 128;
+inline bool coulomb_4c_tile_takes(const ShellPairData& d) noexcept {
+  return d.L <= kTileMaxL && !d.one_centre && d.ncontr_a == 1 && d.ncontr_b == 1 && d.ang == Angular::Spherical &&
+         d.nprim <= kTileLanes;
+}
+/// Doubles coulomb_4c_tile takes from the workspace for a bra pair of (la, lb) and kets of L_cd: ten rows of lanes, the R
+/// table, its scratch and the half-contracted integrals. Also used by bite::workspace_bytes.
+constexpr std::size_t coulomb_4c_tile_workspace(int la, int lb, int L_cd) noexcept {
+  constexpr std::size_t lanes = kTileLanes, ld = lanes + 8;  // ld not a power of two: rows off one L1 set
+  const int L = la + lb + L_cd;
+  const std::size_t nrows = static_cast<std::size_t>((2 * la + 1) * (2 * lb + 1));
+  const std::size_t scr = std::max(md::hermite_r_batch_scratch_size(L), md::hermite_r_batch_scaled_scratch(L, lanes));
+  return 10 * lanes + static_cast<std::size_t>(md::nherm(L)) * ld + ((scr + 7) & ~std::size_t{7}) +
+         nrows * static_cast<std::size_t>(md::nherm(L_cd)) * ld;
+}
+BITE_ISA_BEGIN  // AVX2 copies in the inline namespace avx2 (core/isa.hpp)
+void coulomb_4c_tile(const ShellPairData& ab, std::span<const TileKet> kets, double omega, Workspace& ws);
 BITE_ISA_END
 
 /// Number of multipole components of a given order: (order+1)(order+2)/2.

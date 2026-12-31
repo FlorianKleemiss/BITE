@@ -175,13 +175,19 @@ void lowrank_fused(const Basis& orb, const Basis& aux, const double* A, const do
       cost[i] = ci * s;
     }
   }
+  std::vector<double> xmax(static_cast<size_t>(natom), 0.0);  // largest auxiliary exponent per atom
+  for (size_t k = 0; k < nx; ++k) {
+    double& m = xmax[static_cast<size_t>(vx[k].atom)];
+    m = std::max(m, detail::max_exponent(vx[k]));
+  }
   drv::HessianAccumulator acc(natom, cost);
   if (acc.nchunk() > 0 && nx > 0) {
-    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t ck, drv::ThreadState& st) {
+    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t t, drv::ThreadState& st) {
+      const size_t ck = acc.chunk(t);  // largest estimated chunk first (hessian_accum.hpp)
       double* slot = acc.slot(ck);
       std::vector<double> wsum, wt;
       std::vector<size_t> act;
-      std::vector<kernel::ContractedHessBra> cbs;
+      std::vector<kernel::ContractedHessBra> cbs, cbs_b;
       std::vector<const double*> cv;
       for (size_t i = acc.begin(ck); i < acc.end(ck); ++i) {
         const ShellView& sa = vo[i];
@@ -202,18 +208,37 @@ void lowrank_fused(const Basis& orb, const Basis& aux, const double* A, const do
           kernel::Workspace::Scope scope(st.pair_ws);
           const kernel::ShellPairData base =
               kernel::make_shell_pair_data(sa, sb, ang, st.pair_ws, kernel::kPairThreshold, false);
+          // a, c on atom A and b elsewhere needs d^2 / dB^2 (kLoneBExponent)
+          const bool tight = A_ != B_ && std::max(detail::max_exponent(sa), xmax[static_cast<size_t>(A_)]) > detail::kLoneBExponent;
           cbs.resize(act.size());
+          cbs_b.resize(act.size());
           cv.resize(act.size());
-          for (size_t u = 0; u < act.size(); ++u)
-            cbs[u] = kernel::contract_hess_bra(base, sa, sb, st.w.data() + act[u] * nr, st.pair_ws);
+          for (size_t u = 0; u < act.size(); ++u) {
+            cbs[u] = kernel::contract_hess_bra(base, sa, sb, st.w.data() + act[u] * nr, st.pair_ws, tight);
+            cbs_b[u] = cbs[u];
+            cbs_b[u].DEAA = cbs[u].DEBB;
+          }
           for (size_t k = 0; k < nx; ++k) {
             const int C = vx[k].atom;
             if (A_ == B_ && B_ == C) continue;  // all centres on one atom: zero by translational invariance
             if (tau > 0.0 && triple_bound(q, wsum, k) < tau) continue;
             for (size_t u = 0; u < act.size(); ++u) cv[u] = Ct + act[u] * m + vx[k].offset;
             double aa[6] = {0, 0, 0, 0, 0, 0}, ac[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, cc6[6] = {0, 0, 0, 0, 0, 0};
-            kernel::coulomb_3c_hess_contracted_multi(cbs.data(), static_cast<int>(act.size()), one[k], cv.data(),
+            const bool lone_b = tight && C == A_;
+            kernel::coulomb_3c_hess_contracted_multi((lone_b ? cbs_b : cbs).data(), static_cast<int>(act.size()), one[k], cv.data(),
                                                      opt.omega, st.ws, aa, ac, cc6);
+            if (A_ == B_) {  // two atoms: the lone centre's own block (detail::add_two_atoms)
+              detail::add_two_atoms(acc, slot, C, A_, cc6);
+              continue;
+            }
+            if (B_ == C) {
+              detail::add_two_atoms(acc, slot, A_, B_, aa);
+              continue;
+            }
+            if (lone_b) {  // aa is d^2 / dB^2
+              detail::add_two_atoms(acc, slot, B_, A_, aa);
+              continue;
+            }
             const double AA[9] = {aa[0], aa[1], aa[2], aa[1], aa[3], aa[4], aa[2], aa[4], aa[5]};
             const double CC[9] = {cc6[0], cc6[1], cc6[2], cc6[1], cc6[3], cc6[4], cc6[2], cc6[4], cc6[5]};
             double AB[9], BC[9], BB[9];

@@ -424,6 +424,23 @@ void contract_coulomb_4c_hess(const ShellPairData& ab, const ShellPairData& cd, 
   const size_t nscr = r8(std::max(md::hermite_r_batch_scratch_size(Lmax), md::hermite_r_batch_scaled_scratch(Lmax, maxl)));
   const size_t nW = r8(sz(ncd) * sz((nab + 3) & ~3)) + r8(sz(nab) * sz((ncd + 3) & ~3));
   const size_t nRT = any_swap ? sz(nR) * ldrT : 0;
+  if (ws.tracking()) [[unlikely]] {
+    // a probe: bound over at most nP and nQ primitives (fewer change the roles and the batches), term by term as above
+    const size_t P = sz(nP), Q = sz(nQ), Qp = (Q + 3) & ~size_t{3}, budget = std::max<size_t>(1, kRBudget / sz(nR));
+    const size_t kbm = std::min(P, budget), lm = std::min(kbm * Qp, std::max(Qp, budget));
+    size_t n = nA + nW + (5 + sz(nR)) * r8(lm) + sz(nR) * r8(lm + 3 * Q) + 8 +
+               r8(std::max(md::hermite_r_batch_scratch_size(Lmax), md::hermite_r_batch_scaled_scratch(Lmax, lm)));
+    size_t row = 1;
+    for (int b = 0; b < nblk; ++b) {
+      const Hess4cBlock& k = blk[b];
+      const size_t hB = sz(k.bra->nherm), hK = sz(k.ket->nherm);
+      const size_t ji = sz(k.nk) * sz(nab), jii = sz(k.nb) * sz(ncd), jip = (ji + 3) & ~size_t{3}, jiip = (jii + 3) & ~size_t{3};
+      n += std::max(r8(hK * jip * Qp) + r8(kbm * hB * jip),                                  // X = bra
+                    r8(hB * jiip * (((P + 3) & ~size_t{3}) + 4)) + r8(Q * hK * jiip));       // X = ket
+      row = std::max({row, ji, jii});
+    }
+    ws.note(n + r8(row));
+  }
   double* base = ws.alloc(nF + nG + nA + nW + 5 * ldr + sz(nR) * ldr + nRT + nscr + r8(sz(maxrow)) + 8);
   double* cur = base;
   for (Side& s : sd) {

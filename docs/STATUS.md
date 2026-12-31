@@ -572,6 +572,9 @@ the libcint reference were on, and an MKL found by BITE was not visible where th
 - build_jk J + K, benzene def2-SVP, 8 threads, interleaved, n = 12, loaded workstation: D2h / none 0.310
   [95 % 0.290, 0.333], D6h / none 0.137 [0.129, 0.146]. No symmetry (alanine def2-SVP) against e19d112, n = 20:
   0.965 [0.925, 1.006], no difference.
+- Merged with W53 (2026-12-31): the orbit weight is in the scale of the ket batches; `StoredPrecision::Mixed` bounds the
+  weighted block (`Q_P Q_Q |O(P)| <= 2^24 tau`), so fewer blocks are floats than without a symmetry. The timings above are
+  from before that merge.
 
 ## Conventions fixed
 - Kernels integrate unnormalised cartesian primitives × internal coefficient; cart→sph matrix maps

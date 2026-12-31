@@ -46,8 +46,8 @@ void two_index(const ShellView& a, const ShellView& b, int ncomp, bool invariant
 
 }  // namespace
 
-// d/dA directly by Gauss-Hermite quadrature of the differentiated 1-D factors (one pass, no l+-1 shells),
-// d/dB = -d/dA (translational invariance)
+// d/dA directly by Gauss-Hermite quadrature of the differentiated 1-D factors (one pass, no l+-1 shells; the
+// derivative on the more diffuse function of each primitive pair), d/dB = -d/dA (translational invariance)
 void overlap_deriv(const ShellView& a, const ShellView& b, Angular ang, Workspace& ws, double* out) {
   if (a.l > deriv_max_l || b.l > deriv_max_l || a.l < 0 || b.l < 0)
     throw std::invalid_argument("bite::kernel::overlap_deriv: shell l outside [0, deriv_max_l]");
@@ -78,10 +78,15 @@ void multipole_hess(const ShellView& a, const ShellView& b, const double origin[
   one_body_gh(6, a, b, origin, order, ang, ws, out);
 }
 
+// d/dA by Gauss-Hermite quadrature with the derivatives on the more diffuse function of each primitive pair
+// (one_body_gh.cpp, kind 7), d/dB = -d/dA. (Before W52 Q34: auxiliary l+-1 shells of the kinetic kernel, which
+// differentiate the tight function of a tight / diffuse pair: 3e-9 of the block, audit Q35 G1.)
 void kinetic_deriv(const ShellView& a, const ShellView& b, Angular ang, Workspace& ws, double* out) {
-  two_index(a, b, 1, true, ang, ws, out, [&](const ShellView& x, const ShellView& y, double* o) {
-    kinetic(x, y, Angular::Cartesian, ws, o);
-  });
+  if (a.l > deriv_max_l || b.l > deriv_max_l || a.l < 0 || b.l < 0)
+    throw std::invalid_argument("bite::kernel::kinetic_deriv: shell l outside [0, deriv_max_l]");
+  one_body_gh(7, a, b, nullptr, 0, ang, ws, out);
+  const std::size_t n = 3 * static_cast<std::size_t>(block_dim(a, ang)) * static_cast<std::size_t>(block_dim(b, ang));
+  for (std::size_t e = 0; e < n; ++e) out[n + e] = -out[e];
 }
 
 void nuclear_deriv(const ShellView& a, const ShellView& b, std::span<const PointCharge> q, Angular ang,
@@ -127,10 +132,10 @@ void nuclear_deriv_all(const ShellView& a, const ShellView& b, std::span<const P
 
 void multipole_deriv(const ShellView& a, const ShellView& b, const double origin[3], int order, Angular ang,
                      Workspace& ws, double* out) {
+  if (a.l > deriv_max_l || b.l > deriv_max_l || a.l < 0 || b.l < 0)
+    throw std::invalid_argument("bite::kernel::multipole_deriv: shell l outside [0, deriv_max_l]");
   if (order < 0 || order > 4) throw std::invalid_argument("bite::kernel::multipole_deriv: order must be in [0, 4]");
-  two_index(a, b, multipole_ncomp(order), false, ang, ws, out, [&](const ShellView& x, const ShellView& y, double* o) {
-    multipole(x, y, origin, order, Angular::Cartesian, ws, o);
-  });
+  one_body_gh(8, a, b, origin, order, ang, ws, out);  // d/dA and d/dB directly, each on the diffuse side
 }
 
 // test-only reference (the Hermite-shift kernel lives in deriv_fast_coulomb.cpp)

@@ -154,7 +154,7 @@ bool run_case(const Options& o, const std::string& suite, const std::string& nam
     const double t0 = now_s();
     pass(sel, a);
     const double t1 = now_s();
-    detail::g_sink += a.value();
+    bench::detail::g_sink += a.value();
     return t1 - t0;
   };
 
@@ -229,7 +229,7 @@ bool run_case(const Options& o, const std::string& suite, const std::string& nam
     const double t0 = now_s();
     for (int i = 0; i < s.inner; ++i) pass(sel, a);
     const double t1 = now_s();
-    detail::g_sink += a.value();
+    bench::detail::g_sink += a.value();
     s.t.push_back((t1 - t0) / s.inner);
     s.accum += t1 - t0;
   };
@@ -240,9 +240,9 @@ bool run_case(const Options& o, const std::string& suite, const std::string& nam
   double extrap = static_cast<double>(all.size()) / static_cast<double>(sel.size());
   if (per_tuple) extrap = 1.0 / static_cast<double>(sel.size());
   res.gt_min = *std::min_element(sg.t.begin(), sg.t.end()) * extrap;
-  res.gt_med = detail::median(sg.t) * extrap;
+  res.gt_med = bench::detail::median(sg.t) * extrap;
   res.lc_min = *std::min_element(sl.t.begin(), sl.t.end()) * extrap;
-  res.lc_med = detail::median(sl.t) * extrap;
+  res.lc_med = bench::detail::median(sl.t) * extrap;
   res.ratio = res.gt_min / res.lc_min;
   if (per_tuple) {
     res.n_integrals /= static_cast<double>(all.size());
