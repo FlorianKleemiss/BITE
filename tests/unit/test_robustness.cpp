@@ -95,13 +95,20 @@ Watchdog& wd() {
   return w;
 }
 
+// First line of every test case: the watchdog runs from here to its end, also when a REQUIRE leaves it early
+struct Watched {
+  explicit Watched(const char* name) { wd().ticks++, wd().what = name; }
+  ~Watched() { wd().what = nullptr; }
+  Watched(const Watched&) = delete;
+  Watched& operator=(const Watched&) = delete;
+};
+
 std::vector<std::string>& failures() {
   static std::vector<std::string> f;
   return f;
 }
 void fail_row(const std::string& s) { failures().push_back(s); }
-void report_failures(const char* part) {  // at the end of every test case
-  wd().what = nullptr;
+void report_failures(const char* part) {
   auto& f = failures();
   for (std::size_t i = 0; i < f.size() && i < 80; ++i) MESSAGE(f[i]);
   CHECK_MESSAGE(f.empty(), part << ": " << f.size() << " robustness failures (listed above)");
@@ -1128,6 +1135,7 @@ void probe_row(const Row& r, std::map<std::string, int>& tally) {
 }
 
 TEST_CASE("robustness: C API table, one row per function") {
+  const Watched watched("C API table, one row per function");
   H();
   use_default();
   {
@@ -1177,6 +1185,7 @@ void exercise_basis(const char* name, bite_basis* b) {
 }
 
 TEST_CASE("robustness: bite_basis_create, one row per bad input") {
+  const Watched watched("bite_basis_create, one row per bad input");
   H();
   const double mx0 = max_exponent(0), mx2 = max_exponent(2);
   const std::vector<BRow> t = {
@@ -1401,6 +1410,7 @@ Basis aux_basis() {
 }
 
 TEST_CASE("robustness: C++ API, exception types") {
+  const Watched watched("C++ API, exception types");
   using IA = std::invalid_argument;
   ExecOptions one;
   one.nthreads = 1;
@@ -1700,6 +1710,7 @@ TEST_CASE("robustness: C++ API, exception types") {
 // ---------------------------------------------------------------------------------------------------------------
 // 4. nested OpenMP regions and concurrent callers
 TEST_CASE("robustness: calls from inside OpenMP regions and from several std::threads") {
+  const Watched watched("calls from inside OpenMP regions and from several std::threads");
   H();
   const Basis orb = orb_basis(), aux = aux_basis();
   const std::size_t n = orb.nbf();
@@ -1800,6 +1811,7 @@ void spit(const std::filesystem::path& p, const std::string& s) {
 }
 
 TEST_CASE("robustness: corrupted StoredJK files") {
+  const Watched watched("corrupted StoredJK files");
   const Basis orb = orb_basis();
   const std::size_t n = orb.nbf();
   ExecOptions o;
@@ -1861,6 +1873,7 @@ TEST_CASE("robustness: corrupted StoredJK files") {
 }
 
 TEST_CASE("robustness: malformed basis and ECP files") {
+  const Watched watched("malformed basis and ECP files");
   H();
   const auto dir = std::filesystem::temp_directory_path() / "bite_robust_text";
   std::filesystem::create_directories(dir);
@@ -2043,6 +2056,7 @@ TEST_CASE("robustness: malformed basis and ECP files") {
 // ---------------------------------------------------------------------------------------------------------------
 // 6. functions outside the table: workspace estimates, creation of fitters / plans / stored objects, bounds, callbacks
 TEST_CASE("robustness: remaining C functions") {
+  const Watched watched("remaining C functions");
   const bite_basis *orb = H().orb, *aux = H().aux;
   bite_exec_options o;
   bite_exec_options_init(&o);
@@ -2261,6 +2275,7 @@ TEST_CASE("robustness: remaining C functions") {
 // 7. lifetimes: handles that copy their basis survive its destruction; engines must not return stale blocks when a new
 //    basis is allocated at the address of a destroyed one
 TEST_CASE("robustness: handle lifetimes and recycled addresses") {
+  const Watched watched("handle lifetimes and recycled addresses");
   H();
   use_default();
   bite_exec_options o;
