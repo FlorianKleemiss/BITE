@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -16,6 +17,8 @@
 #include "common/molecules.hpp"
 #include "common/portable_random.hpp"
 #include "drivers/parallel.hpp"
+#include "md/hermite_box.hpp"
+#include "md/hermite_point_batch.hpp"
 
 using namespace bite;
 using namespace bite::testing;
@@ -109,3 +112,166 @@ TEST_CASE("PointPotentialPlan with many pair-data chunks stays bit-identical to 
     CHECK(bit_equal(gp1, gp2));
   }
 }
+
+TEST_CASE("point potential: Hermite integrals of far points equal those from the Boys function") {
+  constexpr int n = 8;
+  std::mt19937 rng(3);
+  std::normal_distribution<double> nd;
+  const double P[3] = {0.3, -0.2, 0.7};
+  for (int L = 0; L <= 8; ++L)
+    for (double alpha : {0.05, 1.3, 400.0})
+      for (double T : {md::kHermiteFarT, 60.0, 3e3}) {
+        double r[3][n];
+        for (int i = 0; i < n; ++i) {
+          double u[3] = {nd(rng), nd(rng), nd(rng)};
+          const double f = std::sqrt(T / alpha / (u[0] * u[0] + u[1] * u[1] + u[2] * u[2])) * (1 + 1e-14);
+          for (int k = 0; k < 3; ++k) r[k][i] = P[k] + f * u[k];
+        }
+        const std::size_t nh = static_cast<std::size_t>(md::nherm(L));
+        std::vector<double> a(nh * n), b(nh * n), scr(md::hermite_r_point_box_scratch(L, n));
+        md::hermite_r_point_box(L, n, alpha, 2.0, 0.0, P, r[0], r[1], r[2], a.data(), n, scr.data());
+        md::hermite_r_point_box_far(L, n, alpha, 2.0, P, r[0], r[1], r[2], b.data(), n, scr.data());
+        double dev = 0;
+        for (int t = 0; t <= L; ++t)
+          for (int u = 0; u <= L - t; ++u)
+            for (int v = 0; v <= L - t - u; ++v) {
+              const std::size_t h = static_cast<std::size_t>(md::box_index(L, t, u, v)) * n;
+              double mx = 0, d = 0;
+              for (int i = 0; i < n; ++i) mx = std::max(mx, std::fabs(a[h + i])), d = std::max(d, std::fabs(a[h + i] - b[h + i]));
+              dev = std::max(dev, d / mx);
+            }
+        CHECK(dev <= 1e-9);
+      }
+}
+
+TEST_CASE("point potential: contraction with pairs in single precision, against double") {
+  const Basis b = load_basis(water(), "def2-tzvp");
+  const std::size_t n = b.nbf(), np = 1000;
+  std::mt19937 rng(8);
+  std::uniform_real_distribution<double> u(-6.0, 6.0);
+  std::vector<double> r(3 * np), F(np * n), G(np * n), Gs(np * n);
+  for (double& v : r) v = u(rng);
+  for (double& v : F) v = u(rng);
+  ExecOptions o;
+  o.screening.threshold = 1e-11;
+  contract_point_potential(b, np, r.data(), F.data(), G.data(), o);
+  o.single_below = std::numeric_limits<double>::infinity();
+  contract_point_potential(b, np, r.data(), F.data(), Gs.data(), o);
+  const double d = max_rel(Gs, G);
+  CHECK(d < 2e-6);
+  CHECK(d > 0.0);
+  o.single_below = 1e-300;  // the same path, every pair in double precision
+  std::vector<double> Gd(np * n), Gt(np * n);
+  contract_point_potential(b, np, r.data(), F.data(), Gd.data(), o);
+  CHECK(max_rel(Gd, G) < 1e-9);
+  o.nthreads = 3;
+  contract_point_potential(PointPotentialPlan(b), np, r.data(), F.data(), Gt.data(), o);
+  CHECK(bit_equal(Gd, Gt));
+  F[17] = std::numeric_limits<double>::quiet_NaN();  // reaches the output as without the option
+  contract_point_potential(b, np, r.data(), F.data(), Gt.data(), o);
+  o.single_below = 0.0;
+  contract_point_potential(b, np, r.data(), F.data(), G.data(), o);
+  CHECK(bit_equal(Gt, G));
+}
+
+TEST_CASE("point potential: potentials kept between calls") {
+  const Basis b = load_basis(water(), "def2-tzvp");
+  const std::size_t n = b.nbf(), np = 700;  // the last block and its last group are not full
+  std::mt19937 rng(9);
+  std::uniform_real_distribution<double> u(-6.0, 6.0);
+  std::vector<double> r(3 * np), F(np * n), F2(np * n), G(np * n), Gs(np * n);
+  for (double& v : r) v = u(rng);
+  for (double& v : F) v = u(rng);
+  for (std::size_t i = 0; i < F.size(); ++i) F2[i] = 1e-3 * F[(i * 7) % F.size()];
+  const PointPotentialPlan plan(b);
+  ExecOptions o;
+  o.screening.threshold = 1e-11;
+  o.single_below = std::numeric_limits<double>::infinity();
+  const auto plain = [&](const std::vector<double>& f) {
+    ExecOptions p = o;
+    p.pp_store = nullptr;
+    contract_point_potential(plan, np, r.data(), f.data(), G.data(), p);
+  };
+  std::size_t full = 0;
+  for (double part : {1e9, 0.4, 0.1, 0.0}) {  // everything, some pairs, too little to be worth it
+    const std::size_t budget = part > 1 ? std::size_t{1} << 30 : static_cast<std::size_t>(part * static_cast<double>(full));
+    PointPotentialStore store(budget);
+    o.pp_store = &store;
+    contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+    plain(F);
+    CHECK(bit_equal(Gs, G));  // before begin() nothing changes
+    CHECK(store.memory_bytes() == 0);
+    store.begin();
+    for (int call = 0; call < 3; ++call) {  // stores, reads, reads
+      const std::vector<double>& f = call == 1 ? F2 : F;
+      contract_point_potential(plan, np, r.data(), f.data(), Gs.data(), o);
+      plain(f);
+      CHECK(max_rel(Gs, G) < 3e-5);
+    }
+    if (part > 1) full = store.memory_bytes();
+    CHECK(store.memory_bytes() <= budget);
+    CHECK((store.memory_bytes() > 0) == (part > 0.25));
+    for (double& v : F2) v *= 1e5;  // far beyond what the pairs were kept for: stored again
+    contract_point_potential(plan, np, r.data(), F2.data(), Gs.data(), o);
+    plain(F2);
+    CHECK(max_rel(Gs, G) < 3e-5);
+    for (double& v : F2) v *= 1e-5;
+    o.nthreads = 3;  // the same bits with any number of threads
+    std::vector<double> Gt(np * n);
+    contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+    o.nthreads = 1;
+    contract_point_potential(plan, np, r.data(), F.data(), Gt.data(), o);
+    CHECK(bit_equal(Gs, Gt));
+    o.nthreads = 0;
+  }
+  // a store made for other points is refused where it is used
+  PointPotentialStore store(std::size_t{1} << 30);
+  o.pp_store = &store;
+  store.begin();
+  contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);
+  if (store.memory_bytes() > 0) CHECK_THROWS_AS(contract_point_potential(plan, 100, r.data(), F.data(), Gs.data(), o), std::invalid_argument);
+}
+
+#if BITE_HERMITE_FLOAT
+TEST_CASE("point potential: Hermite integrals in single precision against double, near and far") {
+  constexpr int n = 8;
+  std::mt19937 rng(4);
+  std::normal_distribution<double> nd;
+  std::uniform_real_distribution<double> u(0.0, 60.0);
+  for (int L = 0; L <= 8; ++L)
+    for (double alpha : {0.1, 1.3, 90.0})
+      for (int rep = 0; rep < 40; ++rep) {
+        const double P[3] = {0, 0, 0};
+        const float Pf[3] = {0, 0, 0};
+        double r[3][n];
+        float rf[3][n];
+        for (int i = 0; i < n; ++i) {
+          double e[3] = {nd(rng), nd(rng), nd(rng)};
+          const double f = std::sqrt(u(rng) / alpha / (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]));
+          for (int k = 0; k < 3; ++k) rf[k][i] = static_cast<float>(f * e[k]), r[k][i] = rf[k][i];
+        }
+        const std::size_t nh = static_cast<std::size_t>(md::nherm(L));
+        std::vector<double> a(nh * n), scr(md::hermite_r_point_box_scratch(L, n));
+        std::vector<float> b(nh * n);
+        md::hermite_r_point_box(L, n, alpha, 2.0, 0.0, P, r[0], r[1], r[2], a.data(), n, scr.data());
+        md::hermite_r_point_box(L, n, alpha, 2.0, Pf, rf[0], rf[1], rf[2], b.data(), n);
+        // each order against its size at this distance or the largest value of the point-charge formula's order there
+        double dev = 0;
+        for (int i = 0; i < n; ++i) {
+          const double d = std::sqrt(r[0][i] * r[0][i] + r[1][i] * r[1][i] + r[2][i] * r[2][i]);
+          for (int t = 0; t <= L; ++t)
+            for (int v = 0; v <= L - t; ++v)
+              for (int w = 0; w <= L - t - v; ++w) {
+                const std::size_t h = static_cast<std::size_t>(md::box_index(L, t, v, w)) * n + i;
+                double s = 2.0;  // the bound of prim_bound: scale (2 alpha)^(m/2) near, scale / 2 sqrt(pi / alpha) m! / d^(m + 1) far
+                const int m = t + v + w;
+                double far = 1.0 / d * std::sqrt(3.14159265 / alpha);
+                for (int k = 1; k <= m; ++k) s *= std::sqrt(2.0 * alpha) * std::max(1.0, k / 4.0), far *= k / d;
+                dev = std::max(dev, std::fabs(a[h] - static_cast<double>(b[h])) / std::min(s, far));
+              }
+        }
+        CAPTURE(L);
+        CHECK(dev <= 3e-5);  // L <= 6 stay below 1e-5; the rest is rounding of the recursion
+      }
+}
+#endif

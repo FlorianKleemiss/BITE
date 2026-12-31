@@ -28,4 +28,31 @@ void hermite_r_point_box(int L, std::size_t n, double alpha, double scale, doubl
                          const double* ry, const double* rz, double* R, std::size_t ldr, double* scratch) noexcept;
 BITE_ISA_END
 
+/// alpha |P - r_i|^2 from which on hermite_r_point_box_far may be used for L <= 8
+constexpr double kHermiteFarT = 45.0;
+
+BITE_ISA_BEGIN
+/// The same integrals without attenuation for points with alpha |P - r_i|^2 >= kHermiteFarT, where they are those of
+/// (pi / alpha)^(3/2) * charge / |P - r_i| (charge = scale alpha / (2 pi)): no Boys function, no exponential. The terms left out are
+/// of order exp(-45) (2 T)^m / (2m - 1)!! relative to order m: 1e-19 (m = 0) to 6e-11 (m = 8).
+void hermite_r_point_box_far(int L, std::size_t n, double alpha, double scale, const double* P, const double* rx, const double* ry,
+                             const double* rz, double* R, std::size_t ldr, double* scratch) noexcept;
+BITE_ISA_END
+
+#if defined(__clang__) || defined(__GNUC__)
+#define BITE_HERMITE_FLOAT 1
+/// alpha |P - r|^2 from which on they are the point-charge ones to single precision. What is left out relative to order m,
+/// exp(-T) (2 T)^m / (2m - 1)!!, is at most 1e-6 (m <= 4 at 25, m <= 8 at 32).
+constexpr double hermite_far_float(int L) noexcept { return L <= 4 ? 25.0 : 32.0; }
+BITE_ISA_BEGIN
+/// hermite_r_point_box without attenuation in single precision, 8 points at a time (n a multiple of 8, L <= 8): the
+/// point-charge formula from hermite_far_float(L) on, below it F_L from a table (5 Taylor terms) and downward recursion. P and the points from
+/// an origin near the points, so that the differences keep their digits. Error below 1e-5 (L <= 6), 3e-5 (L <= 8) of the size of an order there.
+void hermite_r_point_box(int L, std::size_t n, double alpha, double scale, const float* P, const float* rx, const float* ry,
+                         const float* rz, float* R, std::size_t ldr) noexcept;
+BITE_ISA_END
+#else
+#define BITE_HERMITE_FLOAT 0
+#endif
+
 }  // namespace bite::md

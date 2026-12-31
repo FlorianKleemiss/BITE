@@ -170,6 +170,26 @@ void contract_point_potential_gradient(const Basis& basis, std::span<const doubl
                                        std::span<double> basis_gradient, std::span<double> point_gradient,
                                        const ExecOptions& opt = {});
 
+/// Potentials of one set of points kept between calls of contract_point_potential (ExecOptions::pp_store) while F changes:
+/// the first call that stores keeps what it computes, up to max_bytes, the later ones compute only what is missing. The
+/// pairs with the fewest functions come first; nothing is kept when less than a quarter would fit. 16-bit integers with
+/// one scale per function pair and group of 8 points (error at most 1.6e-5 of the largest value in the group). Used with
+/// single_below = infinity and a plan that holds the data of every pair; ignored otherwise (and in builds without the
+/// single-precision kernel). Not for concurrent calls.
+class PointPotentialStore {
+ public:
+  explicit PointPotentialStore(std::size_t max_bytes);
+  ~PointPotentialStore();
+  PointPotentialStore(const PointPotentialStore&) = delete;
+  PointPotentialStore& operator=(const PointPotentialStore&) = delete;
+  std::size_t memory_bytes() const noexcept;
+  /// Calls before this one only note the size of F, the next one stores: pairs complete for F up to 1.5 times the largest
+  /// seen until then. A block that meets an F more than 5 times beyond that is stored again.
+  void begin();
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+};
+
 /// Shell-pair data of point_potential, contract_point_potential and (optionally) contract_point_potential_gradient,
 /// built once for a basis and reused by the overloads below, for callers with many calls of few points each
 /// (a COSX build per SCF iteration in small batches, electrostatic potentials point by point).
