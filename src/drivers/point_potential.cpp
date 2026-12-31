@@ -1156,7 +1156,12 @@ void run_mixed(const Basis& basis, size_t npts, const double* pts, const double*
     const auto add = [&key](std::uint64_t v) { key = (key ^ v) * 1099511628211u, key ^= key >> 32; };
     const auto add3 = [&](const double* x) { for (int k = 0; k < 3; ++k) add(std::bit_cast<std::uint64_t>(x[k] + 0.0)); };  // -0 as 0
     add(npts), add(ns);
-    for (size_t s = 0; s < ns; ++s) add(S.dim[s]), add(sz(S.v[s].nprim)), add(std::bit_cast<std::uint64_t>(S.v[s].exps[0])), add3(S.v[s].center);
+    for (size_t s = 0; s < ns; ++s) {
+      const ShellView& v = S.v[s];
+      add(S.dim[s]), add(sz(v.nprim)), add(sz(v.ncontr)), add3(v.center);
+      for (size_t k = 0; k < sz(v.nprim); ++k) add(std::bit_cast<std::uint64_t>(v.exps[k]));
+      for (size_t k = 0; k < sz(v.nprim * v.ncontr); ++k) add(std::bit_cast<std::uint64_t>(v.coefs[k]));
+    }
     for (size_t p = 0; p < npts; ++p) add3(pts + 3 * p);
     if (store->blk.empty()) store->blk.resize(nblk), store->key = key;
     if (store->key != key) throw std::invalid_argument("bite::contract_point_potential: pp_store of other points or another basis");
