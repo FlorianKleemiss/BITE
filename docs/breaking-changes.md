@@ -95,7 +95,8 @@ all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code
   file that does not match. A file of the other precision is rejected likewise.
 - Additions: `StoredPrecision`, `ExecOptions::stored_precision` (last member), C `bite_set_stored_jk_precision`,
   `bite_get_stored_jk_precision`, `BITE_STORED_FULL`, `BITE_STORED_MIXED` (`bite_exec_options` is unchanged).
-- **C++ ABI: `ExecOptions` grew** from 64 to 72 bytes by the new last member, and `FitOptions`, which contains it, from 88 to 96.
+- **C++ ABI: `ExecOptions` grew** from 64 to 104 bytes (`single_below`, `pp_store`, `pair_mask` of pull requests 54 and 55, then
+  `stored_precision` as the last member), and `FitOptions`, which contains it, from 88 to 128.
   The name of the shared library (`libbite.so.0`) is unchanged, so an old program loads the new library and passes the old layout.
 - **On your side:** C++: recompile everything that includes `bite/drivers.hpp`, against the new headers and the new library
   together. Source code needs no change. C: binary-compatible, nothing to do. Nothing else if a rejected integral file is rebuilt

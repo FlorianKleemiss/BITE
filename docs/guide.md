@@ -285,7 +285,7 @@ definitions: conventions sections 4 and 5.
 | function | result |
 |---|---|
 | `contract_3c_density(orb, aux, metric, D)` | `gamma[d][P]` |
-| `contract_3c_coefficients(orb, aux, metric, c)` | `J[d][mu][nu] = sum_P c[d][P] T[mu][nu][P]` |
+| `contract_3c_coefficients(orb, aux, metric, c)` | `J[d][mu][nu] = sum_P c[d][P] T[mu][nu][P]`; `ExecOptions::pair_mask`: only the shell pairs marked there |
 | `DensityFitter(aux, FitOptions)` | factorises `M` once; `fit(orb, D, &results)`, `solve(...)`, `coulomb_matrix(...)` |
 | `fit_density(orb, aux, D, opt)` | one-shot fit |
 | `coulomb_matrix_ri(orb, aux, D)` | RI-J with the Coulomb-metric fit |
@@ -1338,6 +1338,19 @@ D5's 89600 points. On that grid (16 threads) a K build takes 0.30 of the time wi
 plan's state: the plan may be destroyed first. Gradient calls are not covered
 (their integrals of one order higher round differently in the low orders).
 From C: `bite_point_potential_grid_create`, `_contract`, `_contract_multi`, `_npts`, `_memory_bytes`, `_destroy`.
+
+### Single precision for COSX: `single_below` and `PointPotentialStore`
+
+`ExecOptions::single_below` > 0 lets `contract_point_potential` (one density, `omega = 0`, screening on) compute the shell
+pairs whose bound of `|A| |F|` in a block of points is below it in single precision; infinity means all pairs. With a plan
+that holds all pair data and `single_below` = infinity, `ExecOptions::pp_store` may point to a `bite::PointPotentialStore`,
+which keeps the potentials of one set of points between calls as 16-bit integers (error up to 1.6e-5 of the largest value
+in a group of 8 points). One store per batch of points; a call with other points or another basis throws
+`std::invalid_argument`. Calls before `begin()` only note the size of `F`, the first one after it stores.
+
+A `PointPotentialGrid` is exact to the bit, a `PointPotentialStore` is smaller and faster to read but not exact. The two are
+independent: a call with a grid ignores `single_below` and `pp_store`. So do calls with `workspace_bytes_max`, several
+densities, `omega != 0` or without screening; they compute in double precision. There is no C interface for these fields.
 
 Examples for water / def2-SVP with `n = 24` basis functions.
 
