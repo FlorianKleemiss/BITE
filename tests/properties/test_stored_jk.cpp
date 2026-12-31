@@ -873,16 +873,17 @@ TEST_CASE("StoredJK::create_streaming: a write limit ends a slow write cleanly")
     std::size_t buffer;
     double rate;
     std::uint64_t slow_from;
+    double limit;  // of the last case: long enough for the real disk to take the first half
   };
-  for (const Case& c : {Case{std::size_t{1} << 26, 5e6, 0}, Case{8 * blk, 5e6, 0}, Case{8 * blk, 2e6, fsize / 2}}) {
+  for (const Case& c : {Case{std::size_t{1} << 26, 5e6, 0, 0.5}, Case{8 * blk, 5e6, 0, 0.5}, Case{8 * blk, 1e5, fsize / 2, 5.0}}) {
     INFO("buffer " << c.buffer << " slow from " << c.slow_from);
     const SlowDisk disk(c.rate, c.slow_from, UINT64_MAX);
     StreamWrite w;
-    w.max_seconds = 0.5;
+    w.max_seconds = c.limit;
     why.clear();
     CHECK_FALSE(StoredJK::create_streaming(path, orb, o, c.buffer, w, &why).has_value());
     CHECK(w.limit_exceeded);
-    CHECK(w.max_seconds == 0.5);
+    CHECK(w.max_seconds == c.limit);
     CHECK(w.seconds >= 0.05);  // not before a tenth of the limit
     CHECK(w.bytes_total == fsize);
     CHECK(w.bytes_written > c.slow_from);

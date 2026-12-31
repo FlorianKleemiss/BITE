@@ -15,13 +15,15 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <stdexcept>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "bite/bite.h"
@@ -103,6 +105,14 @@ Kept kept_latest() {
       k.sum += sizeof(double) * s->st->retained();
     }
   return k;
+}
+
+// What the latest capped call keeps is at most cap. libgomp ends the threads a smaller team does not need after the
+// parallel region, so on a busy machine the state of such a thread can still be there for a moment: wait for it. A state
+// that is really kept too much stays and fails the check.
+bool kept_within(std::size_t cap) {
+  for (int k = 0; k < 1000 && kept_latest().sum > cap; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  return kept_latest().sum <= cap;
 }
 
 struct Case {
@@ -496,7 +506,7 @@ TEST_CASE("workspace_bytes_max: after uncapped calls, a cap of exactly the estim
           CHECK_NOTHROW(capped = c.run(oc));
           CHECK(agree(c, ref, capped));
           CHECK(kept_latest().states >= 1);
-          CHECK(kept_latest().sum <= cap);
+          CHECK(kept_within(cap));
           CHECK_NOTHROW(capped = c.run(oc));  // and again, with the states of the capped call
           CHECK(agree(c, ref, capped));
         }
@@ -553,7 +563,7 @@ TEST_CASE("workspace_bytes_max: every driver runs at exactly the estimate on ran
           oc.nthreads = nt;
           CHECK_NOTHROW(c.run(out.data(), oc));
           CHECK(same(ref, out));
-          CHECK(kept_latest().sum <= oc.workspace_bytes_max);
+          CHECK(kept_within(oc.workspace_bytes_max));
         }
     }
   }
@@ -688,7 +698,7 @@ TEST_CASE("workspace_bytes_max: many atoms, densities, charges and ranks run at 
       oc.workspace_bytes_max = workspace_bytes(k.w, *k.b, oc, k.a);
       CHECK_NOTHROW(k.run(out.data(), oc));
       CHECK(same(ref, out));
-      CHECK(kept_latest().sum <= oc.workspace_bytes_max);
+      CHECK(kept_within(oc.workspace_bytes_max));
     }
   }
 }
