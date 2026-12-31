@@ -226,6 +226,9 @@ TEST_CASE("point potential: potentials kept between calls") {
     for (std::size_t i = 16 * n; i < 24 * n; ++i) F2[i] = 1e-310;  // a group of points with subnormal F only
     contract_point_potential(plan, np, r.data(), F2.data(), Gs.data(), o);
     CHECK(std::all_of(Gs.begin(), Gs.end(), [](double v) { return std::isfinite(v); }));
+    for (std::size_t i = 16 * n; i < 24 * n; ++i) F2[i] = 1e39;  // beyond the largest float: in double precision
+    contract_point_potential(plan, np, r.data(), F2.data(), Gs.data(), o);
+    CHECK(std::all_of(Gs.begin(), Gs.end(), [](double v) { return std::isfinite(v); }));
   }
   // a store made for other points is refused where it is used
   PointPotentialStore store(std::size_t{1} << 30);
@@ -241,6 +244,13 @@ TEST_CASE("point potential: potentials kept between calls") {
     moved[1].position[0] += 0.1;
     const PointPotentialPlan plan2(load_basis(moved, "def2-tzvp"));  // as many functions
     CHECK_THROWS_AS(contract_point_potential(plan2, np, r.data(), F.data(), Gs.data(), o), std::invalid_argument);
+    for (bool coef : {false, true}) {  // the same shells and first exponents
+      const Basis b0 = load_basis(water(), "def2-tzvp");
+      std::vector<Shell> sh(b0.input_shells().begin(), b0.input_shells().end());
+      (coef ? sh[0].coefficients : sh[0].exponents).back() *= 1.5;
+      const PointPotentialPlan plan3(Basis(sh, b0.angular()));
+      CHECK_THROWS_AS(contract_point_potential(plan3, np, r.data(), F.data(), Gs.data(), o), std::invalid_argument);
+    }
     contract_point_potential(plan, np, r.data(), F.data(), Gs.data(), o);  // still of use for its own points
     plain(F);
     CHECK(max_rel(Gs, G) < 3e-5);

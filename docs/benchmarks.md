@@ -4004,3 +4004,27 @@ The operation counts put the limit at nbf / 3, and so do the times. The call dec
 
 Tried and dropped: forming the full K for few columns (above); `C^T Z` per whole orbital block instead of pieces of up to 1024 columns (sucrose 256 against
 196 ms). Bench case: `bench/scf_cases_riexchange.hpp` (`--suite scf --filter ri_exchange`).
+
+## AKL003G (whole node), 2026-12-31: AVX-512 against AVX2 kernels, prototype (W53 M7, backlog row 54)
+
+2x Xeon Platinum 8160 (48 cores, no hyperthreads), clang, `x86-64-v3` build, MKL, threshold 1e-12, converged RHF densities. Only the kernel sources of
+`BITE_AVX2_DISPATCH_SOURCES` were compiled differently. Best call per run, n = 3 rounds with rotating order; median of the ratios to the AVX2 build. "512" = 8 lanes, "256" = AVX-512
+instructions on 4 lanes. The code is not in the library.
+
+| case | AVX2, s (16 threads) | 512: 1 / 16 / 48 threads | 256: 1 / 16 / 48 threads |
+|---|---|---|---|
+| J+K sucrose def2-SVP | 2.235 | - / 0.965 / 1.069 | - / 0.946 / 1.020 |
+| J+K decane def2-SVP | 0.316 | 0.900 / 0.972 / (1.03) | 0.972 / 0.958 / (0.79) |
+| J+K alanine def2-TZVP | 0.416 | 0.946 / 1.013 / (1.30) | 0.977 / 0.968 / (0.88) |
+| J+K W(CO)6 def2-TZVP | 2.403 | - / 1.043 / 1.004 | - / 0.976 / 1.021 |
+| J+K alanine def2-QZVPPD | 15.06 | - / 1.067 / 1.068 | - / 0.984 / 0.970 |
+| J alone sucrose def2-SVP | 1.638 | - / 0.944 / 0.998 | - / 0.961 / 0.986 |
+| J alone W(CO)6 def2-TZVP | 0.988 | - / 0.882 / 0.906 | - / 0.987 / 1.007 |
+| 4c gradient sucrose def2-SVP | 5.409 | - / 1.044 / 1.075 | - / 0.980 / 0.982 |
+| 4c gradient W(CO)6 def2-TZVP | 8.159 | - / 1.078 / 1.098 | - / 0.989 / 0.994 |
+| `StoredJK::create` decane def2-SVP | 0.318 | 0.868 / 0.943 / 0.987 | 0.962 / 0.969 / 0.972 |
+| `contract_point_potential` alanine def2-TZVP, 2000 points | 0.022 | 0.773 / 0.814 / 0.886 | 0.955 / 0.953 / 0.922 |
+| `contract_point_potential` decane def2-SVP, 2000 points | 0.025 | - / 0.843 / 0.926 | - / 0.933 / 0.924 |
+
+In brackets: calls of 0.2 s at 48 threads, where a rebuild of the AVX2 code scatters between 0.41 and 1.19 against itself; no finding. For the longer 48-thread J+K calls that
+scatter is 0.96 to 1.11.
