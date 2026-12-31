@@ -226,6 +226,9 @@ TEST_CASE("point potential: potentials kept between calls") {
     for (std::size_t i = 16 * n; i < 24 * n; ++i) F2[i] = 1e-310;  // a group of points with subnormal F only
     contract_point_potential(plan, np, r.data(), F2.data(), Gs.data(), o);
     CHECK(std::all_of(Gs.begin(), Gs.end(), [](double v) { return std::isfinite(v); }));
+    for (std::size_t i = 16 * n; i < 24 * n; ++i) F2[i] = 1e39;  // beyond the largest float: in double precision
+    contract_point_potential(plan, np, r.data(), F2.data(), Gs.data(), o);
+    CHECK(std::all_of(Gs.begin(), Gs.end(), [](double v) { return std::isfinite(v); }));
   }
   // a store made for other points is refused where it is used
   PointPotentialStore store(std::size_t{1} << 30);

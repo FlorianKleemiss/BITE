@@ -1622,7 +1622,7 @@ BITE_ISA_BEGIN
 void potential(const Basis& basis, size_t npts, const double* points, const double* F, double* out,
                const ExecOptions& opt, const Plan* plan) {
   BITE_ISA_TRY_AVX2(potential(basis, npts, points, F, out, opt, plan));
-  // a scratch cap (workspace_bytes_max) or a non-finite F: the general path
+  // a scratch cap (workspace_bytes_max), a non-finite F or one near the largest float: the general path
   if (F && opt.single_below > 0.0 && opt.omega == 0.0 && opt.workspace_bytes_max == 0) {
     drv::check_exec(opt, "bite::contract_point_potential");
     drv::ctr::require_ptr(points, npts, "points");
@@ -1634,7 +1634,7 @@ void potential(const Basis& basis, size_t npts, const double* points, const doub
         const size_t g0 = b * kBlock, g1 = std::min(npts, g0 + kBlock), n = basis.nbf();
         bool ok = true;
         for (size_t k = 3 * g0; k < 3 * g1; ++k) ok &= std::fabs(points[k]) <= std::numeric_limits<double>::max();
-        for (size_t k = g0 * n; k < g1 * n; ++k) ok &= std::fabs(F[k]) <= std::numeric_limits<double>::max();
+        for (size_t k = g0 * n; k < g1 * n; ++k) ok &= std::fabs(F[k]) <= 1e37;
         if (!ok) finite.store(false, std::memory_order_relaxed);
       });
     if (tau > 0.0 && finite.load()) return run_mixed(basis, npts, points, F, out, opt, plan, tau);
