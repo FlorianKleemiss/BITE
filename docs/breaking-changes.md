@@ -23,6 +23,17 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 **Everything from here down to the line "GitHub main e19d112" is newer than that commit.** If you built against it: recompile
 all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code needs no change.
 
+## Symmetry-unique shell quartets (`ShellSymmetry`, #56)
+
+- Additions: `bite::ShellSymmetry` and an optional last argument `const ShellSymmetry*` of `build_jk`, `StoredJK::bytes_needed`,
+  `create`, `load`, `open_streaming`, `min_stream_buffer_bytes` and both `create_streaming` (C++ only; `bite/fock.hpp`,
+  SYMMETRY). Without it results and files are bit-identical to before.
+- `StoredJK` files written with a symmetry carry its images in the basis fingerprint and are read only with the same one.
+- **On your side:** C++: recompile (the functions above have new mangled names). Code that takes the address of one of
+  them needs the new signature. C: nothing.
+
+---
+
 ## W53 Q54 (memory of the ECP functions, branch claude/w53-q54)
 
 - `ecp`, `ecp_gradient`, `ecp_hessian` and `ecp_deriv_atoms` free their angular tables when they return. Before, every

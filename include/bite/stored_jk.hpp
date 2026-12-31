@@ -52,10 +52,20 @@
 // every stored quartet (exact up to the storage threshold tau_b; exact if the object was built with
 // Screening::off()).
 //
+// SYMMETRY (optional ShellSymmetry of bytes_needed, create, load, ...; bite/fock.hpp, SYMMETRY). Only the
+// symmetry-unique quartets are stored (bra rows that are the last pair of their orbit, holding the orbit weight), so
+// bytes() is about 1 / order of the size above (index: 4 more bytes per pair); contract() then returns the skeleton J and
+// K, which the caller has to average over the group, and needs invariant densities (the caller's duty; nonsymmetric_k is
+// refused). Shell pairs are sorted by the largest Schwarz factor of their orbit, ties by orbit. Mixed: a block is stored
+// as float if Q_P Q_Q |O(P)| <= 2^24 tau_b, |O(P)| the number of kept pairs in the orbit of P, so the rounding of the
+// weighted value is at most tau_b too. The object keeps a copy of the images (4 * order * nshell bytes, not counted in
+// bytes(), like the copy of the basis).
+//
 // FILE FORMAT (save / load, native binary, little or big endian as written), version 2:
 //   "BITEJK" + two zero bytes | u32 version | u32 0x01020304 (endianness) | u32 sizeof(double), sizeof(size_t)
 //   | u64 length + basis fingerprint (angular type, normalisation, per shell: l, ncontr, nprim, centre,
-//     exponents, coefficients as given; the atom index is not part of it) | f64 omega | f64 tau_b
+//     exponents, coefficients as given; the atom index is not part of it; with a symmetry followed by u64 order and
+//     the u32 images, so a file is accepted only with the symmetry it was written with) | f64 omega | f64 tau_b
 //   | u32 precision (0 Full, 1 Mixed) | u64 nbf, npair, nwords | payload (pairs, Q, nq, 8 nwords bytes of values)
 //   | u64 checksum of everything before it.
 // The values of a bra row are its double blocks, then its float blocks without gaps, then zero floats (at least 3 if the
@@ -84,6 +94,7 @@
 
 #include "bite/basis.hpp"
 #include "bite/drivers.hpp"
+#include "bite/fock.hpp"
 
 namespace bite {
 
@@ -103,14 +114,14 @@ class StoredJK {
  public:
   /// Exact bytes the object will hold (stored integrals + index; what bytes() returns after create /
   /// load). Computes only the Schwarz factors (one (ab|ab) block per shell pair), no quartet.
-  static std::size_t bytes_needed(const Basis& orb, const ExecOptions& opt = {});
+  static std::size_t bytes_needed(const Basis& orb, const ExecOptions& opt = {}, const ShellSymmetry* sym = nullptr);
 
   /// Computes and stores the integrals. Returns std::nullopt WITHOUT allocating the storage (and without
   /// computing any quartet) if bytes_needed(orb, opt) > budget_bytes; *reason (if given) says why.
   /// Other failures throw (std::bad_alloc if the system cannot provide memory within the budget). The budget covers the
   /// object only, not the per-thread scratch of the build; ExecOptions::workspace_bytes_max is ignored.
   static std::optional<StoredJK> create(const Basis& orb, const ExecOptions& opt, std::size_t budget_bytes,
-                                        std::string* reason = nullptr);
+                                        std::string* reason = nullptr, const ShellSymmetry* sym = nullptr);
 
   /// J and/or K for ndens densities (D: ndens * nbf^2 doubles; J / K, if not null, receive ndens * nbf^2
   /// doubles, overwritten). See the header comment for the semantics and the screening.
@@ -123,7 +134,8 @@ class StoredJK {
   /// truncated, corrupted (checksum), written on an incompatible platform or for another basis / omega /
   /// threshold than (orb, opt), or if it would exceed budget_bytes (checked before the payload is allocated).
   static std::optional<StoredJK> load(const std::filesystem::path& path, const Basis& orb, const ExecOptions& opt,
-                                      std::size_t budget_bytes, std::string* reason = nullptr);
+                                      std::size_t budget_bytes, std::string* reason = nullptr,
+                                      const ShellSymmetry* sym = nullptr);
 
   /// Like load(), but the stored values stay in `path` and every contract() reads them back from it, holding
   /// at most buffer_bytes of them in memory at once (spread over the threads; fewer threads read if the
@@ -133,11 +145,12 @@ class StoredJK {
   /// The file must not change while the object exists; contract() throws std::runtime_error on a read error.
   static std::optional<StoredJK> open_streaming(const std::filesystem::path& path, const Basis& orb,
                                                 const ExecOptions& opt, std::size_t buffer_bytes,
-                                                std::string* reason = nullptr);
+                                                std::string* reason = nullptr, const ShellSymmetry* sym = nullptr);
 
   /// Smallest buffer_bytes open_streaming / create_streaming accept: the bytes of the largest shell-quartet
   /// block. Computes only the Schwarz factors, like bytes_needed.
-  static std::size_t min_stream_buffer_bytes(const Basis& orb, const ExecOptions& opt = {});
+  static std::size_t min_stream_buffer_bytes(const Basis& orb, const ExecOptions& opt = {},
+                                             const ShellSymmetry* sym = nullptr);
 
   /// create() + save() + open_streaming() without ever holding the tensor: computes the quartets in windows
   /// of at most buffer_bytes and writes them to `path` (via a temporary file and a rename; the file equals
@@ -145,7 +158,7 @@ class StoredJK {
   /// buffer_bytes is smaller than the largest shell-quartet block; throws std::runtime_error on I/O failure.
   static std::optional<StoredJK> create_streaming(const std::filesystem::path& path, const Basis& orb,
                                                   const ExecOptions& opt, std::size_t buffer_bytes,
-                                                  std::string* reason = nullptr);
+                                                  std::string* reason = nullptr, const ShellSymmetry* sym = nullptr);
 
   /// The same with a limit on the time spent writing, for disks that may be too slow for the file to pay off. Writing
   /// ends early as soon as the limit is reached or, once a tenth of it is used, the measured rate (of at least 1 % of
@@ -159,7 +172,7 @@ class StoredJK {
   /// Without a limit this is the call above.
   static std::optional<StoredJK> create_streaming(const std::filesystem::path& path, const Basis& orb,
                                                   const ExecOptions& opt, std::size_t buffer_bytes, StreamWrite& write,
-                                                  std::string* reason = nullptr);
+                                                  std::string* reason = nullptr, const ShellSymmetry* sym = nullptr);
 
   /// Bytes held in RAM: stored integrals + index; for a streaming object the index only (each contract()
   /// adds at most its buffer_bytes).
@@ -179,7 +192,8 @@ class StoredJK {
  private:
   explicit StoredJK(std::unique_ptr<Impl> p);
   static std::optional<StoredJK> open_file(const std::filesystem::path& path, const Basis& orb, const ExecOptions& opt,
-                                           std::size_t bytes, bool stream, std::string* reason);
+                                           std::size_t bytes, bool stream, std::string* reason,
+                                           const ShellSymmetry* sym);
   std::unique_ptr<Impl> p_;
 };
 

@@ -58,6 +58,7 @@
 #include "drivers/jk_update.hpp"
 #include "drivers/quartet_common.hpp"
 #include "drivers/screening.hpp"
+#include "drivers/shell_symmetry.hpp"
 #include "bite/fock.hpp"
 #include "integrals/kernels.hpp"
 
@@ -254,8 +255,14 @@ class SlicedFold {
 
 }  // namespace
 
-void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt) {
+void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt,
+              const ShellSymmetry* sym) {
   drv::check_exec(opt, "bite::build_jk");
+  const bool symm = drv::has_symmetry(sym);
+  if (symm && opt.nonsymmetric_k)
+    throw std::invalid_argument("bite::build_jk: nonsymmetric_k cannot be combined with a symmetry");
+  std::vector<std::uint32_t> rep;  // symmetry: first pair of the orbit of every pair (natural order)
+  if (symm) rep = drv::pair_orbits(orb, *sym, "bite::build_jk");
   const Shells O(orb);
   const size_t n = O.nbf, n2 = n * n;
   require_ptr(D, ndens * n2, "density");
@@ -320,13 +327,34 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   all.reserve(ns * (ns + 1) / 2);
   for (std::uint32_t i = 0; i < ns; ++i)
     for (std::uint32_t j = 0; j <= i; ++j) all.push_back({i, j});
-  const PairTable tab(O, all, nt, scr, opt.omega);
+  PairTable tab(O, all, nt, scr || symm, opt.omega);
+  if (symm) drv::orbit_schwarz(orb, rep, tab.q, "bite::build_jk");
   double qmax = 0.0;
   for (double q : tab.q) qmax = std::max(qmax, q);
   std::vector<std::uint32_t> kept;  // indices into `all`
   for (size_t p = 0; p < all.size(); ++p)
     if (!scr || tab.q[p] * qmax * std::min(1.0, wglob) >= tau) kept.push_back(static_cast<std::uint32_t>(p));
   const std::uint64_t K_ = kept.size();
+  // symmetry: orbits contiguous (ordered by their first pair); per kept pair the first index and size of its orbit
+  std::vector<std::uint32_t> ofirst, osize;
+  if (symm) {
+    std::stable_sort(kept.begin(), kept.end(), [&](std::uint32_t a, std::uint32_t b) { return rep[a] < rep[b]; });
+    ofirst.resize(K_);
+    osize.resize(K_);
+    for (size_t p = 0, e = 0; p < K_; p = e) {
+      while (e < K_ && rep[kept[e]] == rep[kept[p]]) ++e;
+      for (size_t i = p; i < e; ++i) {
+        ofirst[i] = static_cast<std::uint32_t>(p);
+        osize[i] = static_cast<std::uint32_t>(e - p);
+      }
+    }
+  }
+  // bra rows that compute quartets (all, or the last pair of every orbit) and the symmetry weight of quartet (p, q)
+  auto row_runs = [&](size_t p) { return !symm || p + 1 == static_cast<size_t>(ofirst[p]) + osize[p]; };
+  auto weight = [&](size_t p, size_t q) {
+    if (!symm) return 1.0;
+    return (q >= ofirst[p] && q != p ? 0.5 : 1.0) * static_cast<double>(osize[p]);
+  };
 
   // per kept pair, contiguous: cost weight, Schwarz factor, shells, density weight of the pair block itself
   std::vector<double> pcost(K_), kq(K_, 0.0), kd(K_);
@@ -416,6 +444,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     const size_t m = K_ >= 1024 ? 32 : 1;
     std::vector<double> rowjo(K_, 0.0), rowall(K_, 0.0);
     parallel_for(K_, nt, [&](size_t p, ThreadState&) {
+      if (!row_runs(p)) return;
       const Bra b = bra(p);
       double jo = 0.0, all = 0.0;
       for (size_t q = (m - p % m) % m; q <= p; q += m) {
@@ -433,6 +462,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     split = use_je;
   }
   parallel_for(K_, nt, [&](size_t p, ThreadState&) {
+    if (!row_runs(p)) return;
     const Bra b = bra(p);
     double c = 0.0;
     for (size_t q = 0; q <= p; ++q) c += qcost(b, p, q);
@@ -462,6 +492,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     const auto it = std::lower_bound(rowstart.begin() + 1, rowstart.end(), goal);
     if (it == rowstart.end()) return;  // goal above the total (rounding): no cut
     const std::uint64_t p = static_cast<std::uint64_t>(it - rowstart.begin()) - 1;
+    if (!row_runs(p)) return;  // (cannot happen for goal > 0: a skipped row adds no cost)
     const Bra b = bra(p);
     double c = 0.0;
     for (std::uint64_t q = 0; q <= p; ++q) {
@@ -598,7 +629,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
           kused[q - jb] = 1;
         }
         jk[nk++] = kernel::JEngineKet{&tab.d[kept[q]], DH.data() + ndens * hoff[q], vk, lq,
-                                      fp * (ki[q] != kj[q] ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0)};
+                                      fp * (ki[q] != kj[q] ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0) * weight(p, q)};
       }
       for (size_t g0 = 0; g0 < nk;) {
         size_t g1 = g0 + 1;
@@ -612,8 +643,8 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
     const std::uint64_t L0 = bounds[c], L1 = bounds[c + 1];
     const std::uint64_t p0 = row_of(L0), q0 = L0 - tri(p0);
     const std::uint64_t pl = row_of(L1 - 1), ql = L1 - 1 - tri(pl);
-    auto degeneracy = [&](size_t p, size_t q) {
-      return (ki[p] != kj[p] ? 2.0 : 1.0) * (ki[q] != kj[q] ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
+    auto degeneracy = [&](size_t p, size_t q) {  // with a symmetry the orbit weight included
+      return (ki[p] != kj[p] ? 2.0 : 1.0) * (ki[q] != kj[q] ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0) * weight(p, q);
     };
     // J / K update with the block v of quartet (p, q), degeneracy included; withK only if wantK, false for a kJtile quartet
     // (these exist for a single density only, never with interleaved planes)
@@ -697,7 +728,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
           for (std::uint64_t p = p0; p <= pl; ++p) {
             const std::uint64_t lo = std::max(qb, p == p0 ? q0 : std::uint64_t{0});
             const std::uint64_t hi = std::min(qb + kTile, p == pl ? ql + 1 : p + 1);
-            if (lo >= hi) continue;
+            if (lo >= hi || !row_runs(static_cast<size_t>(p))) continue;
             row(static_cast<size_t>(p), static_cast<size_t>(lo), static_cast<size_t>(hi));
           }
       }
@@ -706,7 +737,7 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
       for (std::uint64_t p = p0; p <= pl; ++p) {
         const std::uint64_t lo = std::max(jb, p == p0 ? q0 : std::uint64_t{0});
         const std::uint64_t hi = std::min(je, p == pl ? ql + 1 : p + 1);
-        if (lo >= hi) continue;
+        if (lo >= hi || !row_runs(static_cast<size_t>(p))) continue;
         // the path is tested again (J + K: once more than for the full-path pass; about 1 % of a J + K build, and no
         // per-chunk record whose size would grow with the system)
         size_t njq = 0;
@@ -778,7 +809,8 @@ void build_jk(const Basis& orb, std::size_t ndens, const double* D, double* J, d
   }
 }
 
-JKResult build_jk(const Basis& orb, std::span<const double> D, bool want_j, bool want_k, const ExecOptions& opt) {
+JKResult build_jk(const Basis& orb, std::span<const double> D, bool want_j, bool want_k, const ExecOptions& opt,
+                  const ShellSymmetry* sym) {
   const size_t n2 = orb.nbf() * orb.nbf();
   if (n2 == 0 ? !D.empty() : D.size() % n2 != 0)
     throw std::invalid_argument("bite::build_jk: D.size() is not a multiple of nbf^2");
@@ -786,7 +818,7 @@ JKResult build_jk(const Basis& orb, std::span<const double> D, bool want_j, bool
   JKResult r;
   if (want_j) r.J = detail::result_buffer({nd, n2});
   if (want_k) r.K = detail::result_buffer({nd, n2});
-  build_jk(orb, nd, D.data(), want_j ? r.J.data() : nullptr, want_k ? r.K.data() : nullptr, opt);
+  build_jk(orb, nd, D.data(), want_j ? r.J.data() : nullptr, want_k ? r.K.data() : nullptr, opt, sym);
   return r;
 }
 

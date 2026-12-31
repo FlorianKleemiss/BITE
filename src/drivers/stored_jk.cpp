@@ -1,12 +1,15 @@
 // Stored four-centre integrals for repeated J / K builds (bite/stored_jk.hpp).
 //
+// Symmetry (bite/fock.hpp): Q of a pair = the largest of its orbit, ties sorted by orbit (orbits contiguous), rows
+// that are not the last pair of their orbit store nothing (nq = 0), and the stored blocks carry the orbit weight.
 // Build: Schwarz factors of all shell pairs (PairTable), kept pairs sorted by decreasing Q, bra row p
 // stores the ket prefix 0 .. nq[p]-1 (Q_p Q_q >= tau_b); block (p, q) lives at rowoff[p] + f_p cum[q]
 // (layout of coulomb_4c's packed buffer) and holds deg * (ab|cd), deg the orbit size factor of build_jk (the
-// kernel's output scale: a power of two, so exactly the product). Same kernels as build_jk: coulomb_4c_tile for the
-// pairs it takes, coulomb_4c for the others. With StoredPrecision::Mixed the kets of a row from
-// nd[p] on (Q_p Q_q <= 2^24 tau_b; a tail of the row, since the kets are sorted) are floats behind the row's doubles
-// (Impl::byte_off, W53 M5): row_one runs once per part with the value type as a template parameter (whole-vector
+// kernel's output scale: a power of two without a symmetry, so exactly the product). Same kernels as build_jk:
+// coulomb_4c_tile for the pairs it takes, coulomb_4c for the others. With StoredPrecision::Mixed the kets of a row from
+// nd[p] on (Q_p Q_q <= 2^24 tau_b, the left side times the size of p's orbit with a symmetry; a tail of the row, since the
+// kets are sorted) are floats behind the row's doubles (Impl::byte_off, W53 M5): row_one runs once per part with the
+// value type as a template parameter (whole-vector
 // float -> double loads, otherwise the same source), the per-run kernels widen a float block into a buffer.
 // Contraction: build_jk's quartet update over the stored blocks, chunks = fixed ranges of bra rows (from the
 // stored sizes only), per-chunk buffers folded in chunk order -> bit-identical for every thread count. Only the parts
@@ -71,6 +74,8 @@
 #include "drivers/jk_rule.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
+#include "drivers/quartet_common.hpp"
+#include "drivers/shell_symmetry.hpp"
 #include "drivers/stored_jk_impl.hpp"
 #include "integrals/kernels.hpp"
 #include "math/simd.hpp"
@@ -170,22 +175,39 @@ StoredJK::Impl::Words StoredJK::Impl::take_blocks(size_t& p, size_t& q, size_t p
   return r;
 }
 
+/// m.ofirst from m.pairs and rep (drv::pair_orbits)
+static void set_orbits(StoredJK::Impl& m, const std::vector<std::uint32_t>& rep) {
+  const auto orbit = [&](size_t p) { return rep[drv::tri(m.pairs[p].i) + m.pairs[p].j]; };
+  m.ofirst.resize(m.pairs.size());
+  for (size_t p = 0; p < m.pairs.size(); ++p)
+    m.ofirst[p] = p > 0 && orbit(p) == orbit(p - 1) ? m.ofirst[p - 1] : static_cast<std::uint32_t>(p);
+}
+
 /// Plans the storage (no quartet computed). Returns the PairTable (pair data of ALL pairs) and fills
-/// m.pairs / q / nq / nd / cum / rowoff / nword; orig[p] = index of kept pair p in `all`.
+/// m.pairs / q / nq / nd / cum / rowoff / nword (with a symmetry also m.image / ofirst); orig[p] = index of kept pair p
+/// in `all`.
 static std::unique_ptr<PairTable> plan_storage(StoredJK::Impl& m, const Shells& O, int nthreads, std::vector<PairIJ>& all,
-                                std::vector<std::uint32_t>& orig) {
+                                std::vector<std::uint32_t>& orig, const ShellSymmetry* sym, const char* who) {
+  std::vector<std::uint32_t> rep;
+  if (drv::has_symmetry(sym)) {
+    rep = drv::pair_orbits(m.basis, *sym, who);
+    m.image.assign(sym->image, sym->image + sym->order * O.size());
+  }
   const size_t ns = O.size();
   all.clear();
   for (std::uint32_t i = 0; i < ns; ++i)
     for (std::uint32_t j = 0; j <= i; ++j) all.push_back({i, j});
   auto tab = std::make_unique<PairTable>(O, all, nthreads, /*want_q=*/true, m.omega);
+  if (!rep.empty()) drv::orbit_schwarz(m.basis, rep, tab->q, who);
   double qmax = 0.0;
   for (double x : tab->q) qmax = std::max(qmax, x);
   const double tau = m.tau_b;
   orig.clear();
   for (size_t p = 0; p < all.size(); ++p)
     if (tau <= 0.0 || tab->q[p] * qmax >= tau) orig.push_back(static_cast<std::uint32_t>(p));
-  std::stable_sort(orig.begin(), orig.end(), [&](std::uint32_t a, std::uint32_t b) { return tab->q[a] > tab->q[b]; });
+  std::stable_sort(orig.begin(), orig.end(), [&](std::uint32_t a, std::uint32_t b) {
+    return tab->q[a] > tab->q[b] || (!rep.empty() && tab->q[a] == tab->q[b] && rep[a] < rep[b]);
+  });
   const size_t np = orig.size();
   m.pairs.resize(np);
   m.q.resize(np);
@@ -203,6 +225,11 @@ static std::unique_ptr<PairTable> plan_storage(StoredJK::Impl& m, const Shells& 
     const auto it = std::partition_point(m.q.begin(), m.q.begin() + static_cast<std::ptrdiff_t>(p + 1),
                                          [&](double x) { return m.q[p] * x >= tau; });
     m.nq[p] = static_cast<uint64_t>(it - m.q.begin());
+  }
+  if (!rep.empty()) {
+    set_orbits(m, rep);
+    for (size_t p = 0; p + 1 < np; ++p)
+      if (m.ofirst[p + 1] == m.ofirst[p]) m.nq[p] = 0;  // not the last pair of its orbit
   }
   m.finish(O);
   return tab;
@@ -265,10 +292,14 @@ std::vector<std::pair<const char*, std::string>> expected_header(const StoredJK:
     fp.append(reinterpret_cast<const char*>(sh.exponents.data()), sh.exponents.size() * sizeof(double));
     fp.append(reinterpret_cast<const char*>(sh.coefficients.data()), sh.coefficients.size() * sizeof(double));
   }
+  if (!m.image.empty()) {  // nothing without a symmetry: those files are unchanged
+    put(fp, static_cast<uint64_t>(m.image.size() / orb.nshell()));
+    fp.append(reinterpret_cast<const char*>(m.image.data()), m.image.size() * sizeof(std::uint32_t));
+  }
   s.clear();
   put(s, static_cast<uint64_t>(fp.size()));
-  h.push_back({"basis fingerprint differs (size)", s});
-  h.push_back({"basis fingerprint differs (geometry, exponents, coefficients, angular type or normalisation)", fp});
+  h.push_back({"basis fingerprint differs (size; basis or symmetry)", s});
+  h.push_back({"basis fingerprint differs (geometry, exponents, coefficients, angular type, normalisation or symmetry)", fp});
   s.clear();
   put(s, m.omega);
   h.push_back({"omega differs", s});
@@ -489,16 +520,18 @@ constexpr size_t kTile = drv::kJKTile;            // kets per call of the batche
 constexpr size_t kTileBlock = drv::kJKTileBlock;  // doubles per ket
 static_assert(kernel::kTileMaxL == 3);
 
-/// Blocks (p, q) = deg * (ab|cd), q in [qb, qe), at their places in the values (deg, a power of two, is the kernels'
-/// output scale: exact, also for the rounding to float). `base`: the address of word word0 of the values. Kets the batched
-/// kernel takes go to it by L, at most kTile together, through a buffer (its slack must not touch a neighbour's block,
+/// Blocks (p, q) = deg * (ab|cd), q in [qb, qe), at their places in the values (deg, the kernels' output scale, is a power
+/// of two and so exact, also for the rounding to float, except with a symmetry: there it includes the orbit weight, and
+/// the product is rounded once more in double, 2^-53 relative). `base`: the address of word word0 of the values. Kets the
+/// batched kernel takes go to it by L, at most kTile together, through a buffer (its slack must not touch a neighbour's block,
 /// and float blocks are rounded from it); a block has the same bits whatever kets share the call.
 static void compute_row(const StoredJK::Impl& c, const PairTable& tab, const std::vector<std::uint32_t>& orig, size_t p,
                         size_t qb, size_t qe, ThreadState& st, std::byte* base, uint64_t word0) {
   const PairIJ bra = c.pairs[p];
   const kernel::ShellPairData& ab = tab.d[orig[p]];
   const auto deg = [&](size_t q) {
-    return (bra.i != bra.j ? 2.0 : 1.0) * (c.pairs[q].i != c.pairs[q].j ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
+    const double d = (bra.i != bra.j ? 2.0 : 1.0) * (c.pairs[q].i != c.pairs[q].j ? 2.0 : 1.0) * (p != q ? 2.0 : 1.0);
+    return c.ofirst.empty() ? d : d * c.row_weight(p) * (q >= c.ofirst[p] && q != p ? 0.5 : 1.0);
   };
   const auto at = [&](size_t q) { return base + (c.byte_off(p, q) - 8 * word0); };
   const auto store = [&](size_t q, const double* src) {
@@ -552,37 +585,37 @@ size_t StoredJK::nbf() const noexcept { return p_->basis.nbf(); }
 bool StoredJK::streaming() const noexcept { return !p_->file.empty(); }
 size_t StoredJK::peak_buffer_bytes() const noexcept { return p_->peak.load(); }
 
-size_t StoredJK::bytes_needed(const Basis& orb, const ExecOptions& opt) {
+size_t StoredJK::bytes_needed(const Basis& orb, const ExecOptions& opt, const ShellSymmetry* sym) {
   drv::check_exec(opt, "bite::StoredJK::bytes_needed");
   Impl m(orb);
   set_options(m, opt);
   const Shells O(orb);
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
-  plan_storage(m, O, opt.nthreads, all, orig);
+  plan_storage(m, O, opt.nthreads, all, orig, sym, "bite::StoredJK::bytes_needed");
   return m.bytes();
 }
 
-size_t StoredJK::min_stream_buffer_bytes(const Basis& orb, const ExecOptions& opt) {
+size_t StoredJK::min_stream_buffer_bytes(const Basis& orb, const ExecOptions& opt, const ShellSymmetry* sym) {
   drv::check_exec(opt, "bite::StoredJK::min_stream_buffer_bytes");
   Impl m(orb);
   set_options(m, opt);
   const Shells O(orb);
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
-  plan_storage(m, O, opt.nthreads, all, orig);
+  plan_storage(m, O, opt.nthreads, all, orig, sym, "bite::StoredJK::min_stream_buffer_bytes");
   return m.max_block() * 8;
 }
 
 std::optional<StoredJK> StoredJK::create(const Basis& orb, const ExecOptions& opt, size_t budget_bytes,
-                                         std::string* reason) {
+                                         std::string* reason, const ShellSymmetry* sym) {
   drv::check_exec(opt, "bite::StoredJK::create");
   auto m = std::make_unique<Impl>(orb);
   set_options(*m, opt);
   const Shells O(m->basis);  // views into the object's own copy
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
-  const auto tab = plan_storage(*m, O, opt.nthreads, all, orig);
+  const auto tab = plan_storage(*m, O, opt.nthreads, all, orig, sym, "bite::StoredJK::create");
   if (m->bytes() > budget_bytes) {
     return fail(reason, "stored integrals need " + std::to_string(m->bytes()) + " bytes, budget is " +
                             std::to_string(budget_bytes));
@@ -604,14 +637,15 @@ std::optional<StoredJK> StoredJK::create(const Basis& orb, const ExecOptions& op
 }
 
 std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& path, const Basis& orb,
-                                                   const ExecOptions& opt, size_t buffer_bytes, std::string* reason) {
+                                                   const ExecOptions& opt, size_t buffer_bytes, std::string* reason,
+                                                   const ShellSymmetry* sym) {
   StreamWrite no_limit;
-  return create_streaming(path, orb, opt, buffer_bytes, no_limit, reason);
+  return create_streaming(path, orb, opt, buffer_bytes, no_limit, reason, sym);
 }
 
 std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& path, const Basis& orb,
                                                    const ExecOptions& opt, size_t buffer_bytes, StreamWrite& write,
-                                                   std::string* reason) {
+                                                   std::string* reason, const ShellSymmetry* sym) {
   drv::check_exec(opt, "bite::StoredJK::create_streaming");
   if (!(write.max_seconds >= 0.0))
     throw std::invalid_argument("bite::StoredJK::create_streaming: StreamWrite::max_seconds must be >= 0");
@@ -621,7 +655,7 @@ std::optional<StoredJK> StoredJK::create_streaming(const std::filesystem::path& 
   const Shells O(m->basis);
   std::vector<PairIJ> all;
   std::vector<std::uint32_t> orig;
-  const auto tab = plan_storage(*m, O, opt.nthreads, all, orig);
+  const auto tab = plan_storage(*m, O, opt.nthreads, all, orig, sym, "bite::StoredJK::create_streaming");
   if (auto why = buffer_too_small(*m, buffer_bytes)) return fail(reason, *why);
   const Impl& c = *m;
   const uint64_t cap = std::min<uint64_t>(buffer_bytes / 8, c.nword);
@@ -1392,7 +1426,8 @@ void contract(const StoredJK::Impl& m, size_t ndens, const double* D, double* J,
                      static_cast<uint32_t>(O.v[m.pairs[q].j].offset), kshape[q]};
 
   // fixed chunks of whole bra rows, from the numbers of stored values only (thread-count and density independent)
-  // shortcut: a chunk is at least one bra row (coarse balance if a few rows dominate), split rows if needed
+  // shortcut: a chunk is at least one bra row (coarse balance if a few rows dominate; with a symmetry only one pair
+  // per orbit has a row: benzene def2-SVP D6h, best speed-up 11 of 16 and 15 of 32 threads), split rows if needed
   const size_t np = m.pairs.size();
   std::vector<double> rowcost(np);
   for (size_t p = 0; p < np; ++p) rowcost[p] = 1.0 + static_cast<double>((m.cum[p + 1] - m.cum[p]) * m.cum[m.nq[p]]);
@@ -1771,6 +1806,8 @@ void drv::sjk::set_streaming_fault(long task) { g_streaming_fault.store(task); }
 
 void StoredJK::contract(size_t ndens, const double* D, double* J, double* K, const ExecOptions& opt) const {
   drv::check_screening(opt.screening, "bite::StoredJK::contract");
+  if (!p_->image.empty() && opt.nonsymmetric_k)
+    throw std::invalid_argument("bite::StoredJK::contract: nonsymmetric_k cannot be combined with a symmetry");
   drv::sjk::contract(*p_, ndens, D, J, K, opt);
 }
 
@@ -1797,19 +1834,25 @@ void StoredJK::save(const std::filesystem::path& path) const {
 }
 
 std::optional<StoredJK> StoredJK::load(const std::filesystem::path& path, const Basis& orb, const ExecOptions& opt,
-                                       size_t budget_bytes, std::string* reason) {
-  return open_file(path, orb, opt, budget_bytes, false, reason);
+                                       size_t budget_bytes, std::string* reason, const ShellSymmetry* sym) {
+  return open_file(path, orb, opt, budget_bytes, false, reason, sym);
 }
 
 std::optional<StoredJK> StoredJK::open_streaming(const std::filesystem::path& path, const Basis& orb,
-                                                 const ExecOptions& opt, size_t buffer_bytes, std::string* reason) {
-  return open_file(path, orb, opt, buffer_bytes, true, reason);
+                                                 const ExecOptions& opt, size_t buffer_bytes, std::string* reason,
+                                                 const ShellSymmetry* sym) {
+  return open_file(path, orb, opt, buffer_bytes, true, reason, sym);
 }
 
 /// load (stream = false: `bytes` is the budget for everything) or open_streaming (`bytes` = value buffer)
 std::optional<StoredJK> StoredJK::open_file(const std::filesystem::path& path, const Basis& orb, const ExecOptions& opt,
-                                            size_t bytes, bool stream, std::string* reason) {
-  drv::check_exec(opt, stream ? "bite::StoredJK::open_streaming" : "bite::StoredJK::load");
+                                            size_t bytes, bool stream, std::string* reason,
+                                            const ShellSymmetry* sym) {
+  const char* const who = stream ? "bite::StoredJK::open_streaming" : "bite::StoredJK::load";
+  drv::check_exec(opt, who);
+  // the checks of the operations, before the file is looked at (the geometry was checked when it was written)
+  std::vector<std::uint32_t> rep;
+  if (drv::has_symmetry(sym)) rep = drv::pair_orbits(orb, *sym, who);
   const size_t budget_bytes = stream ? SIZE_MAX : bytes;
   std::error_code ec;
   const uint64_t fsize = std::filesystem::file_size(path, ec);
@@ -1817,6 +1860,7 @@ std::optional<StoredJK> StoredJK::open_file(const std::filesystem::path& path, c
   if (ec || !f) return fail(reason, "cannot open " + path.string());
   auto m = std::make_unique<Impl>(orb);
   set_options(*m, opt);
+  if (!rep.empty()) m->image.assign(sym->image, sym->image + sym->order * orb.nshell());
   std::uint64_t h = kSeed;
   auto rd = [&](void* data, size_t len) {
     if (!f.read(static_cast<char*>(data), static_cast<std::streamsize>(len))) return false;
@@ -1853,6 +1897,7 @@ std::optional<StoredJK> StoredJK::open_file(const std::filesystem::path& path, c
     if (m->pairs[p].i >= ns || m->pairs[p].j > m->pairs[p].i || m->nq[p] > p + 1 || !std::isfinite(m->q[p]) ||
         m->q[p] < 0.0 || (p > 0 && m->q[p] > m->q[p - 1]))
       return fail(reason, "inconsistent payload");
+  if (!rep.empty()) set_orbits(*m, rep);
   m->finish(Shells(m->basis));
   if (m->nword != nword) return fail(reason, "inconsistent payload (value count)");
   if (m->memory_bytes() > budget_bytes)

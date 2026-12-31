@@ -22,7 +22,9 @@ namespace bite {
 struct StoredJK::Impl {
   Basis basis;
   double omega = 0.0, tau_b = 0.0;
+  std::vector<std::uint32_t> image;     // symmetry: ShellSymmetry::image (order * nshell), empty without
   std::vector<drv::ctr::PairIJ> pairs;  // kept shell pairs, decreasing Q
+  std::vector<std::uint32_t> ofirst;    // symmetry: first kept pair of the orbit of p (orbits are contiguous), empty without
   std::vector<double> q;                // their Schwarz factors
   std::vector<std::uint64_t> nq;        // stored kets of bra row p: 0 .. nq[p]-1
   // StoredPrecision::Mixed: the kets 0 .. nd[p]-1 of row p are stored as double, nd[p] .. nq[p]-1 as float; empty: all
@@ -48,6 +50,8 @@ struct StoredJK::Impl {
 
   explicit Impl(const Basis& b) : basis(b) {}
 
+  /// Symmetry: pairs in the orbit of p, the last pair of its orbit = the largest orbit weight in row p. 1 without.
+  double row_weight(std::size_t p) const { return ofirst.empty() ? 1.0 : static_cast<double>(p - ofirst[p] + 1); }
   /// Values of block (p, q)
   std::size_t block(std::size_t p, std::size_t q) const { return (cum[p + 1] - cum[p]) * (cum[q + 1] - cum[q]); }
   /// Kets of row p stored as double (the rest, up to nq[p], as float)
@@ -77,7 +81,8 @@ struct StoredJK::Impl {
   /// A block is stored as float if its Schwarz bound Q_p Q_q <= single_limit(tau_b): the rounding error of a value v is
   /// at most 2^-24 |v| <= 2^-24 Q_p Q_q <= tau_b, the bound of a value that is not stored at all. (The cap keeps
   /// 8 |v|, the largest orbit factor included, far inside the range of float for absurd thresholds; below 2^-120 the
-  /// error of a subnormal float, 2^-150, could matter: no float at all.)
+  /// error of a subnormal float, 2^-150, could matter: no float at all.) With a symmetry the bound includes row_weight(p),
+  /// so the rounding of a stored value, which stands for that many quartets, is held to tau_b as well.
   static double single_limit(double tau) { return tau < 0x1p-120 ? 0.0 : std::min(tau * 0x1p24, 0x1p100); }
 
   /// cum, nd, rowoff and nword from pairs, q, nq, tau_b and mixed
@@ -94,7 +99,7 @@ struct StoredJK::Impl {
       for (std::size_t p = 0; p < np; ++p)
         nd[p] = static_cast<std::uint64_t>(
             std::partition_point(q.begin(), q.begin() + static_cast<std::ptrdiff_t>(nq[p]),
-                                 [&](double x) { return lim <= 0.0 || !(this->q[p] * x <= lim); }) -
+                                 [&](double x) { return lim <= 0.0 || !(row_weight(p) * this->q[p] * x <= lim); }) -
             q.begin());
     }
     auto layout = [&] {
@@ -116,7 +121,7 @@ struct StoredJK::Impl {
   std::size_t index_bytes() const {
     const std::size_t np = pairs.size();
     return np * (sizeof(drv::ctr::PairIJ) + sizeof(double) + sizeof(std::uint64_t)) +
-           (2 * (np + 1) + nd.size()) * sizeof(std::uint64_t);
+           (2 * (np + 1) + nd.size()) * sizeof(std::uint64_t) + ofirst.size() * sizeof(std::uint32_t);
   }
   /// Bytes of the object with its values in memory
   std::size_t memory_bytes() const { return index_bytes() + static_cast<std::size_t>(nword) * 8; }

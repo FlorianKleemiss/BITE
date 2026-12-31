@@ -289,7 +289,7 @@ definitions: conventions sections 4 and 5.
 | `DensityFitter(aux, FitOptions)` | factorises `M` once; `fit(orb, D, &results)`, `solve(...)`, `coulomb_matrix(...)` |
 | `fit_density(orb, aux, D, opt)` | one-shot fit |
 | `coulomb_matrix_ri(orb, aux, D)` | RI-J with the Coulomb-metric fit |
-| `build_jk(orb, D, want_j, want_k)` | `J`, `K` from four-centre integrals, integral-direct, 8-fold symmetric; many densities (e.g. CPHF right-hand sides) belong in ONE call: each quartet is computed once for all (69 densities: 0.07 of the time of 69 calls, `fock.hpp`) |
+| `build_jk(orb, D, want_j, want_k)` | `J`, `K` from four-centre integrals, integral-direct, 8-fold symmetric; many densities (e.g. CPHF right-hand sides) belong in ONE call: each quartet is computed once for all (69 densities: 0.07 of the time of 69 calls, `fock.hpp`). Optional `ShellSymmetry` (also on `StoredJK`): only symmetry-unique quartets; the result is then a skeleton that the caller averages over the group, and the density must be invariant (`fock.hpp`, SYMMETRY; C++ only) |
 | `function_integrals(basis)` | `int chi_mu d^3r` |
 
 `FitOptions`: `metric` (`Coulomb`: default; `Overlap`), `exec` (threads, `omega`, screening),
@@ -1027,6 +1027,8 @@ The choice depends on the basis, `omega` and the threshold only: results are bit
 the in-memory and streaming forms. Mixed and Full differ in the last digits that the threshold leaves open. Choose `Full`
 to reproduce earlier bits, to read files written before the format changed (version 1), or to compare `StoredJK` with
 `build_jk` to rounding at a loose threshold; with screening off both settings are the same.
+With a `ShellSymmetry` the stored values carry the orbit weight; the bound that decides includes the size of the bra
+pair's orbit, so the rounding error of the skeleton matrices keeps the bound above, and fewer blocks are floats.
 The iteration count of an SCF with tight criteria can vary with the last digits in both modes (sucrose B3LYP/def2-SVP in
 DUSK: 18 or 23); neither mode needs more iterations on average (`docs/benchmarks.md`, W53 M5).
 
