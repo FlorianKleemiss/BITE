@@ -61,7 +61,7 @@ constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
 // The 240 s no-progress limit is multiplied by BITE_TEST_TIME_SCALE (env, default 1; docs/verification.md).
 struct Watchdog {
   std::atomic<std::uint64_t> ticks{0};
-  std::atomic<const char*> what{"-"};
+  std::atomic<const char*> what{nullptr};  // null between the test cases: other tests of the process do not tick
   std::atomic<bool> stop{false};
   std::thread th;
   Watchdog() {
@@ -72,9 +72,10 @@ struct Watchdog {
       while (!stop) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         const auto t = ticks.load();
-        if (t == last) {
+        const char* const w = what.load();
+        if (w && t == last) {
           if (++idle >= limit) {
-            std::fprintf(stderr, "WATCHDOG: no progress for %d s in %s\n", limit, what.load());
+            std::fprintf(stderr, "WATCHDOG: no progress for %d s in %s\n", limit, w);
             std::abort();
           }
         } else {
@@ -99,7 +100,8 @@ std::vector<std::string>& failures() {
   return f;
 }
 void fail_row(const std::string& s) { failures().push_back(s); }
-void report_failures(const char* part) {
+void report_failures(const char* part) {  // at the end of every test case
+  wd().what = nullptr;
   auto& f = failures();
   for (std::size_t i = 0; i < f.size() && i < 80; ++i) MESSAGE(f[i]);
   CHECK_MESSAGE(f.empty(), part << ": " << f.size() << " robustness failures (listed above)");
