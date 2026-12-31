@@ -28,6 +28,7 @@
 
 #include "bite/basis.hpp"
 #include "bite/config.hpp"
+#include "core/portability.hpp"
 #include "drivers/options_check.hpp"
 #include "integrals/workspace.hpp"
 
@@ -35,10 +36,17 @@
 #include <omp.h>
 #endif
 
+// an AVX2 copy must not emit ThreadState::fit as a weak symbol of its own (-O1); baseline code is left as it is
+#if defined(BITE_ISA_AVX2_TU)
+#define BITE_FIT_INLINE BITE_ALWAYS_INLINE
+#else
+#define BITE_FIT_INLINE
+#endif
+
 namespace bite::drv {
 
-/// Per-thread scratch of one source file (ecp.cpp, ao_grid.cpp), kept in the ThreadState so that
-/// release_memory() frees it and retained_bytes() counts it.
+/// Per-thread scratch of one source file (ecp.cpp, ao_grid.cpp), held in the ThreadState. That of ao_grid.cpp is kept
+/// between calls (release_memory() frees it, retained_bytes() counts it), that of ecp.cpp is freed after every call.
 struct Retained {
   virtual ~Retained() = default;
   virtual std::size_t doubles() const noexcept = 0;
@@ -59,7 +67,7 @@ struct ThreadState {
   /// v.resize(n); under a limit the capacity grows to exactly n (no doubling), so that what is held stays what was
   /// needed. Without a limit exactly v.resize(n).
   template <class T>
-  void fit(std::vector<T>& v, std::size_t n) {
+  BITE_FIT_INLINE void fit(std::vector<T>& v, std::size_t n) {
     if (limit != 0 && v.capacity() < n) v.reserve(n);
     v.resize(n);
   }
@@ -78,8 +86,7 @@ struct ThreadState {
     pair_ws.reset_peak();
   }
 
-  /// held() plus the scratch of ecp.cpp and ao_grid.cpp. Not what decides whether a state is kept after a
-  /// call: the ECP angular cache alone may reach kKeepDoubles.
+  /// held() plus the scratch of ecp.cpp (during a call only) and ao_grid.cpp. held() decides whether a state is kept.
   std::size_t retained() const noexcept { return held() + (ecp ? ecp->doubles() : 0) + (ao ? ao->doubles() : 0); }
 
   /// doubles held (workspaces + vectors)
@@ -95,7 +102,8 @@ namespace detail {
 struct Budget {
   int threads = 1;              ///< team size at most
   std::size_t per_thread = 0;   ///< doubles each thread may hold (its ThreadState::retained())
-  std::size_t arena = 0;        ///< doubles reserved up front in the thread's workspace (the estimated arena need)
+  std::size_t arena = 0;        ///< doubles reserved up front in the thread's workspace ws (the estimated need)
+  std::size_t pair = 0;         ///< the same for its second arena pair_ws
   std::size_t arena_limit = 0;  ///< cap on the workspace capacity (per_thread minus the estimated rest)
   std::size_t shared = 0;       ///< doubles of the call's fixed buffers (ThreadNeed::shared)
   std::size_t spare = 0;        ///< doubles of the cap beyond the estimate of ONE thread (shared + total): batch buffers
@@ -114,8 +122,9 @@ inline const Budget*& current_budget() noexcept {
 /// Estimate probe (src/drivers/workspace.cpp): drivers run on the calling thread with fresh thread states whose
 /// high-water marks are recorded here; budgets are not applied while a probe runs.
 struct ProbeRecord {
-  std::size_t total = 0;  ///< largest ThreadState::peak()
-  std::size_t arena = 0;  ///< largest ws.peak() + pair_ws.peak()
+  std::size_t rest = 0;   ///< largest ThreadState::peak() without the arenas (vectors, ecp / ao scratch)
+  std::size_t arena = 0;  ///< largest ws.peak()
+  std::size_t pair = 0;   ///< largest pair_ws.peak()
   std::unique_ptr<ThreadState> st;  ///< the state of every parallel region of the probe (as a real thread keeps it)
   bool busy = false;                ///< st lent out (a nested region gets a fresh state)
 };
@@ -188,12 +197,15 @@ class StateLease {
   }
   ~StateLease() {
     if (probe_) {
-      probe_->total = std::max(probe_->total, p_->peak());
-      probe_->arena = std::max(probe_->arena, p_->ws.peak() + p_->pair_ws.peak());
+      const std::size_t a = p_->ws.peak(), b = p_->pair_ws.peak();
+      probe_->rest = std::max(probe_->rest, p_->peak() - a - b);
+      probe_->arena = std::max(probe_->arena, a);
+      probe_->pair = std::max(probe_->pair, b);
       if (!own_) probe_->busy = false;
     }
     if (!pooled_) return;
     StateSlot& s = state_slot();
+    s.st->ecp.reset();  // its angular tables belong to one geometry and are large (tens of MB): never kept (W53 Q54)
     if (p_->held() > kKeepDoubles) s.st.reset();
     s.busy.store(false, std::memory_order_release);
   }
@@ -210,9 +222,15 @@ class StateLease {
 
 [[noreturn]] void throw_thread_over_limit(const Budget& b, std::size_t held);
 
+/// A new Budget::id, unique in the process (one atomic counter in src/drivers/workspace.cpp). Not a static inside
+/// the WorkspaceBudget constructor: that is a template (one counter per `need` type, i.e. per driver), so the first
+/// capped call of every driver got id 1 and kept the thread state of another driver's capped call (XREV2 F1).
+std::uint64_t next_budget_id() noexcept;
+
 /// Applies a budget to the leased state for one parallel_tasks call: a kept state holding more than the allotment is
-/// replaced by a fresh one, the workspace gets its limit and its estimated need in one block, and the limits are
-/// removed again when the call ends (the state is kept for uncapped calls as usual).
+/// replaced by a fresh one, both arenas get their limit and their estimated need in one block each, and the limits are
+/// removed again when the call ends (the state is kept for uncapped calls as usual). Nothing then grows by doubling, so
+/// what a thread holds does not depend on the order in which it meets the shell tuples (R14 F5).
 class BudgetedState {
  public:
   BudgetedState(ThreadState& st, const Budget* b) : st_(st), b_(b) {
@@ -229,12 +247,14 @@ class BudgetedState {
     }
     st.limit = b->per_thread;
     st.ws.reserve(std::min(b->arena, b->arena_limit));
+    st.pair_ws.reserve(std::min(b->pair, b->per_thread));
     limit_arena();
   }
   ~BudgetedState() {
     if (!b_) return;
     st_.limit = 0;
     st_.ws.set_limit(0);
+    st_.pair_ws.set_limit(0);
   }
   /// After each task: the state must hold at most the allotment.
   void check() const {
@@ -246,11 +266,14 @@ class BudgetedState {
   BudgetedState& operator=(const BudgetedState&) = delete;
 
  private:
-  // the arena may grow into what the thread's other buffers leave of its share (the estimate splits the share
+  // an arena may grow into what the thread's other buffers leave of its share (the estimate splits the share
   // between them, but the arena of the real basis may need more and the buffers less than in the probe)
   void limit_arena() const {
-    const std::size_t other = st_.retained() - st_.ws.capacity();
-    st_.ws.set_limit(b_->per_thread > other ? b_->per_thread - other : 1);
+    const std::size_t held = st_.retained();
+    for (kernel::Workspace* w : {&st_.ws, &st_.pair_ws}) {
+      const std::size_t other = held - w->capacity();
+      w->set_limit(b_->per_thread > other ? b_->per_thread - other : 1);
+    }
   }
   ThreadState& st_;
   const Budget* b_;
@@ -369,6 +392,11 @@ void force_4c_fallback(bool on);
 /// default (256 MiB). Small values force many chunks on small bases. GLOBAL, process-wide setting read at the
 /// start of every point-potential call (affects calls on all threads): test-only, not for production use.
 void set_point_potential_chunk_doubles(std::size_t doubles);
+/// Test hook (ri_exchange.cpp): RiExchange objects made while it is on always take the screened path (threshold > 0 and
+/// finite input). GLOBAL, test-only.
+void set_ri_exchange_always_screen(bool on);
+/// Test hook: the next RiExchange task number `task` throws std::runtime_error (once); < 0: off. GLOBAL, test-only.
+void set_ri_exchange_fault(long task);
 /// Test hook (point_potential.cpp): the paths of issue #47 in point_potential / contract_point_potential (block
 /// tests of the screening, gathered contraction of partly kept blocks) on (default) or off. Off runs the per-point
 /// rule alone and the indexed contraction; the results are bit-identical either way. GLOBAL, process-wide, test-only.
@@ -422,7 +450,7 @@ inline int resolve_threads(int nthreads) {
 }
 
 /// Per-thread scratch (doubles) one thread of a driver needs: everything its ThreadState holds (total) and the
-/// part of it in the workspace arenas (arena).
+/// parts of it in the arenas ws (arena) and pair_ws (pair).
 struct ThreadNeed {
   std::size_t total = 0;
   std::size_t arena = 0;
@@ -430,6 +458,7 @@ struct ThreadNeed {
   /// chunk accumulators, the multipole_hessian slots; part of the smallest working set). workspace_bytes adds them
   /// once; the budget takes them off the cap before it divides the rest over the threads.
   std::size_t shared = 0;
+  std::size_t pair = 0;
 };
 
 [[noreturn]] void throw_budget_too_small(const char* where, std::size_t cap_bytes, std::size_t need_bytes);
@@ -444,6 +473,10 @@ Basis envelope_basis(const Basis& b, int ncentre);
 
 /// Points per task of the point-potential drivers (src/drivers/point_potential.cpp; used by the estimate).
 inline constexpr std::size_t kPointPotentialBlock = 128;
+/// Small products of the point-potential drivers (tgemm, and the only ones PointPotentialGrid keeps): at most this many
+/// Hermite rows K = nprim nherm, and nrows K at most kPointPotentialSmallWork. Used by the estimate.
+inline constexpr std::size_t kPointPotentialSmallK = 256;
+inline constexpr std::size_t kPointPotentialSmallWork = 1024;
 
 /// ExecOptions::workspace_bytes_max for one driver call (RAII, on the calling thread; nests). With a limit, need()
 /// (-> ThreadNeed, the estimate of bite::workspace_bytes for one thread) is evaluated and the team is cut to
@@ -471,6 +504,7 @@ class WorkspaceBudget {
     b_.total = n.total;
     b_.rest = n.total > n.arena ? n.total - n.arena : 0;
     b_.arena = n.arena;
+    b_.pair = n.pair;
     b_.shared = n.shared;
     // batch buffers: what the cap leaves beyond the estimate of ONE thread, a function of the cap and the problem
     // only (never of the thread count, the environment or the core count); the team is then cut to what remains
@@ -479,8 +513,7 @@ class WorkspaceBudget {
     set_team(0);
     b_.where = where;
     b_.cap_bytes = opt.workspace_bytes_max;
-    static std::atomic<std::uint64_t> next_id{0};
-    b_.id = next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+    b_.id = detail::next_budget_id();
     prev_ = detail::current_budget();
     detail::current_budget() = &b_;
     active_ = true;
@@ -494,7 +527,7 @@ class WorkspaceBudget {
   /// A batched driver took `bytes` of batch buffers (budget_batch_bytes; at most the spare room, so one thread still
   /// fits): the team is cut to what the rest of the cap holds. Call before the first parallel region.
   void reserve(std::size_t bytes) const noexcept {
-    if (active_) set_team((bytes + sizeof(double) - 1) / sizeof(double));
+    if (active_) set_team(std::min((bytes + sizeof(double) - 1) / sizeof(double), b_.spare));
   }
   int threads() const noexcept { return b_.threads; }
 

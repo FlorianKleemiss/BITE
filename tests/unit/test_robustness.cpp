@@ -61,7 +61,7 @@ constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
 // The 240 s no-progress limit is multiplied by BITE_TEST_TIME_SCALE (env, default 1; docs/verification.md).
 struct Watchdog {
   std::atomic<std::uint64_t> ticks{0};
-  std::atomic<const char*> what{"-"};
+  std::atomic<const char*> what{nullptr};  // null between the test cases: other tests of the process do not tick
   std::atomic<bool> stop{false};
   std::thread th;
   Watchdog() {
@@ -72,9 +72,10 @@ struct Watchdog {
       while (!stop) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         const auto t = ticks.load();
-        if (t == last) {
+        const char* const w = what.load();
+        if (w && t == last) {
           if (++idle >= limit) {
-            std::fprintf(stderr, "WATCHDOG: no progress for %d s in %s\n", limit, what.load());
+            std::fprintf(stderr, "WATCHDOG: no progress for %d s in %s\n", limit, w);
             std::abort();
           }
         } else {
@@ -99,7 +100,8 @@ std::vector<std::string>& failures() {
   return f;
 }
 void fail_row(const std::string& s) { failures().push_back(s); }
-void report_failures(const char* part) {
+void report_failures(const char* part) {  // at the end of every test case
+  wd().what = nullptr;
   auto& f = failures();
   for (std::size_t i = 0; i < f.size() && i < 80; ++i) MESSAGE(f[i]);
   CHECK_MESSAGE(f.empty(), part << ": " << f.size() << " robustness failures (listed above)");
@@ -136,6 +138,7 @@ BArgs aux_args() {
 }
 
 int64_t N = 13, M = 20, NSH = 5, ASH = 6;
+constexpr double kGridPts[9] = {0.3, 0.2, 0.5, 0.1, 0.4, 0.9, 1.3, -0.2, 0.7};  // the PTS slot's points
 constexpr int64_t NATOM = 2;
 std::size_t CAP = std::size_t{1} << 19;
 
@@ -146,6 +149,7 @@ struct Handles {
   bite_fitter* fit = nullptr;
   bite_point_potential_plan* plan = nullptr;
   bite_stored_jk* stored = nullptr;
+  bite_point_potential_grid* grid = nullptr;  // on the 3 points of the PTS slot
   Handles() {
     BArgs o, a = aux_args();
     REQUIRE(o.call(&orb) == 0);
@@ -175,6 +179,7 @@ struct Handles {
     eo.nthreads = 1;
     REQUIRE(bite_point_potential_plan_create(&plan, orb, &eo) == 0);
     REQUIRE(bite_stored_jk_create(&stored, orb, int64_t{1} << 30, &eo) == 0);
+    REQUIRE(bite_point_potential_grid_create(&grid, plan, 3, kGridPts, nullptr, 0, INT64_MAX, &eo) == 0);
   }
   ~Handles() {
     bite_basis_destroy(orb);
@@ -189,6 +194,7 @@ struct Handles {
     bite_fitter_destroy(fit);
     bite_point_potential_plan_destroy(plan);
     bite_stored_jk_destroy(stored);
+    bite_point_potential_grid_destroy(grid);  // after its plan: the grid shares the plan's state
   }
 };
 Handles& H() {
@@ -202,10 +208,11 @@ struct Cur {
   const bite_fitter* fit;
   const bite_point_potential_plan* plan;
   const bite_stored_jk* stored;
+  const bite_point_potential_grid* grid;
 };
 Cur g{};
 void use_default() {
-  g = {H().orb, H().aux, H().orb_cart, H().aux_cart, H().fit, H().plan, H().stored};
+  g = {H().orb, H().aux, H().orb_cart, H().aux_cart, H().fit, H().plan, H().stored, H().grid};
   N = 13;
   M = 20;
   NSH = 5;
@@ -217,6 +224,7 @@ struct Alt {
   bite_fitter* fit = nullptr;
   bite_point_potential_plan* plan = nullptr;
   bite_stored_jk* stored = nullptr;
+  bite_point_potential_grid* grid = nullptr;
   int64_t n = 0, m = 0;
   static BArgs two(int l0, int l1, double e0, int spherical) {
     BArgs a;
@@ -246,10 +254,11 @@ struct Alt {
     if (bite_fitter_create(&fit, aux, &fo)) fit = nullptr;
     if (bite_point_potential_plan_create(&plan, orb, &eo)) plan = nullptr;
     if (bite_stored_jk_create(&stored, orb, int64_t{1} << 31, &eo)) stored = nullptr;
+    if (plan && bite_point_potential_grid_create(&grid, plan, 3, kGridPts, nullptr, 0, INT64_MAX, &eo)) grid = nullptr;
     return true;
   }
   void use(std::size_t cap) {
-    g = {orb, aux, orb_cart, aux_cart, fit, plan, stored};
+    g = {orb, aux, orb_cart, aux_cart, fit, plan, stored, grid};
     N = n;
     M = m;
     NSH = 2;
@@ -264,6 +273,7 @@ struct Alt {
     bite_fitter_destroy(fit);
     bite_point_potential_plan_destroy(plan);
     bite_stored_jk_destroy(stored);
+    bite_point_potential_grid_destroy(grid);
   }
 };
 
@@ -315,6 +325,7 @@ struct Ctx {
   const bite_fitter* fit;
   const bite_point_potential_plan* plan;
   const bite_stored_jk* stored;
+  const bite_point_potential_grid* grid;
   bite_exec_options o;
   bool opts_null = false;
   std::array<Arr, NSLOT> a;
@@ -324,7 +335,7 @@ struct Ctx {
   int64_t idx[4] = {2, 1, 3, 0};
   int64_t nw = 0, npair_out = 0;
   double omega = 0.0, threshold = 1e-8;
-  Ctx() : orb(g.orb), aux(g.aux), eng(H().eng), deng(H().deng), fit(g.fit), plan(g.plan), stored(g.stored) {
+  Ctx() : orb(g.orb), aux(g.aux), eng(H().eng), deng(H().deng), fit(g.fit), plan(g.plan), stored(g.stored), grid(g.grid) {
     const int64_t k = std::min<int64_t>(NSH, ASH);
     for (int i = 0; i < 4; ++i) idx[i] = std::array<int64_t, 4>{2, 1, 3, 0}[i] % k;
     bite_exec_options_init(&o);
@@ -362,6 +373,7 @@ enum Tag : unsigned {
   T_QRANGE = 1u << 25,
   T_THR = 1u << 27,      // a plain threshold argument (ao_shell_radii)
   T_NULLOUT = 1u << 26,  // a NULL output is a size / count query (success)
+  T_GRID = 1u << 28,     // a bite_point_potential_grid handle (on the PTS slot's 3 points)
 };
 
 struct InSpec {
@@ -625,6 +637,7 @@ void run_row(const Row& r) {
   if (m & T_FIT) mut("fitter NULL", REJECT, 1, [](Ctx& c) { c.fit = nullptr; });
   if (m & T_PLAN) mut("plan NULL", REJECT, 1, [](Ctx& c) { c.plan = nullptr; });
   if (m & T_STORED) mut("stored NULL", REJECT, 1, [](Ctx& c) { c.stored = nullptr; });
+  if (m & T_GRID) mut("grid NULL", REJECT, 1, [](Ctx& c) { c.grid = nullptr; });
   if (m & T_OPTS) {
     mut("opts NULL", ANY, 0, [](Ctx& c) { c.opts_null = true; });
     mut("nthreads 4097", REJECT, 1, [](Ctx& c) { c.o.nthreads = 4097; });
@@ -867,6 +880,16 @@ std::vector<Row> rows() {
       [](Ctx& c) {
         return bite_point_potential_plan_contract_multi(c.plan, c.npts, PD(PTS), c.ndens, DP(F), DW(O1), OP);
       });
+  add("bite_point_potential_grid_create", T_PLAN | P | T_NPTS, 0, {pts, Sp{F, 3 * N, true}}, {}, {}, [](Ctx& c) {
+    bite_point_potential_grid* gr = nullptr;
+    const int st = bite_point_potential_grid_create(&gr, c.plan, c.npts, PD(PTS), DP(F), INT64_MAX, OP);
+    bite_point_potential_grid_destroy(gr);
+    return st;
+  });
+  add("bite_point_potential_grid_contract", T_GRID | P, 0, {Sp{F, 3 * N}}, {O1}, {},
+      [](Ctx& c) { return bite_point_potential_grid_contract(c.grid, DP(F), DW(O1), OP); });
+  add("bite_point_potential_grid_contract_multi", T_GRID | P | T_NDENS, 0, {Sp{F, 3 * N}}, {O1}, {},
+      [](Ctx& c) { return bite_point_potential_grid_contract_multi(c.grid, c.ndens, DP(F), DW(O1), OP); });
 
   // ---- engines
   add("bite_engine_overlap", T_ENG | T_ORB | T_IDX, 2, {}, {O1}, {},
@@ -2094,6 +2117,32 @@ TEST_CASE("robustness: remaining C functions") {
     bad.nthreads = 5000;
     if (bite_point_potential_plan_create(&p, orb, &bad) == 0) fail_row("plan_create with bad options accepted");
   }
+  {  // grid creation and accessors (W52 Q42)
+    bite_point_potential_grid* gr = nullptr;
+    const bite_point_potential_plan* pl = H().plan;
+    if (bite_point_potential_grid_create(&gr, nullptr, 3, kGridPts, nullptr, 0, 0, &o) == 0) fail_row("grid_create(NULL plan) accepted");
+    if (bite_point_potential_grid_create(nullptr, pl, 3, kGridPts, nullptr, 0, 0, &o) == 0) fail_row("grid_create(out NULL) accepted");
+    for (int64_t b : {int64_t{-1}, kMin})
+      if (bite_point_potential_grid_create(&gr, pl, 3, kGridPts, nullptr, 0, b, &o) == 0) fail_row("grid budget negative accepted");
+    if (bite_point_potential_grid_create(&gr, pl, 3, kGridPts, nullptr, 5, 0, &o) == 0) fail_row("grid nhint without hint accepted");
+    for (int64_t b : {int64_t{0}, int64_t{1}, kMax}) {
+      if (bite_point_potential_grid_create(&gr, pl, 3, kGridPts, nullptr, 0, b, &o) != 0) fail_row("grid budget " + std::to_string(b) + " rejected");
+      int64_t v = -1;
+      if (bite_point_potential_grid_npts(gr, &v) != 0 || v != 3) fail_row("grid_npts wrong");
+      if (bite_point_potential_grid_memory_bytes(gr, &v) != 0 || v <= 0) fail_row("grid_memory_bytes wrong");
+      bite_point_potential_grid_destroy(gr);
+      gr = nullptr;
+    }
+    int64_t v = 0;
+    if (bite_point_potential_grid_npts(nullptr, &v) == 0) fail_row("grid_npts(NULL) accepted");
+    if (bite_point_potential_grid_npts(H().grid, nullptr) == 0) fail_row("grid_npts(out NULL) accepted");
+    if (bite_point_potential_grid_memory_bytes(nullptr, &v) == 0) fail_row("grid_memory_bytes(NULL) accepted");
+    if (bite_point_potential_grid_memory_bytes(H().grid, nullptr) == 0) fail_row("grid_memory_bytes(out NULL) accepted");
+    if (bite_point_potential_grid_destroy(nullptr) != 0) fail_row("grid_destroy(NULL) failed");
+    bite_exec_options bad = o;
+    bad.nthreads = 5000;
+    if (bite_point_potential_grid_create(&gr, pl, 3, kGridPts, nullptr, 0, 0, &bad) == 0) fail_row("grid_create with bad options accepted");
+  }
   {  // fitter and stored creation
     bite_fitter* f = nullptr;
     bite_fit_options fo;
@@ -2251,6 +2300,29 @@ TEST_CASE("robustness: handle lifetimes and recycled addresses") {
     bite_point_potential_plan_destroy(plan);
     bite_fitter_destroy(fit);
     bite_stored_jk_destroy(st);
+  }
+  {  // a grid shares its plan's state: usable after the plan (and the basis) are destroyed (W52 Q42; ASan in san.sh)
+    bite_basis* ob = nullptr;
+    REQUIRE(BArgs{}.call(&ob) == 0);
+    bite_point_potential_plan* plan = nullptr;
+    bite_point_potential_grid* full = nullptr;
+    bite_point_potential_grid* none = nullptr;  // budget 0: every (pair, block) from the plan's pair data per call
+    REQUIRE(bite_point_potential_plan_create(&plan, ob, &o) == 0);
+    REQUIRE(bite_point_potential_grid_create(&full, plan, 2, pts.data(), nullptr, 0, INT64_MAX, &o) == 0);
+    REQUIRE(bite_point_potential_grid_create(&none, plan, 2, pts.data(), nullptr, 0, 0, &o) == 0);
+    const std::size_t n2 = 2 * 13;
+    std::vector<double> F(n2), g0(n2), g1(n2), g2(n2);
+    for (std::size_t k = 0; k < n2; ++k) F[k] = 0.1 + 0.01 * static_cast<double>(k % 7);
+    REQUIRE(bite_point_potential_plan_contract(plan, 2, pts.data(), F.data(), n2, g0.data(), n2, &o) == 0);
+    bite_point_potential_plan_destroy(plan);
+    bite_basis_destroy(ob);
+    std::vector<double> junk(1 << 14, 0.5);  // reuse the freed memory
+    CHECK(bite_point_potential_grid_contract(full, F.data(), n2, g1.data(), n2, &o) == 0);
+    CHECK(bite_point_potential_grid_contract(none, F.data(), n2, g2.data(), n2, &o) == 0);
+    CHECK(std::memcmp(g0.data(), g1.data(), n2 * 8) == 0);
+    CHECK(std::memcmp(g0.data(), g2.data(), n2 * 8) == 0);
+    bite_point_potential_grid_destroy(full);
+    bite_point_potential_grid_destroy(none);
   }
   {  // C++: the same
     PointPotentialPlan* plan = nullptr;

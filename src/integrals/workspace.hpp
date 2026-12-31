@@ -31,6 +31,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/cpu_features.h"
+
 #if defined(_MSC_VER) && !defined(__clang__)
 #define BITE_WS_NOINLINE __declspec(noinline)
 #else
@@ -152,6 +154,12 @@ class Workspace {
     reset_peak();
   }
   bool tracking() const noexcept { return track_; }
+  /// With tracking: counts n more doubles as allocated now, without allocating them. For a kernel whose layout (and so
+  /// its size) depends on more than the shell classes: it notes the bound over the layouts, so that the peak of a probe
+  /// with the most primitives bounds the calls with fewer (bite::workspace_bytes).
+  BITE_ISA_INTERNAL void note(std::size_t n) noexcept {
+    if (track_ && depth() + n > peak_) peak_ = depth() + n;
+  }
   /// Cap on capacity() in doubles (0: none); see the header comment. Does not shrink what is already held.
   void set_limit(std::size_t doubles) noexcept { limit_ = doubles; }
   std::size_t limit() const noexcept { return limit_; }

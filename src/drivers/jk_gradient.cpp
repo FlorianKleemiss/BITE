@@ -12,6 +12,10 @@
 // Only atom sums enter the gradient: a ket pair on one atom needs no (ab|dC cd) call (C + D = -(A + B)), a bra
 // pair on one atom with a two-atom ket takes one (ab|dC dD cd) call instead of both, and a quartet on a single
 // atom contributes nothing (skipped).
+// Ket batches: the quartets of one bra row and one ket tile whose two pairs make_tile_grad_pair takes (L <= 2, spherical,
+// segmented) share one kernel::coulomb_4c_tile_grad call per ket L, which returns all four centre pieces of every ket; the
+// others make the calls above. The pieces are added in ket order whichever path a quartet takes, and a ket's pieces do not
+// depend on the other kets of the call.
 // Every chunk sums into its own [natom][3] slot; slots are added in chunk order: bit-identical for every
 // thread count.
 #include <algorithm>
@@ -21,12 +25,14 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "core/result_buffer.hpp"
 #include "drivers/contracted_detail.hpp"
 #include "drivers/parallel.hpp"
 #include "drivers/options_check.hpp"
+#include "drivers/quartet_common.hpp"
 #include "drivers/screening.hpp"
 #include "bite/derivatives.hpp"
 #include "integrals/deriv_kernels.hpp"
@@ -40,31 +46,15 @@ using drv::parallel_for;
 using drv::parallel_tasks;
 using drv::ThreadState;
 using kernel::Workspace;
+using drv::row_of;
+using drv::tri;
+using drv::view_schwarz;
 using std::size_t;
 
 constexpr std::uint64_t kMaxChunks = 512;
 constexpr std::uint64_t kTile = 32;  // ket pairs per cache tile inside a chunk
-
-inline std::uint64_t tri(std::uint64_t p) { return p * (p + 1) / 2; }
-
-/// row p of linear quartet index L = p(p+1)/2 + q, q <= p
-inline std::uint64_t row_of(std::uint64_t L) {
-  auto p = static_cast<std::uint64_t>((std::sqrt(8.0 * static_cast<double>(L) + 1.0) - 1.0) / 2.0);
-  while (tri(p) > L) --p;
-  while (tri(p + 1) <= L) ++p;
-  return p;
-}
-
-/// sqrt(max diagonal of (v|v)) of a pair-data view (plain pair or derivative view): exact Schwarz factor
-double view_schwarz(const kernel::ShellPairData& v, double omega, Workspace& ws) {
-  if (v.nprim == 0 || v.E == nullptr) return 0.0;
-  Workspace::Scope sc(ws);
-  double* dg = ws.alloc(static_cast<size_t>(v.nrows));
-  kernel::coulomb_4c_diag(v, omega, ws, dg);
-  double m = 0.0;
-  for (int r = 0; r < v.nrows; ++r) m = std::max(m, std::fabs(dg[r]));
-  return std::sqrt(m);
-}
+constexpr size_t kTileW = 9 * 12;    // weights of one ket of a ket batch: [cd][ab padded to a multiple of 4], L <= 2
+static_assert(kernel::kTileGradMaxL == 2);
 
 void check_atoms(const Shells& S, int natom) {
   if (natom < 0) throw std::invalid_argument("bite: natom must be >= 0");
@@ -144,14 +134,17 @@ void gradient_impl(const Basis& orb, std::size_t nterm, const double* Da, const 
     for (std::uint32_t j = 0; j <= i; ++j) all.push_back({i, j});
   const size_t np = all.size();
   std::vector<kernel::DerivPair> dp(np);
+  std::vector<kernel::TileGradPair> tp(np);  // base == null: not for the ket batches
   std::vector<drv::PooledArena> arena(std::min<size_t>(np, 64));
   // shortcut: da, db and dab are built for every pair although db is never used (bra role: dab; ket role: da,
   // or dab when the bra pair is on one atom), about 1.3x the pair-data memory of the minimum (set-up is ~1 % of
   // the time); drop db (a kernel-side "dab without db" need bit) if memory matters.
   parallel_tasks(arena.size(), nt, [&](size_t c, ThreadState&) {
-    for (size_t p = c; p < np; p += arena.size())
+    for (size_t p = c; p < np; p += arena.size()) {
       dp[p] = kernel::make_deriv_pair(O.v[all[p].i], O.v[all[p].j], O.ang, kernel::kPairNeedA | kernel::kPairNeedB,
                                       *arena[c]);
+      tp[p] = kernel::make_tile_grad_pair(dp[p], *arena[c]);
+    }
   });
   std::vector<double> q(scr ? np : 0), qd(scr ? np : 0);
   double qmax = 0.0, qdmax = 0.0;
@@ -229,8 +222,12 @@ void gradient_impl(const Basis& orb, std::size_t nterm, const double* Da, const 
 
   parallel_tasks(nch, nt, [&](size_t ch, ThreadState& st) {
     double* g = part.data() + ch * g3;
+    auto degeneracy = [&](size_t p, size_t r) {
+      const PairIJ b = all[kept[p]], k = all[kept[r]];
+      return (b.i != b.j ? 2.0 : 1.0) * (k.i != k.j ? 2.0 : 1.0) * (p != r ? 2.0 : 1.0);
+    };
+    // one quartet on its own (screening and the one-atom test are the caller's)
     auto quartet = [&](size_t p, size_t r) {
-      if (skip(p, r)) return;
       const PairIJ bra = all[kept[p]], ket = all[kept[r]];
       const kernel::DerivPair& ab = dp[kept[p]];
       const kernel::DerivPair& cd = dp[kept[r]];
@@ -238,10 +235,9 @@ void gradient_impl(const Basis& orb, std::size_t nterm, const double* Da, const 
       const size_t di = O.dim[I], dj = O.dim[Jn], dk = O.dim[Kn], dl = O.dim[Ln];
       const size_t oi = O.v[I].offset, oj = O.v[Jn].offset, ok = O.v[Kn].offset, ol = O.v[Ln].offset;
       const size_t nab = di * dj, skl = dk * dl, nel = nab * skl;
-      const double deg = (I != Jn ? 2.0 : 1.0) * (Kn != Ln ? 2.0 : 1.0) * (p != r ? 2.0 : 1.0);
+      const double deg = degeneracy(p, r);
       const size_t at[4] = {static_cast<size_t>(O.v[I].atom), static_cast<size_t>(O.v[Jn].atom),
                             static_cast<size_t>(O.v[Kn].atom), static_cast<size_t>(O.v[Ln].atom)};
-      if (at[0] == at[1] && at[0] == at[2] && at[0] == at[3]) return;  // one atom: the pieces sum to zero
       // image-averaged weights W[ab][cd]
       st.w.assign(nel, 0.0);
       double* W = st.w.data();
@@ -312,6 +308,82 @@ void gradient_impl(const Basis& orb, std::size_t nterm, const double* Da, const 
         g[3 * at[derived] + x] -= sum;  // translational invariance
       }
     };
+    // image-averaged weights of a ket of a batch: the elements of W above, as [cd][ab], rows padded with zeros
+    auto tile_weights = [&](const PairIJ& bra, const PairIJ& ket, double* W) {
+      const size_t di = O.dim[bra.i], dj = O.dim[bra.j], dk = O.dim[ket.i], dl = O.dim[ket.j];
+      const size_t oi = O.v[bra.i].offset, oj = O.v[bra.j].offset, ok = O.v[ket.i].offset, ol = O.v[ket.j].offset;
+      const size_t pad = (di * dj + 3) & ~size_t{3};
+      std::fill_n(W, dk * dl * pad, 0.0);
+      for (size_t t = 0; t < nterm; ++t) {
+        const double cJ = hj[t], cK = hk[t];
+        if (cJ == 0.0 && cK == 0.0) continue;
+        const double* At = A.data() + t * n2;
+        const double* Bt = B.data() + t * n2;
+        for (size_t c = 0; c < dk; ++c)
+          for (size_t d = 0; d < dl; ++d) {
+            const double *Ac = At + (ok + c) * n, *Bc = Bt + (ok + c) * n, *Ad = At + (ol + d) * n, *Bd = Bt + (ol + d) * n;
+            const double acd = Ac[ol + d], bcd = Bc[ol + d];
+            double* w = W + (c * dl + d) * pad;
+            for (size_t a = 0; a < di; ++a, w += dj) {
+              const double *Aa = At + (oi + a) * n + oj, *Ba = Bt + (oi + a) * n + oj;
+              const double aac = Ac[oi + a], bac = Bc[oi + a], aad = Ad[oi + a], bad = Bd[oi + a];
+              const auto add = [&](auto m) {  // trip count known at compile time (s, p, d)
+                for (size_t b = 0; b < decltype(m)::value; ++b)
+                  w[b] += cJ * (Aa[b] * bcd + acd * Ba[b]) +
+                          cK * (aac * Bd[oj + b] + Ac[oj + b] * bad + aad * Bc[oj + b] + Ad[oj + b] * bac);
+              };
+              if (dj == 1)
+                add(std::integral_constant<size_t, 1>{});
+              else if (dj == 3)
+                add(std::integral_constant<size_t, 3>{});
+              else
+                add(std::integral_constant<size_t, 5>{});
+            }
+          }
+      }
+    };
+    Workspace::Scope chunk_scope(st.ws);
+    double* wbuf = st.ws.alloc(kTile * (kTileW + 12));
+    double* obuf = wbuf + kTile * kTileW;
+    // bra pair p against the kets [lo, hi) of one tile
+    auto row = [&](size_t p, size_t lo, size_t hi) {
+      const PairIJ bra = all[kept[p]];
+      const kernel::TileGradPair& tb = tp[kept[p]];
+      const auto atom = [&](size_t sh) { return O.v[sh].atom; };
+      const bool bra1 = atom(bra.i) == atom(bra.j);
+      kernel::TileGradKet queue[kernel::kTileGradMaxL + 1][kTile];
+      size_t len[kernel::kTileGradMaxL + 1] = {};
+      std::uint32_t todo[kTile];
+      size_t nto = 0;
+      for (size_t r = lo; r < hi; ++r) {
+        if (skip(p, r)) continue;
+        const PairIJ ket = all[kept[r]];
+        const bool ket1 = atom(ket.i) == atom(ket.j);
+        if (bra1 && ket1 && atom(bra.i) == atom(ket.i)) continue;  // one atom: the pieces sum to zero
+        const kernel::TileGradPair& tk = tp[kept[r]];
+        if (tb.base && tk.base) {
+          double* w = wbuf + (r - lo) * kTileW;
+          tile_weights(bra, ket, w);
+          const auto l = static_cast<size_t>(tk.base->L);
+          queue[l][len[l]++] = {&tk, w, obuf + (r - lo) * 12, degeneracy(p, r), !ket1};
+        }
+        todo[nto++] = static_cast<std::uint32_t>(r - lo);
+      }
+      for (size_t l = 0; l <= kernel::kTileGradMaxL; ++l)
+        kernel::coulomb_4c_tile_grad(tb, std::span<const kernel::TileGradKet>(queue[l], len[l]), opt.omega, st.ws);
+      for (size_t i = 0; i < nto; ++i) {
+        const size_t r = lo + todo[i];
+        if (!tb.base || !tp[kept[r]].base) {
+          quartet(p, r);
+          continue;
+        }
+        const PairIJ ket = all[kept[r]];
+        const size_t sh[4] = {bra.i, bra.j, ket.i, ket.j};
+        const double* o = obuf + todo[i] * 12;
+        for (size_t c = 0; c < 4; ++c)
+          for (size_t x = 0; x < 3; ++x) g[3 * static_cast<size_t>(atom(sh[c])) + x] += o[3 * c + x];
+      }
+    };
     const std::uint64_t L0 = bounds[ch], L1 = bounds[ch + 1];
     const std::uint64_t p0 = row_of(L0), q0 = L0 - tri(p0);
     const std::uint64_t pl = row_of(L1 - 1), ql = L1 - 1 - tri(pl);
@@ -319,7 +391,7 @@ void gradient_impl(const Basis& orb, std::size_t nterm, const double* Da, const 
       for (std::uint64_t p = p0; p <= pl; ++p) {
         const std::uint64_t lo = std::max(qb, p == p0 ? q0 : std::uint64_t{0});
         const std::uint64_t hi = std::min(qb + kTile, p == pl ? ql + 1 : p + 1);
-        for (std::uint64_t r = lo; r < hi; ++r) quartet(static_cast<size_t>(p), static_cast<size_t>(r));
+        if (lo < hi) row(static_cast<size_t>(p), static_cast<size_t>(lo), static_cast<size_t>(hi));
       }
   });
   for (size_t c = 0; c < nch; ++c)

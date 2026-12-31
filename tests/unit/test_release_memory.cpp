@@ -6,6 +6,7 @@
 // ecp calls (a state in use is skipped), and a thread that exits takes its
 // kept state with it; after ecp, ao_values, b_tensor, coulomb_4c, kinetic and the point potentials (with and
 // without a plan) on several live threads nothing is kept, checked with retained_bytes() and (glibc) the heap in use.
+// The angular tables of the ECP functions are not kept at all after a call.
 // Also: the coulomb_4c direct-scatter fallback (forced through drv::force_4c_fallback) equals the packed path.
 #include <doctest.h>
 
@@ -195,7 +196,7 @@ TEST_CASE("release_memory from one thread frees the ecp scratch kept by other li
   release_memory();
   REQUIRE(drv::retained_bytes() == 0);
   const std::vector<double> u = ecp(orb, cs, o), g = ecp_gradient(orb, cs, D, o);
-  const std::size_t one = drv::retained_bytes();  // the scratch (angular cache, gradient vectors) of one thread
+  const std::size_t one = drv::retained_bytes();  // the scratch (block buffers) of one thread
   MESSAGE("ecp scratch of one thread: " << one << " bytes");
   REQUIRE(one > 0);
   release_memory();
@@ -274,6 +275,16 @@ std::size_t heap_in_use() {
 #endif
 }
 
+// All heap memory the C library has from the system, free chunks included (0 as above).
+std::size_t heap_from_system() {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33)) && !defined(BITE_TEST_NO_MALLINFO)
+  const struct mallinfo2 mi = mallinfo2();
+  return mi.arena + mi.hblkhd;
+#else
+  return 0;
+#endif
+}
+
 bool close_rel(const std::vector<double>& a, const std::vector<double>& b, double rel) {
   if (a.size() != b.size()) return false;
   double m = 0.0, d = 0.0;
@@ -284,6 +295,45 @@ bool close_rel(const std::vector<double>& a, const std::vector<double>& b, doubl
   return d <= rel * m;
 }
 }  // namespace
+
+// W53 Q54: the angular tables of the ECP functions (20 to 50 MB per thread for W(CO)6) belong to one call. After it the
+// library keeps only small block buffers, and (glibc) the C library has given the memory back to the system instead of
+// holding it as free chunks of the threads' heaps: heap_from_system() counts those too.
+TEST_CASE("ecp, ecp_gradient, ecp_hessian and ecp_deriv_atoms leave no angular tables behind") {
+  const auto at = testing::water();
+  const Basis orb = testing::load_basis(at, "def2-tzvp");
+  EcpCenter c;  // a made-up semi-local potential on the first atom
+  c.position = at[0].position;
+  c.atom = 0;
+  c.potential.lmax = 3;
+  c.potential.local = {{2, 1.0, -0.5}};
+  c.potential.semilocal = {{{2, 2.0, 3.0}}, {{2, 1.5, -1.0}}, {{2, 1.2, 0.7}}};
+  const std::vector<EcpCenter> cs{c};
+  const std::size_t n = orb.nbf();
+  std::vector<double> D(n * n);
+  for (std::size_t i = 0; i < n; ++i)
+    for (std::size_t j = 0; j < n; ++j) D[i * n + j] = 1.0 / (1.0 + static_cast<double>(i + j));
+  const std::vector<int> atoms{0, 1, 2};
+  ExecOptions o;
+  o.nthreads = 4;
+  constexpr std::size_t per_thread = std::size_t{1} << 18;  // 256 KiB of block buffers
+  const std::vector<double> warm = ecp(orb, cs, o);           // starts the team, fills the constant tables
+  for (int k = 0; k < 4; ++k) {
+    INFO("function " << k);
+    release_memory();
+    const std::size_t sys0 = heap_from_system();
+    std::vector<double> r;
+    if (k == 0) r = ecp(orb, cs, o);
+    if (k == 1) r = ecp_gradient(orb, cs, D, o);
+    if (k == 2) r = ecp_hessian(orb, cs, D, o);
+    if (k == 3) r = ecp_deriv_atoms(orb, cs, atoms, o);
+    const std::size_t kept = drv::retained_bytes(), sys = heap_from_system();
+    MESSAGE("kept " << kept << " bytes; heap from the system " << sys0 << " -> " << sys);
+    CHECK(kept <= 4 * per_thread);
+    CHECK(sys <= sys0 + r.size() * sizeof(double) + 4 * per_thread + (std::size_t{2} << 20));
+    if (k == 0) CHECK(same(r, warm));
+  }
+}
 
 // F1: every driver family that keeps memory between calls (ecp, ao_values, the 3c integrals and transform of
 // b_tensor, coulomb_4c, the point potentials with and without a plan in several pair-data chunks, one-electron
@@ -378,7 +428,7 @@ TEST_CASE("release_memory: after ecp, ao_values, b_tensor, 4c and point potentia
       heap0 = heap;  // baseline: every thread, the OpenMP team and the caches of the C library are warm
     } else if (heap0 > 0) {
       // the scratch freed in this round is far above the tolerance (checked), so a buffer that survived would show
-      constexpr std::size_t tol = std::size_t{1} << 19;  // 512 KiB (observed growth between rounds: a few KiB)
+      constexpr std::size_t tol = std::size_t{1} << 18;  // 256 KiB (observed growth between rounds: a few KiB)
       CHECK(heap_kept - heap > 4 * tol);
       CHECK(heap <= heap0 + tol);
     }

@@ -111,7 +111,9 @@ inherits is C++20, the include directories and the OpenMP compile flag.
   `o.buffer_bytes` (= `ExecOptions::buffer_bytes`: cap on the accumulation buffers of `bite_build_jk` and on the
   derivative pair views of `bite_coulomb_4c_hessian`, default 4 GiB, must be >= 0). The cap on the per-thread
   scratch of a call (section 11.2) is not a field: `bite_set_workspace_bytes_max(bytes)` sets it for the later
-  calls of the calling thread (0 = none, the default; `bite_get_workspace_bytes_max(&bytes)` reads it back), so the layout of `bite_exec_options` stays fixed. Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
+  calls of the calling thread (0 = none, the default; `bite_get_workspace_bytes_max(&bytes)` reads it back), so the layout of `bite_exec_options` stays fixed.
+  Neither is the precision of stored integrals (section 11.3): `bite_set_stored_jk_precision(BITE_STORED_MIXED or BITE_STORED_FULL)`, per thread too.
+  Always initialise with `bite_exec_options_init`, never field by field. The same holds for the derivative, gradient, contracted and fitter functions (`bite_fit_options_init`).
   Shell-block engine functions have no options and take a plain `omega` where they have one.
 * **Lengths.** Outputs carry their capacity in doubles (`nout`, `nJ`, `nc`, ...): too small gives
   `BITE_ERR_BUFFER_TOO_SMALL`, nothing is written, and `out = NULL, nout = 0` is a size query. Inputs whose
@@ -578,6 +580,13 @@ in [conventions.md](conventions.md#6-derivative-conventions); the essentials:
     tensor). Equal to the dense general call to <= 1e-13 relative (screening off), bit-identical for every thread
     count; never slower than the better of the dense general call and the `rank` factorised calls (measured, below
     in `docs/benchmarks.md`). C: `bite_coulomb_3c_hessian_lowrank(..., a, na, b, nb, c, nc, rank, ...)`.
+  * General against per-pair route with screening on: the RI-K three-index term from one general call and from the sum
+    of the `nocc (nocc + 1) / 2` factorised calls differ by more than rounding, because each factorised call drops
+    triples against its own weights. Heptane def2-SVP / def2-universal-jkfit, largest absolute difference in
+    Eh/bohr^2: 2.6e-9, 2.1e-11, 2.0e-13 and 4.0e-15 at thresholds 1e-10, 1e-12, 1e-14 and 1e-16 (4.0e-15 with
+    screening off). The error is mostly in the per-pair sum: at 1e-12 it is 2.1e-11 from its own unscreened result,
+    the general call 1.5e-12. So do not expect the two to agree to 1e-12 at threshold 1e-12; compare them with a
+    tighter threshold. The two-index term differs by at most 1.8e-14 at every threshold.
   * `coulomb_4c_hessian(orb, nterm, Da, Db, cj, ck)` = the exact four-centre J/K term
     `sum_t sum_{mn kl} W^t_{mnkl} d^2(mn|kl)` with the densities, weights, symmetry and omega of
     `coulomb_4c_gradient` (J only: `ck = nullptr` or zeros; K only: `cj`; RHF: one term, `Da = Db = D`,
@@ -834,6 +843,9 @@ after a call returns:
 | pair-data arena pool (process-wide) | 256 MiB | arenas beyond the cap are freed when returned |
 | `coulomb_4c` packed scratch buffer (process-wide) | 512 MiB | one buffer; larger ones are freed after the call |
 
+Measured per thread after a call (W(CO)6 / def2-TZVP, def2-universal-jkfit): 0.1 to 4 MB for every driver tried. The ECP
+functions hold more during a call (23 to 48 MB per thread there, at most 64 MiB) and keep none of it (`bite/ecp.hpp`, MEMORY).
+
 With 32 OpenMP threads this is at most about 2.8 GiB (in practice far less: the workspaces only grow to what
 the largest shell tuple needed). `bite::release_memory()` (`drivers.hpp`; C: `bite_release_memory()`)
 frees all of it (in MKL builds also MKL's idle per-thread work buffers, via `mkl_free_buffers()`), e.g. after the integral phase of a program; the next driver call allocates afresh. It is
@@ -874,7 +886,8 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
   estimate in one block per thread and keep every thread within `cap / threads`. A cap below one thread's
   estimate throws `bite::workspace_limit_error` (a `std::bad_alloc`; C: `BITE_ERR_OUT_OF_MEMORY` with the
   message) before any work and before the output is touched; so does, after its task, a thread that needed more
-  than its share (the estimate was too low: a bug, raise the cap). It is a total, not a per-thread value, because a memory limit is a total and a total can always be met
+  than its share (the estimate was too low: a bug, raise the cap), but then the output has already been cleared or
+  partly written and is unspecified (docs/robustness.md section 1). It is a total, not a per-thread value, because a memory limit is a total and a total can always be met
   with fewer threads, while one thread's need cannot be cut.
 * `bite::retained_bytes()` (C: `bite_retained_bytes`): what is held between calls now (11.1);
   `Engine::workspace_bytes()` / `workspace_peak_bytes()` and the `DerivEngine` ones (C: `bite_engine_workspace_bytes`,
@@ -882,7 +895,9 @@ number of MOs. Two functions in `drivers.hpp` let a program count it against its
 
 Not counted (and not capped): the output, the per-call buffers capped by `buffer_bytes` (`build_jk` accumulators,
 `coulomb_4c_hessian` pair views), shell-pair tables and the arena pool (11.1), the `PointPotentialPlan` data
-(`memory_bytes()`) and MKL's buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffer of `contract_point_potential` with fewer than 48 point blocks (the second pair segments' G rows, blocks x `ndens` x nbf x 128 doubles), which is used only when it fits 64 MiB (larger calls run with one segment, so it never exceeds that). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap.
+(`memory_bytes()`), the potentials a `PointPotentialGrid` keeps (`memory_bytes()`, capped by its `budget_bytes`;
+its construction and its calls use the `PointPotential` estimate and cap like `contract_point_potential`) and MKL's
+buffers. `contract_point_potential` / `_gradient` with `ndens > 1` (#46) use the same cap and estimate; `WorkspaceArgs::ndens` adds the per-density F^T / G^T blocks (and, for the gradient, the factor maxima). Not in the estimate either: the per-call buffers of `contract_point_potential` with 2 to 47 point blocks, which keep the G rows of a block's second pair segment when it ends before the first (`ndens` x nbf x 128 doubles each, at most 64 MiB at a time; beyond that the second segment waits for the first, so the bytes never exceed that and the results do not change). The point-potential Hessians, the Overlap metric of `contract_3c_*` and the drivers not listed ignore the cap; among them are `coulomb_4c_gradient` and `StoredJK::create` / `create_streaming` (budget and buffer arguments of their own), whose per-thread scratch, the buffers of their ket batches included, no estimate covers, and the ECP functions (at most 64 MiB of tables per thread during the call, `bite/ecp.hpp`).
 
 Drivers that honour `workspace_bytes_max` (`Workload` is the value for `bite::workspace_bytes` / `args`; `shared` is
 counted once in the estimate and taken off the cap before the threads, the rest is per thread):
@@ -890,11 +905,13 @@ counted once in the estimate and taken off the cap before the threads, the rest 
 | entry points | `Workload` (args) | per thread | `shared` (once) | when the cap is tight |
 |---|---|---|---|---|
 | `build_jk`, `coulomb_3c_packed` / `_pairs`, `b_tensor_*`, `contract_3c_*` (Coulomb), `coulomb_4c_hessian`, `point_potential`, `contract_point_potential` (+ `_gradient`), `mo_eri`, `mo_eri_half` | `BuildJK`, `ThreeCenter`, ..., `MoEri` (#44) | probe + `nbf` parts | 0 | fewer threads, then `workspace_limit_error` |
-| `nuclear_deriv_atoms`, `multipole_deriv_atoms`, `pnucp_deriv_atoms`, `pnucp_gradient` (#45) | `NuclearDerivAtoms` (`natoms` listed atoms, `order`) | probe (buffers grow with `natoms`) | 0 | fewer threads, error |
-| `coulomb_3c_deriv_atoms_density` / `_coefficients`, `coulomb_2c_deriv_atoms` (#51) | `CoulombDerivAtoms` (`aux`, `ndens`, `natoms`; no `aux`: the 2c form on `orb`) | probe | pair weights `ndens n^2 / 2` (3c) | fewer threads; the pair-data phases (256 MiB) shrink to what is left (bit-identical); error |
+| `nuclear_deriv_atoms`, `multipole_deriv_atoms`, `pnucp_deriv_atoms`, `pnucp_gradient` (#45) | `NuclearDerivAtoms` (`natoms` listed atoms, `order`; `ndens` = number of point charges for the `pnucp` ones if there are more than atoms in `orb`) | probe + the buffers that grow with `natoms` and the charges | 0 | fewer threads, error |
+| `coulomb_3c_deriv_atoms_density` / `_coefficients`, `coulomb_2c_deriv_atoms` (#51) | `CoulombDerivAtoms` (`aux`, `ndens`, `natoms`; no `aux`: the 2c form on `orb`) | probe + the buffers that grow with `ndens` and `natoms` | pair weights `ndens n^2 / 2` (3c) | fewer threads; the pair-data phases (256 MiB) shrink to what is left (bit-identical); error |
 | `coulomb_3c_deriv_atoms_mo` / `_half` (i51b) | `CoulombDerivAtomsMo` (`aux`, `natoms`, `nmo` = {nmo1, nmo2}, nmo1 = 0 for `_half`) | probe | one auxiliary shell of work blocks R, T1, T2, Y, W | fewer threads; blocks and phases take what is left (like a smaller `buffer_bytes`: rounding-level deviation about 1e-14), sized from the cap and the problem only (see below), so the same cap gives the same bytes at any `nthreads`, `OMP_NUM_THREADS` or core count; error |
 | `coulomb_4c_deriv_jk` (#49) | `Coulomb4cDerivJK` (`ndens`, `natoms`) | probe on four centres | reduction buffer + one accumulation slot (`2 x 2 ndens natoms 3 nbf^2` doubles) + the shell-pair data of all pairs (measured per shell class, decane/def2-SVP about 215 MB) | fewer threads; the accumulation window shrinks to what is left (bit-identical: chunks are folded in order); error |
 | `coulomb_3c_hessian_general` / `_lowrank`, `coulomb_2c_hessian_general` (#50) | `HessianGeneral` (`aux`, `ndens` = rank, `natoms` = natom; no `aux`: the 2c form on `orb`) | probe over every route | chunk accumulators (`<= 128` upper triangles of `3 natom`, at most 128 MiB), transposed c, rank-1 density | fewer threads; error (the chunk plan is fixed: results are bit-identical, so it cannot shrink) |
+| `RiExchange::exchange` | none: `RiExchange::thread_bytes(R)` | `nbf^2` + `O(nbf (R + 512))` doubles, `R` = columns of all densities | 0 (not counted: `buffer_bytes`, `3 ndens nbf^2` doubles, 2.25 copies of `C`) | fewer threads, error |
+| `RiExchange::exchange_response` | none: `RiExchange::response_thread_bytes(R)` | the larger of `nbf (max(R, 512) + 512)` and `nbf R` doubles | 0 (not counted: the shared buffer `response_buffer_bytes`) | fewer threads, error |
 | `multipole_hessian` | `MultipoleHessian` (`order`, `natoms` = natom) | probe | the larger of the slot array (`<= 32 MiB`) and the chunk accumulators | fewer threads; error |
 
 ```cpp
@@ -944,7 +961,9 @@ How tight: estimate per thread / measured high-water mark of the busiest thread 
 
 The estimate was never below these measurements. It is what a capped call needs, and a capped call (fresh
 scratch, the arena reserved in one block, buffers sized exactly) ran within it in every case tried, including a
-cap of exactly the estimate after uncapped calls. An uncapped call grows its arena and vectors by doubling, so its
+cap of exactly the estimate after uncapped calls and after capped calls of other drivers (until W52 q38 the
+budgets of different drivers could share an id, so a capped call kept another driver's thread state and could
+throw at a cap of exactly its estimate: XREV2 F1). An uncapped call grows its arena and vectors by doubling, so its
 high-water mark can pass the estimate slightly (`build_jk`, water cc-pV6Z, 16 threads: ratio 0.98) and what a
 thread holds can reach about twice the high-water mark. With a cap of a quarter of the uncapped estimate every
 covered driver gave memcmp-identical results on a quarter of the threads, each within its share. The table shows that BITE's own
@@ -976,6 +995,49 @@ bite::parallel_zero(more.data(), more.size(), opt.nthreads);  // the same for me
 std::printf("eri[0] = %.6f, zeroed element = %g\n", eri[0], more[n4 - 1]);
 ```
 
+### 11.3 Stored integrals in mixed precision (`StoredJK`)
+
+`StoredJK` keeps the unique `(ab|cd)` in memory or in a file. `ExecOptions::stored_precision` (C:
+`bite_set_stored_jk_precision`, per thread) decides how, when the object is built:
+
+* `StoredPrecision::Mixed` (default): a shell-quartet block whose Schwarz bound `Q_ab Q_cd` is at most
+  `2^24 x screening.threshold` is kept as `float`, the rest as `double`. Rounding such a value to 24 bits changes it by at
+  most the threshold, as much as the screening may drop altogether.
+* `StoredPrecision::Full`: all `double`.
+
+| 1e-12, def2-SVP, threshold for storage and contraction | Full | Mixed | ratio |
+|---|---|---|---|
+| 52 atoms, 566 functions | 25.61 GB | 16.30 GB | 0.636 |
+| 23 atoms, 280 functions | 3.22 GB | 2.25 GB | 0.70 |
+| the same at threshold 1e-14 | 3.63 GB | 2.77 GB | 0.76 |
+
+Small compact molecules gain little or nothing (water: too few blocks qualify to pay for their index, so the object is
+the Full one). `bytes_needed`, `bytes()`, `min_stream_buffer_bytes`, the memory
+budget and the size of `save` / `create_streaming` files all follow the actual layout, so a spilled tensor shrinks by the
+same factor. `contract` computes in double and is not slower (`docs/benchmarks.md`, W53 M5).
+
+*Error.* With `tau` the storage threshold (contraction threshold not larger), the documented bound of the store holds
+unchanged for both settings, accumulated over all terms of the sum:
+`|J - J_exact|, |K - K_exact| <= nbf^2 tau max(1, max|D|)`. The rounding alone is at most `tau sum|D|`. Measured: at most
+0.74 of `tau` for a single integral, 6.8e-3 of `tau sum|D|` and 1.3e-3 of the documented bound for `J` and `K`
+(`properties.test_stored_jk`). On the 23-atom molecule at 1e-12 the largest error of `J` against a store at 1e-15 is
+1.3e-10 with either setting, that of `K` 2.3e-11 (Full) and 2.7e-11 (Mixed).
+
+The choice depends on the basis, `omega` and the threshold only: results are bit-identical for every thread count and for
+the in-memory and streaming forms. Mixed and Full differ in the last digits that the threshold leaves open. Choose `Full`
+to reproduce earlier bits, to read files written before the format changed (version 1), or to compare `StoredJK` with
+`build_jk` to rounding at a loose threshold; with screening off both settings are the same.
+The iteration count of an SCF with tight criteria can vary with the last digits in both modes (sucrose B3LYP/def2-SVP in
+DUSK: 18 or 23); neither mode needs more iterations on average (`docs/benchmarks.md`, W53 M5).
+
+```cpp
+bite::ExecOptions so;
+so.screening.threshold = 1e-12;
+const std::size_t mixed = bite::StoredJK::bytes_needed(orb, so);
+so.stored_precision = bite::StoredPrecision::Full;
+std::printf("%zu bytes mixed, %zu bytes full\n", mixed, bite::StoredJK::bytes_needed(orb, so));
+```
+
 ## 12. Accuracy
 
 Integrals are evaluated to double precision (target ~1e-14 absolute at the kernels' own accuracy, see the
@@ -986,6 +1048,15 @@ overlap `L = la+lb+lc > 7`, one-electron integrals `la+lb > 8`) where bite stays
 If you compare with libcint, remember that the two programs differ in primitive and block cutoffs
 (libcint: `PTR_EXPCUTOFF`, default 60) and that for cartesian shells with `l >= 2` the *normalisation* differs
 unless you convert the coefficients (migration guide).
+
+**Known accuracy limitations.**
+
+* erfc (omega-attenuated, negative omega) 2c / 3c / 4c integrals lose accuracy for a diffuse function against a tight
+  one at total angular momentum ltot >= 8 (up to 3e-4 relative to the block maximum in synthetic worst cases). Real
+  def2 / aug-cc / cc-pVnZ and fitting bases are not affected (<= 1.1e-13 at |omega| <= 0.5, <= 8e-13 at omega = 1).
+  Design notes: audit Q39_ERFC.md; pinned by the LIMIT_ cases in the accuracy tests, which must keep passing.
+* coulomb_4c_hessian, quartets (ab|ab) on two atoms: the J contribution deviates by about 7.6e-13 on elements of size
+  about 2e-15 (absolute about 1.5e-27); no effect on any Hessian element of relevant size (audit Q36_HESS4C_FIX.md).
 
 ## 13. How it works
 
@@ -1035,13 +1106,64 @@ describe layouts, signs, screening and limits.
 | `relativistic.hpp` | `pnucp` | `sum_x <d_x mu\| V_nuc \|d_x nu>` for spin-free X2C-1e (libcint's `int1e_pnucp`); `l <= 9` |
 | `relativistic.hpp` | `pnucp_deriv_atoms`, `pnucp_gradient` | first derivatives of `pnucp` with respect to atom positions (functions and charges of the atom move): per-atom matrices or contracted with a density (section 8); `l <= 8` |
 | `ecp.hpp`, `basis_io.hpp` | `ecp`, `ecp_gradient`; `load_gaussian94_ecp`, `make_ecp` | semi-local effective core potentials (Stuttgart-Cologne / def2 type, read from Gaussian94 files) and their nuclear gradient |
-| `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM |
+| `stored_jk.hpp` | `StoredJK::bytes_needed`, `create`, `contract`, `save`, `load`; `min_stream_buffer_bytes`, `open_streaming`, `create_streaming` | the unique `(ab\|cd)` stored once, then `J` / `K` for any number of densities with the semantics of `build_jk`; for small molecules with many Fock builds. The streaming forms keep the values in a file and read them back on every `contract` with at most `buffer_bytes` in memory (bit-identical results), for tensors larger than RAM. Small blocks are kept as float (section 11.3) |
 | `density_fitting.hpp` | `DensityFitter::b_tensor_packed`, `b_tensor_pairs` | `B = X (ab\|P)` with `X` the inverse square root of the metric, for RI-MP2 / RI-K style codes |
 | `derivatives.hpp` | `coulomb_4c_gradient` | gradient of `J`- and `K`-type four-centre energies from density pairs, without the derivative tensor |
+| `ri_exchange.hpp` | `RiExchange` (C: `bite_ri_exchange_*`) | the RI exchange matrix `K` of several densities from a stored B tensor, with rigorous per-orbital screening; the exchange of response densities for many perturbations at once (below) |
 | `density_fitting.hpp` | `ri_jk_gradient` | the same for RI-J/K energies of a `DensityFitter` (any omega), without the derivative tensor |
 | `drivers.hpp` | `mo_eri` (C++) | four-centre MO integrals in `out[p][q][r][s]`, from up to four different `[AO][MO]` coefficient matrices, without a dense AO tensor. Pack a subset of columns in a coefficient matrix to compute a slice of the output. |
 | `drivers.hpp` | `mo_eri_half` (C++) | the out-of-core form of `mo_eri`: one integral pass that hands a callback, per bra shell in order, the block transformed over the second, third and fourth indices (`a_size * nmo2 * nmo3 * nmo4` doubles, buffer reused after the call). Write the blocks to disk and finish with `out = C1^T * blocks` in row batches; `mo_eri` gives the same result to round-off but uses the bra pair symmetry, which the shell-ordered stream cannot, so it computes each integral quartet about half as often (unless nmo1 is much larger than nmo2, see the header). The header gives the working memory as a formula in the largest shell size, `nbf`, the MO dimensions and the thread count. |
 | `fourier.hpp` | `fourier_overlap`, `contract_fourier_overlap`, `contract_fourier_overlap_adjoint` (C++) | products of real AOs integrated against `exp(+i k·r)`, as complex shell blocks or contracted structure factors. Pass wave vectors in inverse bohr, including any crystallographic factor of `2π`. The real adjoint maps complex weights back to a real symmetric AO matrix. |
+
+### RI exchange from the B tensor (`RiExchange`)
+
+```cpp
+const std::size_t n = basis.nbf(), nocc = 5, na = 5, nb = 4;
+std::vector<double> Cocc(n * nocc, 0.1), Cab(n * (na + nb), 0.1);  // orbitals, row-major nbf x columns
+const bite::DensityFitter fit(aux);
+const auto pairs = bite::coulomb_3c_significant_pairs(basis, aux, {});
+std::vector<double> B(bite::pair_blocks_size(basis, aux, pairs));
+fit.b_tensor_pairs(basis, pairs, B.data());
+bite::RiExchange rik(basis, fit, pairs, B.data());  // once per geometry; B must stay alive and unchanged
+std::vector<double> K(n * n), Kab(2 * n * n);
+rik.exchange(1, &nocc, Cocc.data(), K.data());      // K of Cocc Cocc^T, no factor 1/2
+const std::size_t no[2] = {na, nb};
+rik.exchange(2, no, Cab.data(), Kab.data());        // UHF: columns [Calpha Cbeta], K alpha then K beta
+
+const std::size_t np = 6;  // response: V[p] = K[Cocc Y[p]^T + Y[p] Cocc^T] Cocc (nbf x nocc) for np perturbations
+std::vector<double> Y(np * n * nocc, 0.1), V(np * n * nocc);
+std::vector<const double*> y;
+std::vector<double*> v;
+for (std::size_t p = 0; p < np; ++p) y.push_back(&Y[p * n * nocc]), v.push_back(&V[p * n * nocc]);
+rik.exchange_response(1, &nocc, Cocc.data(), np, y.data(), v.data());
+```
+
+The columns may carry weights of any sign, so the eigenvectors and eigenvalues of a symmetric difference density work
+as well. `RiExchangeOptions::threshold` (tau, default 1e-10) bounds the error of **every** element of `K[d]` against
+the unscreened result by `tau * ncol[d]`; the measured errors are far smaller (`docs/benchmarks.md`). 0 switches the
+screening off. The columns are localized internally (pivoted Cholesky factor of the density), so canonical orbitals can
+be passed as they are. A compact molecule has nothing to screen: the unscreened path is then chosen automatically, and
+`stats()` tells which one ran and how much work was left. A program with a K builder of its own for that case calls
+`exchange_if_screened()` (C: `bite_ri_exchange_compute_if_screened`) instead: it returns `false` and leaves `K` untouched
+when there is nothing to screen. Results are bit-identical for every thread count and exactly
+symmetric. `buffer_bytes` (default 256 MiB, may change the last bits) holds the half-transformed integrals between
+calls; `release_buffers()` frees them. The scratch per thread is about `nbf^2` doubles (`thread_bytes(R)`), capped in
+total by `RiExchangeOptions::workspace_bytes_max` (fewer threads, then `workspace_limit_error`); in C the cap is the
+one of `bite_set_workspace_bytes_max`. A NaN or infinity in the columns, weights or `B` switches the screening off for
+the call and propagates.
+
+**Response densities.** Coupled-perturbed equations (CPHF, Hessians) need the exchange of `D[p] = C Y[p]^T + Y[p] C^T`, with
+the fixed occupied orbitals `C` and first-order orbitals `Y[p]`, for many perturbations at once, and of it only
+`V[p] = K[D[p]] C`: `exchange_response`, end of the example. The virtual-occupied block is `Cvirt^T V[p]`. Several
+densities (UHF) work as in `exchange()`; the output pointers are then ordered `V[p * ndens + d]`. The call never screens,
+whatever the threshold is: a response has no natural scale, and an iterative solver needs products that are linear in `Y`.
+`C` is half-transformed once per call and each row of `B` is gathered once for several perturbations: pass all perturbations
+of an iteration together. With few columns (occupied orbitals) `K` itself is never formed; with more than about `nbf / 3`
+per density (minimal basis sets) the call takes the way through `K`, which is then cheaper. The blocks of `V` must not
+overlap each other, `C` or `Y` (`std::invalid_argument`). The result is bit-identical for every thread count. Shared memory: `response_buffer_bytes(R,
+npert)`, at most `buffer_bytes` (or `16 (nbf + R) R` doubles if that is more), however large `npert` is; per thread
+`response_thread_bytes(R)`, under the same cap as `exchange()` (both without the packing buffers of the matrix products). C: `bite_ri_exchange_response`,
+`bite_ri_exchange_response_bytes`.
 
 ### Fourth derivatives of the basis functions (Laplacian meta-GGA Hessians)
 
@@ -1082,8 +1204,9 @@ of the pair's centre derivatives there, from Gaussian envelopes of the shell val
 times `max(L_a R_b, L_b R_a)` is below the threshold. Here `L_s` and `R_s` are the largest `|left[g][mu]|` and
 `|right[g][mu]|` over the functions of shell `s` at that point. Every dropped term
 `left[g][mu] right[g][nu] d(mu nu|w_g)` is then below the threshold; the header gives the resulting bounds per
-gradient element. `Screening::off()` or threshold 0 evaluates every pair at every point and gives the bits of the
-unscreened code before issue #42. Results stay bit-identical with and without a plan and for every thread count.
+gradient element. `Screening::off()` or threshold 0 evaluates every pair at every point. The result equals that of the
+unscreened code before issue #42 to rounding, not bit for bit since W52 Q24 (at most 7.8e-15 relative, hexane /
+def2-SVP, 512 points). Results stay bit-identical with and without a plan and for every thread count.
 On a COSX gradient shaped like DUSK's (eicosane / def2-SVP, 16 threads, threshold 1e-12) the call takes
 0.29 of its unscreened time (4.8 s -> 1.39 s) (`docs/benchmarks.md`, issue #42).
 
@@ -1176,6 +1299,46 @@ without it, an 8-point call 0.59, a 64-point call 0.86 and a 512-point call 0.98
 thread; `docs/benchmarks.md`, issue #29). From C: `bite_point_potential_plan_create`, `_evaluate`, `_contract`,
 `_memory_bytes` and `_destroy`, and `_create_with_budget` for the cap (section 2.1; no gradient data).
 
+### The same grid in every SCF iteration
+
+A COSX K build contracts the same grid batches with a new density in every SCF iteration: the point potentials of
+a shell pair and a point block never change, only `F`. `bite::PointPotentialGrid` (W52 Q42) evaluates them once
+per batch and keeps them; `contract_point_potential(grid, F, G, opt)` (and the `ndens` overload) then reads them
+instead of evaluating the Boys function, the Hermite integrals and their product with the pair data again:
+
+```cpp
+const bite::PointPotentialPlan plan(orb);
+const std::vector<double> pts = {0.0, 0.0, 0.0,   0.0, 0.5, -0.5};  // one batch of the grid, x y z per point
+const std::size_t nb = 2;
+std::vector<double> F(nb * n, 1.0), G(nb * n);       // this iteration's F = w X D of the batch
+const std::vector<double> hint(nb * n, 10.0);        // e.g. 10 |F| of the first iteration
+const std::size_t budget = std::size_t{1} << 30;     // bytes this batch's grid may keep (required)
+const bite::PointPotentialGrid grid(plan, nb, pts.data(), budget, hint.data());  // once per batch and geometry
+bite::contract_point_potential(grid, F.data(), G.data());                 // every iteration
+```
+
+The results are bit-identical to `contract_point_potential(plan, nb, pts.data(), F.data(), G.data(), opt)` for every
+`F`, screening threshold, thread count and number of densities: an entry holds exactly the bits the call evaluates
+(every point's column of the Hermite integrals and of their product with the pair data depends on that point only;
+the test `unit.test_point_potential_grid` compares with `memcmp`), and a (pair, block) the call keeps but the grid
+does not hold is evaluated as without it. The grid keeps the (pair, block)s that a call with the factors `hint`
+would evaluate at one point or more (all points of such a block; `nullptr`: factor 1 everywhere, which covers
+calls whose `|F| <= 1`), on the small-product path only (every def2-SVP pair of H to Ne; larger products go through the
+BLAS and are always evaluated). Pass the first iteration's `F` scaled up (x 10) so that later factors stay covered;
+a call with larger factors only takes longer. The fourth argument, `budget_bytes` (required: without a cap a grid
+grows as `npts nbf^2`), caps the bytes kept: over the budget the entries with the most evaluation work per byte
+(contracted pairs) are kept first, the rest is evaluated per call. The sixth argument `opt` sets the threads of the
+construction, the threshold of the selection and `omega` (every call must use the same `omega`, else
+`std::invalid_argument`). Memory: `n_a n_b` doubles per point for every
+kept (pair, block) (`memory_bytes()`, `num_entries()`, `requested_entries()`); at threshold 1e-12 most pairs
+survive, about `0.75 * npts * nbf^2 / 2` doubles: decane / def2-SVP (nbf 250) 1.45 GB per 8192 points, 16 GB for
+D5's 89600 points. On that grid (16 threads) a K build takes 0.30 of the time with the plan (1.34 s -> 0.41 s; UHF
+0.30), with a 3 GB budget 0.67; building the grids costs as much as the time saved in 2.4 iterations (16 threads;
+1 thread 2.7), so the grid pays off from the third iteration on (`docs/benchmarks.md`, W52 Q42). The grid shares the
+plan's state: the plan may be destroyed first. Gradient calls are not covered
+(their integrals of one order higher round differently in the low orders).
+From C: `bite_point_potential_grid_create`, `_contract`, `_contract_multi`, `_npts`, `_memory_bytes`, `_destroy`.
+
 Examples for water / def2-SVP with `n = 24` basis functions.
 
 ```cpp
@@ -1219,5 +1382,18 @@ Here the stored integrals take 429 032 bytes, and `J`, `K` from `StoredJK` agree
 buffer_bytes)` writes it to `path` block by block and returns an object that reads it back on every `contract`,
 holding at most `buffer_bytes` of stored values (at least `StoredJK::min_stream_buffer_bytes(orb)`, the largest
 shell-quartet block); `open_streaming` does the same for a file written earlier by `save` or `create_streaming`.
-The results are bit-identical to the in-memory object. The snippet was compiled against an installed BITE with the
+The results are bit-identical to the in-memory object.
+
+On a slow (network) disk writing that file can take longer than the SCF with `build_jk`. An overload of `create_streaming`
+takes a `bite::StreamWrite` whose `max_seconds` limits the time spent writing (C:
+`bite_stored_jk_create_streaming_limited`). As soon as the measured rate shows that the file would take longer, the
+partial file is removed and the call returns `nullopt` with `limit_exceeded = true` and the rate in `reason`; use `build_jk`
+then. With a limit the data are flushed to the disk while they are written, so that the page cache does not hide its
+speed. The default is no limit.
+
+`save` and `create_streaming` write to a temporary file `<path>.<pid>-<n>.tmp` next to `path` and rename it at the end. It is
+removed after an error, but a killed process leaves it behind and no later run removes it: delete such files by hand.
+
+For larger molecules part of the integrals is kept in single
+precision within the same error bound (section 11.3). The snippet was compiled against an installed BITE with the
 toolchain of section 1 and run (0 warnings).

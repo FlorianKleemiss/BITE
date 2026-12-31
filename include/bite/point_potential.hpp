@@ -33,21 +33,31 @@
 // whole block if its bound at the sphere's nearest distance times the largest factors is below the threshold, and kept
 // at every point without a per-point test if its bound at the farthest distance times the smallest factors is not. Each
 // outcome implies the per-point rule's outcome at every point of the block (compared with a 1e-12 relative margin, far
-// above the rounding), so the skipped (pair, point)s and the results are exactly those of the per-point rule
-// (bit-identical to the code before issue #47 for every threshold and every input; a block with a NaN or infinite
-// coordinate takes the per-point test). The block tests pay off for points in spatial order, consecutive points close
+// above the rounding), so the skipped (pair, point)s and the results are exactly those of the per-point rule of the
+// same code (bit-identical to it with the block tests switched off, for every threshold and every input; a block with
+// a NaN or infinite coordinate takes the per-point test). Not bit-identical to versions before W52 Q24 (see
+// REPRODUCIBILITY). The block tests pay off for points in spatial order, consecutive points close
 // together (a grid sorted into spatial blocks); scattered points fall through to the per-point test.
 //
 // REPRODUCIBILITY. Tasks are blocks of points, or consecutive ranges of a block's shell pairs (segments; their number
-// depends on the data shape only: contracted values below 48 blocks of 128 points whose second segments' G rows fit
-// 64 MiB, every gradient call); each G row (A slice) is accumulated over the pairs of a task in a fixed order and the
-// segments' partial sums are added in segment order: results are BIT-IDENTICAL for every thread count. Since W52 Q24
-// (segments; for small products one fused multiply-add chain per element for the Hermite-to-AO product instead of
-// the BLAS) results differ from earlier versions by rounding only (about 1e-15 of the largest element; gradient up to
-// 1e-14). The baseline kernels (BITE_ISA=baseline) differ from the default AVX2 ones by rounding only: potentials up
-// to 7e-15, gradients up to 6e-14 of the largest element (review R29 of 251def4, shells up to l = 9).
-// MEMORY: contracted values with two segments hold the second segments' G rows in a per-call buffer (blocks x ndens
-// x nbf x 128 doubles, at most 64 MiB) outside ExecOptions::workspace_bytes_max.
+// depends on the number of points only: two for contracted values below 48 blocks of 128 points, ceil(96 / blocks) up
+// to 4 for every gradient call); each G row (A slice) is accumulated over the pairs of a task in a fixed order and
+// the segments' partial sums are added in segment order. The segment boundaries (and the pair-data chunks of very
+// large bases, beyond 256 MiB) are cuts in the list of ALL shell pairs by a weight of the shell structure, so neither
+// the screening nor the number or the values of the densities move them. Results are BIT-IDENTICAL for every thread
+// count. These identities hold within one version of the code. Since W52 Q24 (segments; for small products one fused
+// multiply-add chain per element for the Hermite-to-AO product instead of the BLAS) results differ from earlier
+// versions by rounding only, also with Screening::off(): potentials about 1e-15 of the largest element; the basis
+// gradient sums terms over all points, so its deviation grows with them: about 5e-17 of the sum of the terms'
+// magnitudes, 1.6e-13 of its largest element at 16384 points (review XREV2_W10, F4). W52 q38 moved the segment
+// boundaries (shell structure instead of the surviving pairs' data): contracted values below 48 blocks and gradients
+// below 96 blocks again differ from the version before by rounding. The baseline kernels (BITE_ISA=baseline) differ
+// from the default AVX2 ones by rounding only: potentials up to 7e-15, gradients up to 6e-14 of the largest element
+// (review R29 of 251def4, shells up to l = 9).
+// MEMORY: contracted values with two segments add the second segment's G rows of a block after the first segment's
+// (whichever task ends first); a second segment that ends first keeps its rows in a per-call buffer (ndens x nbf x
+// 128 doubles per such block, at most 64 MiB at a time; beyond that it waits for the first) outside
+// ExecOptions::workspace_bytes_max.
 //
 // PLAN. Every call without a plan rebuilds the shell-pair data (benzene / def2-SVP, 1 thread: about 0.7 ms, half of
 // a one-point call). PointPotentialPlan builds them once per basis; the overloads taking a plan give results
@@ -89,7 +99,9 @@ void contract_point_potential(const Basis& basis, std::size_t npts, const double
 /// otherwise G_s gains those terms (each |A F_s| < threshold, i.e. closer to the unscreened result) and the kept
 /// (pair, point)s of a block form a larger gemm, so G_s can differ from the single call by those terms plus
 /// rounding (bounded by nbf * threshold + rounding per element). Bit-identical for every thread count, and with
-/// and without a plan; G_s depends on the other densities only through the kept set.
+/// and without a plan; G_s depends on the other densities only through the kept set (the segment and chunk boundaries
+/// do not depend on the densities, see REPRODUCIBILITY; until W52 q38 their number and the surviving pair list could
+/// move them: XREV2 F2, F3).
 void contract_point_potential(const Basis& basis, std::size_t npts, const double* points, std::size_t ndens,
                               const double* F, double* G, const ExecOptions& opt = {});
 
@@ -135,8 +147,8 @@ std::vector<double> contract_point_potential(const Basis& basis, std::span<const
 /// Supports Coulomb, erf and erfc. Results are bit-identical across integral thread counts for the same inputs.
 ///
 /// SCREENING (opt.screening, as contract_point_potential: default threshold 1e-14, Estimate treated as Rigorous;
-/// Screening::off() or threshold 0 evaluates every (pair, point), bit-identical to the unscreened code before
-/// issue #42). With the Gaussian envelopes of the shell values and of their first centre derivatives
+/// Screening::off() or threshold 0 evaluates every (pair, point); not bit-identical to versions before W52 Q24, see
+/// REPRODUCIBILITY in the file header). With the Gaussian envelopes of the shell values and of their first centre derivatives
 /// (|d/dA_x f(r)| <= M' exp(-a' |r - A|^2), from the l+1 / l-1 shells of the derivative; internal
 /// drivers/hessian_bounds.hpp), the pair envelopes Da (A derivative times b) and Db (a times B derivative), with
 /// heights S = W (pi/p)^{3/2}, bound every centre derivative of every element of the pair:
@@ -175,7 +187,8 @@ void contract_point_potential_gradient(const Basis& basis, std::span<const doubl
 /// pairs with the fewest functions come first; nothing is kept when less than a quarter would fit. 16-bit integers with
 /// one scale per function pair and group of 8 points (error at most 1.6e-5 of the largest value in the group). Used with
 /// single_below = infinity and a plan that holds the data of every pair; ignored otherwise (and in builds without the
-/// single-precision kernel). Not for concurrent calls.
+/// single-precision kernel) or with workspace_bytes_max. A call with other points or another basis than the first one
+/// throws std::invalid_argument; one with a smaller screening threshold stores again. Not for concurrent calls.
 class PointPotentialStore {
  public:
   explicit PointPotentialStore(std::size_t max_bytes);
@@ -242,8 +255,9 @@ class PointPotentialPlan {
   struct Impl;  ///< implementation detail (opaque)
 
  private:
-  std::unique_ptr<const Impl> impl_;
+  std::shared_ptr<const Impl> impl_;  // shared with the PointPotentialGrids built from the plan
   friend const Impl& plan_impl(const PointPotentialPlan&);
+  friend class PointPotentialGrid;
 };
 
 /// point_potential with the plan's basis and pair data. Same layout and results as the overload with a Basis.
@@ -260,6 +274,80 @@ std::vector<double> contract_point_potential(const PointPotentialPlan& plan, std
 /// The ndens-density contract_point_potential with the plan's basis and pair data (same layout and results).
 void contract_point_potential(const PointPotentialPlan& plan, std::size_t npts, const double* points,
                               std::size_t ndens, const double* F, double* G, const ExecOptions& opt = {});
+
+/// Potentials of a FIXED point set kept for repeated contractions (W52 Q42): a COSX K build per SCF iteration
+/// contracts the same grid batch with a new density every time, so the potentials of a (shell pair, point block)
+/// never change. The grid evaluates the transposed potentials At[mu nu][point] of the (pair, block)s it selects once,
+/// for every point of the block, and the overloads below take them from memory instead of evaluating the Boys
+/// function, the Hermite integrals and their product with the pair data again; screening, schedule, contraction and
+/// sums are those of contract_point_potential(plan, ...).
+///
+/// RESULTS. contract_point_potential(grid, F, G, opt) is BIT-IDENTICAL to
+/// contract_point_potential(plan, grid.npts(), points, F, G, opt) (and the ndens overloads likewise) for every F,
+/// screening threshold, thread count, hint and budget: an entry holds exactly the bits the call would evaluate (each
+/// point's column of the Hermite integrals and of the product depends on that point only), and a kept (pair, block)
+/// the grid does not hold is evaluated as without it. Hence the rules of the plan overloads hold unchanged
+/// (thread-count independence, ndens = 1 equal to the single-density call, #46, NaN propagation).
+///
+/// SELECTION. The grid holds the (pair, block)s that contract_point_potential(plan, ..., factor_hint, opt) would
+/// evaluate at one point or more (the screening of opt.screening with the hint's factor maxima; all points of such a
+/// block are stored), restricted to the small-product path (K = nprim nherm <= 256, rows K <= 1024: every pair of
+/// def2-SVP for H to Ne; larger products, evaluated by the BLAS whose bits may depend on the number of points, are
+/// always evaluated per call). factor_hint is an npts x nbf matrix like F, e.g. the first SCF iteration's F
+/// scaled up (x 10) to cover later factors that grow; nullptr takes factor 1 everywhere (covers calls whose
+/// |F| <= 1; it builds a transient npts x nbf array of ones). A call whose factors keep a (pair, block) the grid does not hold evaluates it: only the time
+/// changes. MEMORY: an entry holds n_a n_b x (block points rounded up to 8) doubles; at threshold 1e-12 most
+/// (pair, point)s survive the screening, so a grid holds about 0.75 x npts x nbf^2 / 2 doubles (decane / def2-SVP,
+/// nbf 250: 1.4 GB per 8192 points; audit/w52/Q42_COSX_RCACHE.md). budget_bytes caps the bytes of the entries (data
+/// plus 16 bytes of index each; required: a grid without a cap grows as npts nbf^2); over the budget the entries are kept in order of decreasing evaluation cost per
+/// byte (static estimate nprim_a nprim_b (24 + nherm (2 + n_a n_b)) / (n_a n_b): contracted pairs first), then pair
+/// index, then block, while they fit (a prefix of that order; the rest is evaluated per call). memory_bytes() and the
+/// selection depend on the inputs and the budget only, not on opt.nthreads. Construction costs about two calls (it
+/// evaluates every point of a selected block).
+///
+/// opt of the construction: nthreads, screening (selection) and omega (the operator of the entries; every call must
+/// use the same omega, else std::invalid_argument). The per-thread scratch of construction and calls is that of
+/// contract_point_potential (Workload::PointPotential estimate, ExecOptions::workspace_bytes_max honoured).
+/// The grid keeps a copy of the points and shares the plan's state (its pair data stay alive with the grid): the
+/// plan may be destroyed or moved before the grid. Construction also holds 32 bytes per selected entry while it
+/// runs. Immutable after construction (several threads may call with one grid). Move-only; a
+/// moved-from grid is empty (npts() 0, the overloads throw std::invalid_argument). Gradient calls are not covered:
+/// contract_point_potential_gradient uses integrals of one more order whose low orders round differently.
+/// C ABI: bite_point_potential_grid_* (bite.h).
+class PointPotentialGrid {
+ public:
+  PointPotentialGrid(const PointPotentialPlan& plan, std::size_t npts, const double* points,
+                     std::size_t budget_bytes, const double* factor_hint = nullptr, const ExecOptions& opt = {});
+  ~PointPotentialGrid();
+  PointPotentialGrid(PointPotentialGrid&&) noexcept;
+  PointPotentialGrid& operator=(PointPotentialGrid&&) noexcept;
+
+  bool valid() const noexcept { return impl_ != nullptr; }
+  explicit operator bool() const noexcept { return valid(); }
+  /// Number of points and the grid's copy of them (3 npts); 0 / empty for a moved-from grid.
+  std::size_t npts() const noexcept;
+  std::span<const double> points() const noexcept;
+  /// nbf of the plan's basis (the columns of F and G); 0 for a moved-from grid.
+  std::size_t nbf() const noexcept;
+  /// Bytes held: entries, their index, the point copy. 0 for a moved-from grid.
+  std::size_t memory_bytes() const noexcept;
+  /// (pair, block) entries held, and selected by the hint before the budget (num_entries() <= requested_entries()).
+  std::size_t num_entries() const noexcept;
+  std::size_t requested_entries() const noexcept;
+
+  struct Impl;  ///< implementation detail (opaque)
+
+ private:
+  std::unique_ptr<const Impl> impl_;
+  friend const Impl& grid_impl(const PointPotentialGrid&);
+};
+
+/// contract_point_potential on the grid's points with its plan and entries: F and G npts x nbf (G overwritten, must
+/// not alias F). Bit-identical to contract_point_potential(plan, grid.npts(), points, F, G, opt).
+void contract_point_potential(const PointPotentialGrid& grid, const double* F, double* G, const ExecOptions& opt = {});
+/// ndens densities ([s][point][mu], as the ndens overload with a plan; bit-identical to it).
+void contract_point_potential(const PointPotentialGrid& grid, std::size_t ndens, const double* F, double* G,
+                              const ExecOptions& opt = {});
 
 /// contract_point_potential_gradient with the plan's basis and pair data; the plan must have been built with
 /// with_gradient = true (else std::invalid_argument). Same layout and results as the overload with a Basis.

@@ -12,6 +12,7 @@
 #include <string>
 
 #if defined(__linux__)
+#include <dlfcn.h>
 #include <limits.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -82,5 +83,24 @@ TEST_CASE("cpu guard: forced missing feature aborts at load time with a clear me
   st = run_self("NOSUCH", out);  // unknown names are ignored: no hide, normal run
   CHECK(WIFEXITED(st));
   CHECK(WEXITSTATUS(st) == 0);
+}
+#endif
+
+#if defined(__linux__) && defined(BITE_SHARED)
+// XREV2_W10 F5: the ISA helpers of src/core/cpu_features.h are internal (not in bite.h); libbite.so must not export
+// them (they would become ABI once a program links them). Looked up in the library's own handle, not in this
+// executable (which has its own copies, see CMakeLists.txt).
+TEST_CASE("cpu guard: libbite.so does not export the internal ISA symbols") {
+  Dl_info info{};
+  REQUIRE(dladdr(static_cast<const void*>(bite_version_string()), &info) != 0);  // a string of the library's rodata
+  REQUIRE(info.dli_fname != nullptr);
+  void* h = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+  REQUIRE(h != nullptr);
+  CHECK(dlsym(h, "bite_cpu_supported") != nullptr);
+  for (const char* name : {"bite_compiled_isa", "bite_isa_name", "bite_cpu_missing_isa", "bite_cpu_guard_anchor"}) {
+    CAPTURE(name);
+    CHECK(dlsym(h, name) == nullptr);
+  }
+  dlclose(h);
 }
 #endif

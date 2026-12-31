@@ -59,7 +59,8 @@ void coulomb_2c_hessian_body(const Basis& aux, const Weight& weight, int natom, 
     drv::parallel_tasks(nbuild, opt.nthreads, [&](size_t t, drv::ThreadState&) {
       for (size_t k = t; k < ns; k += nbuild) one[k] = kernel::make_one_centre_data(v[k], ang, *arena[t]);
     });
-    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t k, drv::ThreadState& st) {
+    drv::parallel_tasks(acc.nchunk(), opt.nthreads, [&](size_t t, drv::ThreadState& st) {
+      const size_t k = acc.chunk(t);  // largest estimated chunk first (hessian_accum.hpp)
       double* slot = acc.slot(k);
       for (size_t i = acc.begin(k); i < acc.end(k); ++i)
         for (size_t j = 0; j < i; ++j) {

@@ -33,10 +33,12 @@ void boys_batch(int mmax, const double* T, std::size_t n, double* F) noexcept;
 BITE_ISA_END
 
 // T at and above which the upward-recursion branch is used for a given mmax (exposed for tests).
+BITE_ISA_BEGIN  // not inlined at -O0: the AVX2 copy needs its own symbol
 constexpr double boys_switch_T(int mmax) noexcept {
   const double t = 1.25 * mmax + 4.0;
   return t > 36.0 ? t : 36.0;
 }
+BITE_ISA_END
 
 namespace detail {
 /// Read-only view of the Taylor-grid table, shared with the SIMD kernels (math/boys_simd.cpp)

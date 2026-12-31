@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -43,28 +44,36 @@ struct AngKeyHash {
 // The AVX2 copy of ecp_kernel.cpp (core/isa.hpp) must not emit the weak std::unordered_map<AngKey, ...> functions: the
 // linker could keep them for the baseline too. extern template: no implicit instantiation is emitted; the one
 // instantiation (baseline code) is in ecp_kernel.cpp. Checked by tests/isa_dispatch_objs.sh.
-extern template class std::unordered_map<bite::ecpk::AngKey, std::vector<double>, bite::ecpk::AngKeyHash>;
+extern template class std::unordered_map<bite::ecpk::AngKey, const double*, bite::ecpk::AngKeyHash>;
 namespace bite::ecpk {
 #endif
 
 /// Per-thread work space. ang caches the angular tables of the semi-local projections (points and Y_lm values,
 /// a pure function of the key, so results do not depend on what is cached); it lives across kernel calls, i.e. is
 /// shared between the shell pairs of a row, the shells of one atom and the l+1 / l-1 calls of the gradient.
-/// ang_fast: the tables of the last few (frame, l, D) keys by number of w points (pointers into ang, whose elements
-/// do not move on rehash; reset whenever ang is cleared), so that the radial nodes of one projection skip the hash
-/// lookup.
+/// The tables lie one after another in ang_buf, one uninitialised block of ang_cap doubles allocated at the first
+/// table: only the pages in use cost memory, and freeing the block returns them to the system (glibc maps every
+/// request above 32 MiB separately; thousands of small tables stayed in the heaps of the threads after free(), W53
+/// Q54). A full block is emptied and filled again.
+/// ang_fast: the tables of the last few (frame, l, D) keys by number of w points (pointers into ang_buf; reset
+/// whenever ang is cleared), so that the radial nodes of one projection skip the hash lookup.
 struct Scratch {
+  /// Doubles of ang_buf: 64 MiB, or 16 or 4 MiB if the system refuses more (commit limit of Windows, ulimit -v). The
+  /// smallest holds every possible table (static_assert in ecp_kernel.cpp).
+  static constexpr std::size_t kAngSizes[3] = {std::size_t{1} << 23, std::size_t{1} << 21, std::size_t{1} << 19};
   static constexpr int kAngFastSlots = 4, kAngFastN = 65;  // kAngFastN > the most w points (ecp_kernel.cpp kNw)
   struct AngFast {
     AngKey key{};  // nw = 0
     bool used = false;
-    const std::vector<double>* t[kAngFastN] = {};
+    const double* t[kAngFastN] = {};
   };
   std::vector<double> v[16];
   std::vector<double> hv[10];  ///< projections of the l+2 .. l-2 groups of both shells (cart_block_hess)
   kernel::Workspace local;
-  std::unordered_map<AngKey, std::vector<double>, AngKeyHash> ang;
-  std::size_t ang_doubles = 0;
+  std::unordered_map<AngKey, const double*, AngKeyHash> ang;
+  std::unique_ptr<double[]> ang_buf;
+  std::size_t ang_cap = 0;      ///< doubles of ang_buf (one of kAngSizes; 0: not allocated)
+  std::size_t ang_doubles = 0;  ///< doubles of ang_buf in use
   /// The kernel copy (core/isa.hpp: 1 baseline, 2 AVX2 + FMA) that built the tables in ang: their layout (rows padded
   /// to the SIMD width) and rounding belong to it, so the other copy clears them first (only isa::set_mode switches
   /// copies within a process).
@@ -72,15 +81,23 @@ struct Scratch {
   AngFast ang_fast[kAngFastSlots];
   unsigned ang_fast_next = 0;
   Scratch() = default;
-  Scratch(const Scratch&) = delete;  // ang_fast points into ang
+  Scratch(const Scratch&) = delete;  // ang_fast points into ang_buf
   Scratch& operator=(const Scratch&) = delete;
 };
 
-/// s.ang.emplace(key, std::move(t)).first->second and s.ang.find(key), compiled once as baseline code (ecp_kernel.cpp): emplace is a member
+/// The first 64-byte boundary at or after p (an allocation with 8 doubles to spare). operator new aligns to 16 bytes only;
+/// with the summation buffer and the tables at 16 mod 64 the ECP Hessian was 11 to 17 % slower, by chance of the heap.
+inline double* align64(double* p) noexcept {
+  return p + ((64 - reinterpret_cast<std::uintptr_t>(p) % 64) % 64) / sizeof(double);
+}
+
+/// Room for a table of n doubles in ang_buf (allocated here at the first call, std::bad_alloc if every size is refused; nullptr: full), s.ang.emplace(key, t) and
+/// s.ang.find(key) (nullptr: absent), compiled once as baseline code (ecp_kernel.cpp): emplace is a member
 /// template that extern template does not cover, and its weak instantiation in the AVX2 copy would be a symbol the
 /// linker may keep for the baseline (SIGILL if a compiler ever vectorises it).
-const std::vector<double>& ang_insert(Scratch& s, const AngKey& key, std::vector<double>&& t);
-const std::vector<double>* ang_find(const Scratch& s, const AngKey& key);
+double* ang_alloc(Scratch& s, std::size_t n);
+void ang_insert(Scratch& s, const AngKey& key, const double* t);
+const double* ang_find(const Scratch& s, const AngKey& key);
 
 // The kernels below have AVX2 + FMA copies in portable builds (core/isa.hpp). The types above stay outside the avx2
 // namespace (shared by both copies); the wrapper cmake/isa_avx2_tu.cpp.in includes this header before its target

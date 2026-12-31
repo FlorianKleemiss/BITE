@@ -9,6 +9,7 @@
 // Portable: only simd.hpp primitives (scalar for simd::width == 1).
 #pragma once
 
+#include "core/isa.hpp"
 #include "math/simd.hpp"
 
 namespace bite::kernel {
@@ -18,6 +19,7 @@ namespace bite::kernel {
 /// beyond). Callers may skip the exponential and everything it multiplies when every lane is above.
 inline constexpr double kExpNegZero = 746.0;
 
+BITE_ISA_BEGIN  // a weak symbol with AVX code where it is not inlined (-O0, -O1)
 inline simd::vd exp_neg(simd::vd x) noexcept {
   using simd::vd;
   constexpr double kInvLn2 = 1.44269504088896338700;
@@ -48,5 +50,6 @@ inline simd::vd exp_neg(simd::vd x) noexcept {
   const simd::vi k2 = k - k1;
   return p * simd::pow2i(k1) * simd::pow2i(k2);
 }
+BITE_ISA_END
 
 }  // namespace bite::kernel

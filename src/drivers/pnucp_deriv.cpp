@@ -74,6 +74,7 @@ void pnucp_deriv_atoms(const Basis& basis, std::span<const PointCharge> charges,
   const drv::WorkspaceBudget budget(opt, "bite::pnucp_deriv_atoms", [&] {
     WorkspaceArgs wa;
     wa.natoms = uat.size();
+    wa.ndens = nq;  // the charges
     return drv::thread_need(Workload::NuclearDerivAtoms, basis, opt, wa);
   });
   auto slot_of = [&](int atom) -> int {
@@ -209,7 +210,9 @@ void pnucp_gradient(const Basis& basis, std::span<const PointCharge> charges, co
   if (g != 0 && out == nullptr) throw std::invalid_argument("bite::pnucp_gradient: out is null");
   check_pnucp_deriv_l(basis, "pnucp_gradient");
   const drv::WorkspaceBudget budget(opt, "bite::pnucp_gradient", [&] {
-    return drv::thread_need(Workload::NuclearDerivAtoms, basis, opt, WorkspaceArgs{});
+    WorkspaceArgs wa;
+    wa.ndens = nq;  // the charges
+    return drv::thread_need(Workload::NuclearDerivAtoms, basis, opt, wa);
   });
   std::fill(out, out + g, 0.0);
   if (ns == 0 || g == 0) return;

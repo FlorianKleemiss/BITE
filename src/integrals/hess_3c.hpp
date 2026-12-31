@@ -12,6 +12,8 @@
 //     A:  2a E^{i+1,j} - i E^{i-1,j}                     B: likewise on j with b
 //     AA: 4a^2 E^{i+2,j} - 2a (2i+1) E^{i,j} + i(i-1) E^{i-2,j}          BB: likewise
 //     AB: 4ab E^{i+1,j+1} - 2a j E^{i+1,j-1} - 2b i E^{i-1,j+1} + ij E^{i-1,j-1}
+// These are the rules for exponents of similar size. Above an exponent ratio of 16 the factors of the tight side are
+// formed from the diffuse centre instead, where nothing cancels (W52 Q47; rules in hess_bra.cpp, fill_tables).
 // A component xy (x != y) is the product of two first-derivative factors; xx uses the second-derivative
 // factor of direction x. Contraction coefficients and cart->sph are folded in as in ShellPairData::E.
 // The ket centre needs no new bra: d/dC is a shift of the Hermite index (minus sign, see deriv_kernels.hpp),
@@ -92,10 +94,12 @@ struct ContractedHessBra {
   const double* DE = nullptr;
   const double* DEA = nullptr;
   const double* DEAA = nullptr;
+  const double* DEBB = nullptr;  ///< as DEAA for B (contract_hess_bra with need_bb), else null
 };
 /// base: make_shell_pair_data(a, b, ...) (E not needed); w: [base.nrows] weights in its row order. Arrays in ws.
+/// need_bb: also DEBB. A copy of the result with DEAA = DEBB makes the contracted kernels return d^2 / dB^2 as aa.
 ContractedHessBra contract_hess_bra(const ShellPairData& base, const ShellView& a, const ShellView& b, const double* w,
-                                    Workspace& ws);
+                                    Workspace& ws, bool need_bb = false);
 /// Adds sum_{r, f} w[r] cvec[f] d^2 (ab|c)[r][f] for the centre pairs AA (aa[6], kHessComp), AC (ac[3 x + y], x on A,
 /// y on C) and CC (cc[6]). cvec: [ncontr x nf] of c.
 void coulomb_3c_hess_contracted(const ContractedHessBra& cb, const ShellPairData& c, const double* cvec, double omega,

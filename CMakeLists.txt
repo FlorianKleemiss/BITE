@@ -88,6 +88,9 @@ set(BITE_AVX2_DISPATCH_SOURCES
   math/boys.cpp math/boys_simd.cpp math/boys_erfc.cpp
   md/hermite_batch.cpp md/hermite_box.cpp md/hermite_scaled_batch.cpp
   integrals/coulomb_2c3c.cpp integrals/coulomb_3c_batch.cpp integrals/coulomb_4c.cpp integrals/overlap_3c.cpp
+  integrals/coulomb_4c_small_x0.cpp integrals/coulomb_4c_small_x1.cpp integrals/coulomb_4c_small_x2.cpp
+  integrals/coulomb_4c_small_x3.cpp integrals/coulomb_4c_tile.cpp integrals/coulomb_4c_tile_grad.cpp
+  integrals/coulomb_4c_tile_l3.cpp
   integrals/deriv_fast_coulomb.cpp integrals/one_body_gh.cpp integrals/hess_4c_contract.cpp
   integrals/ecp_kernel.cpp md/hermite_point_batch.cpp drivers/point_potential.cpp drivers/stored_jk.cpp)
 # without a BLAS the built-in dense linear algebra (drivers/linalg.cpp) as well (with one, the BLAS dispatches itself)
@@ -177,8 +180,12 @@ if(BITE_BUILD_TESTS)
       # the guard with the test hook (tests/unit/test_cpu_guard.cpp); it replaces libbite's copy in this executable
       target_sources(${_name} PRIVATE "${BITE_CPU_GUARD_HOOK_SOURCE}")
       target_compile_definitions(${_name} PRIVATE BITE_CPU_GUARD_HOOK_LINKED)
-      if(WIN32 AND BITE_BUILD_SHARED)  # WINDOWS_EXPORT_ALL_SYMBOLS does not export its const table bite_compiled_isa
+      if(BITE_BUILD_SHARED)
+        # libbite.so hides its internal ISA symbols (src/core/cpu_features.h), and WINDOWS_EXPORT_ALL_SYMBOLS does not
+        # export the const table bite_compiled_isa from bite.dll: the guard copy and test_cpu_guard.cpp take the
+        # compiled-for table from a copy of their own, compiled with the library's flags (bite_apply_options)
         target_sources(${_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/cpu_features.cpp")
+        target_link_libraries(${_name} PRIVATE ${CMAKE_DL_LIBS})  # dlopen / dlsym of that test
       endif()
     endif()
     target_link_libraries(${_name} PRIVATE bite::bite bite_test_common ${ARGN})
@@ -265,8 +272,15 @@ if(BITE_BUILD_TESTS)
         else()
           set(_disp 0)
         endif()
+        # unoptimised build (last -O option is -O0, or none, e.g. Debug): the script skips its symbol-name allow-list only
+        set(_isa_unopt "")
+        get_property(_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+        string(REGEX MATCHALL "(^| )-O[^ ]*" _oflags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_bite_bt}}")
+        if(NOT _multi AND "${_oflags}" MATCHES "(^|-O0)$")
+          set(_isa_unopt unoptimised)
+        endif()
         add_test(NAME unit.isa_dispatch_objs COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/isa_dispatch_objs.sh"
-          ${BITE_OBJDUMP} ${_disp} "$<JOIN:$<TARGET_OBJECTS:bite>,|>")
+          ${BITE_OBJDUMP} ${_disp} "$<JOIN:$<TARGET_OBJECTS:bite>,|>" ${_isa_unopt})
         set_tests_properties(unit.isa_dispatch_objs PROPERTIES LABELS unit)
       endif()
     endif()

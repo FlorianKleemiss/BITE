@@ -115,6 +115,19 @@
 // depend on the thread count, centres are summed in list order: results are BIT-IDENTICAL for every
 // thread count (opt.nthreads).
 //
+// MEMORY. During a call of ecp, ecp_gradient, ecp_hessian or ecp_deriv_atoms every thread holds tables of angular points,
+// at most 64 MiB (a full table store is emptied and refilled), plus small block buffers. The tables grow with the number
+// of different directions function centre - ECP centre, with l and with lmax, hardly with the number of functions on
+// an atom. W(CO)6 / def2-TZVP: 23 MB per thread for ecp, 31 MB for ecp_gradient and ecp_deriv_atoms, 48 MB for ecp_hessian
+// (at 16 threads 0.36, 0.48 and 0.65 GB in all). The store is one allocation of 64 MiB of ADDRESS SPACE per thread and
+// call, of which only the used part becomes resident. It is freed when the call returns.
+// If the system refuses it (commit limit of Windows, ulimit -v), 16 MiB and then 4 MiB are tried, with the same results
+// but more recomputed tables. Under a tight limit the blocks of the threads can still leave too little for the rest of the
+// call (std::bad_alloc): use fewer threads. Example: ecp_gradient of W(CO)6 / def2-TZVP, 16 threads, 1.1 GB of address
+// space in use before the call: failed in two of three runs with ulimit -v at 1.5 GB, in none at 1.8 GB. No Workload of
+// bite::workspace_bytes covers these functions and ExecOptions::workspace_bytes_max does not limit them; count
+// 64 MiB plus a few MB per thread as the bound, or use fewer threads.
+//
 // Validation includes independent quadrature and stored PySCF ECP matrix and gradient values.
 // See docs/verification.md and the libecpint comparison in docs/benchmarks.md.
 #pragma once

@@ -159,6 +159,17 @@ BITE_API int bite_exec_options_init(bite_exec_options* opts);
 BITE_API int bite_set_workspace_bytes_max(int64_t bytes);
 BITE_API int bite_get_workspace_bytes_max(int64_t* bytes);
 
+/* How bite_stored_jk_* objects keep their integrals (bite::ExecOptions::stored_precision), for the C calls made
+ * afterwards ON THE CALLING THREAD (thread-local, like the cap above; bite_exec_options is unchanged). It counts for
+ * bite_stored_jk_bytes_needed, _create, _load, _open_streaming and _create_streaming; an existing object keeps its own.
+ *   BITE_STORED_MIXED (default)  blocks whose Schwarz bound is at most 2^24 x the threshold as float: rounding error
+ *                                per integral <= threshold, same documented bound of J and K, less memory and disk
+ *   BITE_STORED_FULL             all doubles
+ * Another value: BITE_ERR_INVALID_ARGUMENT (the setting is left unchanged). */
+typedef enum bite_stored_precision { BITE_STORED_FULL = 0, BITE_STORED_MIXED = 1 } bite_stored_precision;
+BITE_API int bite_set_stored_jk_precision(int precision);
+BITE_API int bite_get_stored_jk_precision(int* precision);
+
 /* Estimate (bytes) of the per-thread scratch of an entry point summed over the threads of opts (bite::workspace_bytes,
  * bite/drivers.hpp; nthreads = 1: one thread). aux: required for BITE_WORKLOAD_THREE_CENTER and _CONTRACT_THREE_CENTER,
  * optional for the engines, else ignored (may be NULL). ndens: densities / vectors (BUILD_JK, CONTRACT_THREE_CENTER;
@@ -184,7 +195,8 @@ BITE_API int bite_workspace_bytes(int workload, const bite_basis* orb, const bit
  * multipole_hessian, which the cap of bite_set_workspace_bytes_max also covers (docs/guide.md section 11.2). The
  * estimate counts the per-thread scratch for every thread of opts plus the call's fixed buffers once.
  *   NUCLEAR_DERIV_ATOMS   bite_nuclear_deriv_atoms, bite_pnucp_deriv_atoms, bite_pnucp_gradient, bite_multipole_deriv_atoms
- *                         (natoms listed atoms, order = multipole order 0..4)
+ *                         (natoms listed atoms, order = multipole order 0..4; the pnucp ones with more point charges
+ *                         than atoms in orb: ndens = number of charges)
  *   COULOMB_DERIV_ATOMS   bite_coulomb_3c_deriv_atoms_density / _coefficients (aux, ndens densities or vectors, natoms);
  *                         aux NULL: bite_coulomb_2c_deriv_atoms with orb as the auxiliary basis
  *   COULOMB_DERIV_ATOMS_MO  bite_coulomb_3c_deriv_atoms_mo / _half (aux, natoms, nmo = {nmo1, nmo2}; _half: nmo1 = 0)
@@ -336,6 +348,30 @@ BITE_API int bite_point_potential_plan_contract(const bite_point_potential_plan*
 BITE_API int bite_point_potential_plan_contract_multi(const bite_point_potential_plan* plan, int64_t npts,
                                                       const double* xyz, int64_t ndens, const double* F, int64_t nF,
                                                       double* G, int64_t nG, const bite_exec_options* opts);
+
+/* Point-potential grid (bite::PointPotentialGrid, W52 Q42): a fixed point set whose potentials are evaluated once
+ * and kept for repeated contractions (a COSX K build per SCF iteration on the same grid batch). create takes the
+ * plan (the grid shares its state: the plan may be destroyed before the grid), the points, an optional factor hint (NULL with nhint = 0, or npts*nbf doubles
+ * like F: the grid keeps the (pair, block)s a contraction with these factors would evaluate; NULL: factor 1
+ * everywhere, covering factors |F| <= 1) and budget_bytes (>= 0; INT64_MAX: no cap) for the kept potentials; opts of create: nthreads, screening (selection) and omega (every
+ * contract call must use the same omega). contract / contract_multi on the grid's points are BIT-IDENTICAL to
+ * bite_point_potential_plan_contract / _contract_multi with the same points, for every hint, budget and thread
+ * count. memory_bytes: bytes held (kept potentials, their index, the point copy). destroy(NULL) is a no-op; a destroyed
+ * grid used again is undefined (robustness.md section 4). */
+typedef struct bite_point_potential_grid bite_point_potential_grid; /* opaque, immutable */
+BITE_API int bite_point_potential_grid_create(bite_point_potential_grid** out, const bite_point_potential_plan* plan,
+                                              int64_t npts, const double* xyz, const double* factor_hint,
+                                              int64_t nhint, int64_t budget_bytes, const bite_exec_options* opts);
+BITE_API int bite_point_potential_grid_destroy(bite_point_potential_grid* grid);
+BITE_API int bite_point_potential_grid_npts(const bite_point_potential_grid* grid, int64_t* npts);
+BITE_API int bite_point_potential_grid_memory_bytes(const bite_point_potential_grid* grid, int64_t* bytes);
+/* G[point][mu] (nF = npts*nbf exactly, nG >= npts*nbf); F and G must not overlap. */
+BITE_API int bite_point_potential_grid_contract(const bite_point_potential_grid* grid, const double* F, int64_t nF,
+                                                double* G, int64_t nG, const bite_exec_options* opts);
+/* ndens densities [s][point][mu] (nF = ndens*npts*nbf exactly, nG >= that). */
+BITE_API int bite_point_potential_grid_contract_multi(const bite_point_potential_grid* grid, int64_t ndens,
+                                                      const double* F, int64_t nF, double* G, int64_t nG,
+                                                      const bite_exec_options* opts);
 
 /* ---- effective core potentials -------------------------------------------------------------- */
 typedef struct bite_ecp_set bite_ecp_set;
@@ -847,6 +883,45 @@ BITE_API int bite_build_jk(const bite_basis* orb, int64_t ndens, const double* D
                                int64_t nJ, double* K, int64_t nK, const bite_exec_options* opts);
 /* ===== end of contracted drivers ============================================================== */
 
+/* ---- RI exchange from a stored B tensor, with LK screening (bite/ri_exchange.hpp) -------------- */
+typedef struct bite_ri_exchange bite_ri_exchange; /* opaque */
+/* B: the output of bite_fitter_b_tensor_pairs for the same orb, pairs and fitter (nB = bite_pair_blocks_size).
+ * It is NOT copied: keep it alive and unchanged until bite_ri_exchange_destroy (basis and fitter may go).
+ * threshold: every element of K is within threshold * ncol of the unscreened K (up to rounding); <= 0: no
+ * screening; 1e-10 is the C++ default. buffer_bytes: memory for half-transformed integrals, 0 = 256 MiB.
+ * nthreads <= 0: OpenMP default. The cap of bite_set_workspace_bytes_max is taken at creation. */
+BITE_API int bite_ri_exchange_create(bite_ri_exchange** out, const bite_basis* orb, const bite_fitter* fitter,
+                                     const int64_t* pairs, int64_t npair, const double* B, int64_t nB, int nthreads,
+                                     double threshold, int64_t buffer_bytes);
+BITE_API int bite_ri_exchange_destroy(bite_ri_exchange* rik);
+/* K[d][m][n] = sum_i w_i sum_Q Z[m][i][Q] Z[n][i][Q], i over the ncol[d] columns of density d, Z = C^T B. C: nbf x R
+ * row-major, R = sum of ncol, columns of density 0 first (nC = nbf * R). w: R weights of any sign, or NULL with
+ * nw = 0 (all 1). K: ndens * nbf^2, overwritten. Bit-identical for every thread count; one call at a time per
+ * handle. */
+BITE_API int bite_ri_exchange_compute(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol, const double* C,
+                                      int64_t nC, const double* w, int64_t nw, double* K, int64_t nK);
+/* The same, but only if the screened path runs: *done = 1 and K, or *done = 0 and K untouched (nothing to screen: the
+ * caller's own K builder may be the better choice). */
+BITE_API int bite_ri_exchange_compute_if_screened(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol,
+                                                  const double* C, int64_t nC, const double* w, int64_t nw, double* K,
+                                                  int64_t nK, int* done);
+/* Exchange of response densities, npert perturbations at once: V[p][d] = K[C_d Y[p]_d^T + Y[p]_d C_d^T] C_d, unscreened.
+ * C: the fixed (occupied) orbitals, nbf x R row-major as above; Y: npert blocks of the same shape (nY = npert * nbf * R).
+ * V: overwritten, nV = npert * nbf * R: for each p the matrices V[p][d], nbf x ncol[d] row-major, one after the other.
+ * The virtual-occupied block of coupled-perturbed equations is Cvirt^T V. Bit-identical for every thread count. V must not
+ * overlap C or Y (BITE_ERR_INVALID_ARGUMENT). */
+BITE_API int bite_ri_exchange_response(bite_ri_exchange* rik, int64_t ndens, const int64_t* ncol, const double* C,
+                                       int64_t nC, int64_t npert, const double* Y, int64_t nY, double* V, int64_t nV);
+/* Upper bounds for that call: scratch of one thread (what the workspace cap counts; without the packing buffers of the
+ * matrix products) and the shared buffer (NULL: not wanted). */
+BITE_API int bite_ri_exchange_response_bytes(const bite_ri_exchange* rik, int64_t ncol_total, int64_t npert,
+                                             int64_t* thread_bytes, int64_t* buffer_bytes);
+/* Scratch of one thread for ncol_total columns (what the workspace cap counts). */
+BITE_API int bite_ri_exchange_thread_bytes(const bite_ri_exchange* rik, int64_t ncol_total, int64_t* bytes);
+/* The last call: 1 if the screened path ran, and its work relative to the unscreened one (NULL: not wanted). */
+BITE_API int bite_ri_exchange_screened(const bite_ri_exchange* rik, int* screened, double* half_fraction,
+                                       double* product_fraction);
+
 /* ---- stored four-centre integrals for repeated J/K builds ------------------------------------ */
 typedef struct bite_stored_jk bite_stored_jk;
 BITE_API int bite_stored_jk_bytes_needed(const bite_basis* orb, int64_t* bytes, const bite_exec_options* opts);
@@ -873,6 +948,13 @@ BITE_API int bite_stored_jk_open_streaming(bite_stored_jk** out, const char* pat
                                           int64_t buffer_bytes, const bite_exec_options* opts);
 BITE_API int bite_stored_jk_create_streaming(bite_stored_jk** out, const char* path, const bite_basis* orb,
                                             int64_t buffer_bytes, const bite_exec_options* opts);
+/* create_streaming with a limit on the time spent writing the file (bite::StreamWrite; seconds, 0: none, negative or
+ * NaN: BITE_ERR_INVALID_ARGUMENT). If the measured write rate shows that the file would take longer, or the limit is
+ * reached, the partial file is removed, *out is NULL and the call returns BITE_ERR_IO with *limit_exceeded = 1 (0 in
+ * every other case; may be NULL) and the rate in bite_last_error(). Go on with bite_build_jk then. */
+BITE_API int bite_stored_jk_create_streaming_limited(bite_stored_jk** out, const char* path, const bite_basis* orb,
+                                                    int64_t buffer_bytes, double max_write_seconds,
+                                                    int* limit_exceeded, const bite_exec_options* opts);
 
 #ifdef __cplusplus
 }
