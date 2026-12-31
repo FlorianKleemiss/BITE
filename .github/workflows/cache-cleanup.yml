@@ -1,18 +1,17 @@
 name: Cache cleanup
 
 # ccache-action saves a new timestamped cache on every run. Keep only the newest per key and branch,
-# and drop a PR's caches when it is closed (GitHub itself only evicts after 7 days unused or above 10 GB).
-# pull_request_target: pull requests from forks only get a read-only token with pull_request, and deleting a cache then
-# fails with 403. Safe here because nothing from the pull request is checked out or run.
+# and drop the caches of closed PRs (GitHub itself only evicts after 7 days unused or above 10 GB).
+# Nightly and not when a pull request closes: for one from a fork that run only gets a read-only token and cannot delete
+# caches, and GitHub blocks pull_request_target in public repositories by default.
 on:
   schedule:
     - cron: '17 3 * * *'
-  pull_request_target:
-    types: [closed]
   workflow_dispatch:
 
 permissions:
   actions: write
+  pull-requests: read
 
 jobs:
   cleanup:
@@ -21,14 +20,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Delete caches of the closed PR
-        if: github.event_name == 'pull_request_target'
+      - name: Delete the caches of closed pull requests
         run: |
-          gh cache list -L 1000 --ref "refs/pull/${{ github.event.pull_request.number }}/merge" --json id -q '.[].id' \
-            | xargs -r -n1 gh cache delete
+          gh cache list -L 1000 --json id,ref -q '.[] | select(.ref | startswith("refs/pull/")) | "\(.id) \(.ref | split("/")[2])"' \
+            | while read -r id pr; do
+                state=$(gh api "repos/$GH_REPO/pulls/$pr" --jq .state)
+                [ "$state" = open ] || gh cache delete "$id"
+              done
 
       - name: Keep only the newest ccache per key and branch
-        if: github.event_name != 'pull_request_target'
         run: |
           gh cache list -L 1000 --json id,key,ref,createdAt -q '
             [.[] | select(.key | startswith("ccache-")) | .prefix = (.key | sub("-[0-9]{4}-[0-9]{2}-[0-9]{2}T.*$"; ""))]
