@@ -1964,7 +1964,7 @@ Check for a quartet with four different shells ($f = 8$): the true contribution 
 
 **Code.** The update of one quartet:
 
-Source: `src/drivers/jk_direct.cpp` lines 617–639
+Source: `src/drivers/jk_direct.cpp` lines 649–671
 ```cpp
     // J / K update with the block v of quartet (p, q), degeneracy included; withK only if wantK, false for a kJtile quartet
     // (these exist for a single density only, never with interleaved planes)
@@ -2048,7 +2048,7 @@ and symmetrically $V^{cd}_{l,h'} = \sum_{k,h} G_{kl}[h][h']\,\tilde D^{ab}_{k,h}
 
 **Ordered fold and the memory cap (defect D8).** Every chunk has a buffer of $n_d n^2$ doubles per requested matrix, folded in chunk order by `SlicedFold` (`jk_direct.cpp`; the order of `OrderedFold`, section 6.3, see "Many densities" below). Before defect D8 was fixed, the number of buffers was unbounded (one per chunk in flight, up to 512). Now a chunk may start only when the chunk `window` places earlier has been folded:
 
-Source: `src/drivers/jk_direct.cpp` lines 525–530
+Source: `src/drivers/jk_direct.cpp` lines 557–562
 ```cpp
   // Memory bound: chunk c may start only once chunk c - window has been folded, so at most `window` chunk
   // buffers exist at a time (window = opt.buffer_bytes / buffer size, >= 1). Chunks are handed out in
@@ -2058,7 +2058,7 @@ Source: `src/drivers/jk_direct.cpp` lines 525–530
   const size_t window = std::max<size_t>(1, opt.buffer_bytes / buf_bytes);
 ```
 
-Source: `src/drivers/jk_direct.cpp` lines 722–730
+Source: `src/drivers/jk_direct.cpp` lines 754–762
 ```cpp
   parallel_tasks(nch, nt, [&](size_t c, ThreadState& st) {
     // folded(): buffers folded in every slice (a finished chunk's buffer stays until its last slice is folded);
