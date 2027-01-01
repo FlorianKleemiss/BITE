@@ -202,7 +202,7 @@ struct Contract3 {
     // by centre and class (pairs without one last): a chunk holds the moments and the near shells of a few
     std::vector<size_t> by(pairs.size());
     std::iota(by.begin(), by.end(), size_t{0});
-    const auto key = [&](size_t r) { return (place[r].cls < 0 ? far->centres() : place[r].at) * FarField::kClasses + place[r].cls; };
+    const auto key = [&](size_t r) { return place[r].cls < 0 ? far->centres() * FarField::kClasses : place[r].at * size_t{FarField::kClasses} + place[r].cls; };
     std::stable_sort(by.begin(), by.end(), [&](size_t a, size_t b) { return key(a) < key(b); });
     const auto sorted = [&](auto& v) {
       auto w = v;
@@ -563,7 +563,7 @@ drv::ThreadNeed contract_need(const Basis& orb, const Basis& aux, const ExecOpti
 
 void contract_3c_density(const Basis& orb, const Basis& aux, FitMetric metric, std::size_t ndens, const double* D,
                          double* gamma, const ExecOptions& opt) {
-  if (metric == FitMetric::Coulomb) drv::check_omega(opt.omega, "bite::contract_3c_density");
+  if (metric == FitMetric::Coulomb) drv::check_omega(opt.omega, "bite::contract_3c_density"), drv::check_far_field(opt.far_field, "bite::contract_3c_density");
   drv::check_screening(opt.screening, "bite::contract_3c_density");
   const Shells O(orb), X(aux);
   require_same_angular(O, X);
@@ -595,7 +595,7 @@ std::vector<double> contract_3c_density(const Basis& orb, const Basis& aux, FitM
 
 void contract_3c_coefficients(const Basis& orb, const Basis& aux, FitMetric metric, std::size_t nvec, const double* c,
                               double* J, const ExecOptions& opt) {
-  if (metric == FitMetric::Coulomb) drv::check_omega(opt.omega, "bite::contract_3c_coefficients");
+  if (metric == FitMetric::Coulomb) drv::check_omega(opt.omega, "bite::contract_3c_coefficients"), drv::check_far_field(opt.far_field, "bite::contract_3c_coefficients");
   drv::check_screening(opt.screening, "bite::contract_3c_coefficients");
   const Shells O(orb), X(aux);
   require_same_angular(O, X);

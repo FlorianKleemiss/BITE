@@ -4,7 +4,9 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "bite/density_fitting.hpp"
@@ -74,6 +76,25 @@ TEST_CASE("far field of the fitted Coulomb matrix against every integral") {
     CHECK(contract_3c_density(c.orb, c.aux, FitMetric::Coulomb, D, o) == g);
     CHECK(contract_3c_coefficients(c.orb, c.aux, FitMetric::Coulomb, x, o) == j);
   }
+}
+
+TEST_CASE("far field: 1 or more and NaN throw, tiny values end and count as 1e-16, negative ones are off") {
+  const Chain c = chain(Angular::Spherical, 7);
+  const std::vector<double> D(c.orb.nbf() * c.orb.nbf(), 1.0), x(c.aux.nbf(), 1.0);
+  const auto gamma = [&](double eps, FitMetric metric = FitMetric::Coulomb) {
+    ExecOptions o;
+    o.far_field = eps;
+    return contract_3c_density(c.orb, c.aux, metric, D, o);
+  };
+  for (double bad : {1.0, 1e3, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+    ExecOptions o;
+    o.far_field = bad;
+    CHECK_THROWS_AS(gamma(bad), std::invalid_argument);
+    CHECK_THROWS_AS(contract_3c_coefficients(c.orb, c.aux, FitMetric::Coulomb, x, o), std::invalid_argument);
+    CHECK_NOTHROW(gamma(bad, FitMetric::Overlap));  // not used there
+  }
+  CHECK(gamma(1e-300) == gamma(1e-16));
+  CHECK(gamma(-1.0) == gamma(0.0));
 }
 
 TEST_CASE("far field: without effect for a range-separated operator, Cartesian shells and small molecules") {

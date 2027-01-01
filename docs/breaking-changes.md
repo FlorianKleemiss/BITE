@@ -26,7 +26,8 @@ all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code
 ## Far field of RI-J (`ExecOptions::far_field`)
 
 - Addition: `ExecOptions::far_field` (default 0: results bit-identical to before), before `stored_precision`; the struct grows by
-  8 bytes, `FitOptions` with it. **On your side:** recompile C++ code; C: nothing.
+  8 bytes, `FitOptions` with it. A value of 1 or more or NaN throws `std::invalid_argument`.
+  **On your side:** recompile C++ code; C: nothing.
 
 ---
 

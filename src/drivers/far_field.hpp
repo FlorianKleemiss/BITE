@@ -40,8 +40,9 @@ class FarField {
     bool operator==(const Place&) const = default;
   };
 
-  /// Off (on() false) unless there is something far: set in J-engine order, eps the relative accuracy
-  FarField(const Shells& O, const kernel::JAuxSet& set, double eps, int nthreads) : O_(O), set_(set), eps_(eps), nt_(nthreads) {
+  /// Off (on() false) unless there is something far: set in J-engine order, eps the relative accuracy (at least 1e-16: the
+  /// searches for the distances below would not end for tiny values)
+  FarField(const Shells& O, const kernel::JAuxSet& set, double eps, int nthreads) : O_(O), set_(set), eps_(std::max(eps, 1e-16)), nt_(nthreads) {
     if (!(eps > 0) || set.ang != Angular::Spherical) return;
     // the auxiliary shells by centre, with their charge-like amplitudes sum_k c_k (pi / q_k)^(3/2)
     amp_.assign(set.size(), 0.0);
