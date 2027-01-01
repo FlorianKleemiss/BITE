@@ -1354,6 +1354,13 @@ A `PointPotentialGrid` is exact to the bit, a `PointPotentialStore` is smaller a
 independent: a call with a grid ignores `single_below` and `pp_store`. So do calls with `workspace_bytes_max`, several
 densities, `omega != 0` or without screening; they compute in double precision. There is no C interface for these fields.
 
+### RI-J of large molecules: `far_field`
+
+`ExecOptions::far_field` > 0 lets `contract_3c_density` and `contract_3c_coefficients` (`omega = 0`, spherical shells) take
+the auxiliary shells far from a shell pair through the pair's multipoles of up to degree 16 about the nearest auxiliary
+centre (as in MARI-J, doi:10.1063/1.1567253). The value is the relative accuracy per integral; J stays the adjoint of gamma
+and independent of the thread count. 198 atoms def2-SVP: a fifth of the integrals is left. There is no C interface.
+
 Examples for water / def2-SVP with `n = 24` basis functions.
 
 ```cpp

@@ -178,6 +178,10 @@ struct ExecOptions {
   /// contract_3c_coefficients: one byte per orbital shell pair i >= j (index i (i + 1) / 2 + j), the pairs with 0 are left
   /// out (their J is zero). Empty: all pairs. (contract_3c_density leaves out a pair whose density is zero by itself.)
   std::span<const unsigned char> pair_mask{};
+  /// contract_3c_density / _coefficients with omega = 0 and spherical shells: > 0 takes the auxiliary shells far from a pair
+  /// of orbital shells through multipoles, to about this accuracy relative to their integrals. For molecules of 100 atoms
+  /// and more. 0 (default): every integral is computed.
+  double far_field = 0.0;
   /// StoredJK only, fixed when the object is built: Mixed keeps every shell-quartet block whose Schwarz bound is at most
   /// 2^24 x the storage threshold in single precision (rounding error per integral <= the threshold, so the error bound
   /// of the store is unchanged), Full keeps doubles. Without screening both are the same. C ABI:

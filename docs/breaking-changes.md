@@ -23,6 +23,13 @@ How to find the commit you built against: the commit hash of the BITE checkout y
 **Everything from here down to the line "GitHub main e19d112" is newer than that commit.** If you built against it: recompile
 all C++ code (`ExecOptions`, `FitOptions` and `PointPotentialPlan` grew); C code needs no change.
 
+## Far field of RI-J (`ExecOptions::far_field`)
+
+- Addition: `ExecOptions::far_field` (default 0: results bit-identical to before), before `stored_precision`; the struct grows by
+  8 bytes, `FitOptions` with it. **On your side:** recompile C++ code; C: nothing.
+
+---
+
 ## Symmetry-unique shell quartets (`ShellSymmetry`, #56)
 
 - Additions: `bite::ShellSymmetry` and an optional last argument `const ShellSymmetry*` of `build_jk`, `StoredJK::bytes_needed`,
