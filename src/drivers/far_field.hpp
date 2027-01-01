@@ -156,11 +156,11 @@ class FarField {
         for (int m = -l; m <= l; ++m) {
           const double re = p[id(l, m)], im = p[size(ab.L) + id(l, m)];
           for (int j = l; j <= std::max(l, top) && (re != 0 || im != 0); ++j) {
-            const double* __restrict r = R + id(j - l, -m);
+            const double* __restrict r = R + id(j - l, 0);
             double* __restrict o = M + id(j, 0);
             for (int i = std::max(0, m - (j - l)); i <= m + (j - l); ++i) {
-              o[i] += re * r[i] - im * r[kLen / 2 + i];
-              o[kLen / 2 + i] += re * r[kLen / 2 + i] + im * r[i];
+              o[i] += re * r[i - m] - im * r[kLen / 2 + i - m];
+              o[kLen / 2 + i] += re * r[kLen / 2 + i - m] + im * r[i - m];
             }
           }
         }
@@ -177,10 +177,10 @@ class FarField {
         for (int m = 0; m <= l; ++m) {
           double re = 0, im = 0;
           for (int j = l; j <= std::max(l, top); ++j) {
-            const double *r = R + id(j - l, -m), *n = N + id(j, 0);
+            const double *r = R + id(j - l, 0), *n = N + id(j, 0);
             for (int i = m - (j - l); i <= m + (j - l); ++i) {
-              re += r[i] * n[i] + r[kLen / 2 + i] * n[kLen / 2 + i];
-              im += r[i] * n[kLen / 2 + i] - r[kLen / 2 + i] * n[i];
+              re += r[i - m] * n[i] + r[kLen / 2 + i - m] * n[kLen / 2 + i];
+              im += r[i - m] * n[kLen / 2 + i] - r[kLen / 2 + i - m] * n[i];
             }
           }
           p[id(l, m)] = c * re, p[size(ab.L) + id(l, m)] = c * im;
